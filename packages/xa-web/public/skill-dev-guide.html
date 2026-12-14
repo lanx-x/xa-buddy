@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>xa-companion 自定义技能开发指南</title>
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #4f46e5;
+        --accent-soft: #eef2ff;
+        --code-bg: #0f172a;
+        --code-text: #e2e8f0;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.7;
+      }
+      .wrap {
+        max-width: 920px;
+        margin: 0 auto;
+        padding: 36px 20px 80px;
+      }
+      header {
+        background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+        color: #fff;
+        border-radius: 24px;
+        padding: 32px 36px;
+        margin-bottom: 28px;
+        box-shadow: 0 14px 32px rgba(79, 70, 229, 0.18);
+      }
+      header h1 { margin: 0 0 8px; font-size: 26px; }
+      header p { margin: 0; opacity: 0.92; font-size: 14px; }
+      nav.toc {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 24px;
+      }
+      nav.toc a {
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--accent);
+        background: var(--accent-soft);
+        padding: 6px 12px;
+        border-radius: 999px;
+      }
+      nav.toc a:hover { background: #e0e7ff; }
+      section {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 24px 28px;
+        margin-bottom: 20px;
+      }
+      h2 { margin: 0 0 12px; font-size: 19px; color: var(--text); }
+      h3 { margin: 18px 0 8px; font-size: 15px; color: var(--text); }
+      p, li { font-size: 14px; color: var(--muted); }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12.5px;
+        background: #f1f5f9;
+        color: #0f172a;
+        padding: 2px 6px;
+        border-radius: 6px;
+      }
+      pre {
+        background: var(--code-bg);
+        color: var(--code-text);
+        padding: 16px 18px;
+        border-radius: 14px;
+        overflow-x: auto;
+        font-size: 12.5px;
+        line-height: 1.6;
+        margin: 10px 0 14px;
+      }
+      pre code { background: transparent; color: inherit; padding: 0; }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        margin: 10px 0;
+      }
+      th, td {
+        text-align: left;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--border);
+      }
+      th { background: #f8fafc; color: var(--text); font-weight: 700; }
+      .badge {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #dcfce7;
+        color: #166534;
+        margin-left: 8px;
+        vertical-align: middle;
+      }
+      .tip {
+        background: #eef2ff;
+        border-left: 4px solid var(--accent);
+        padding: 12px 16px;
+        border-radius: 10px;
+        font-size: 13px;
+        color: #312e81;
+        margin: 12px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>xa-companion 自定义技能开发指南</h1>
+        <p>基于微内核 HTTP 回调协议，推荐使用 Go / Rust 编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
+      </header>
+
+      <nav class="toc">
+        <a href="#overview">1. 目录结构</a>
+        <a href="#manifest">2. skill.toml 规范</a>
+        <a href="#env">3. 环境变量</a>
+        <a href="#callbacks">4. HTTP 回调协议</a>
+        <a href="#core-api">5. 调用 Core 能力</a>
+        <a href="#go-example">6. Go 零依赖示例</a>
+        <a href="#mount">7. 挂载与部署</a>
+        <a href="#debug">8. 调试与日志</a>
+      </nav>
+
+      <section id="overview">
+        <h2>1. 目录结构</h2>
+        <p>每个自定义技能是一个独立目录，存放在相对目录 <code>data/custom-skills/&lt;skill_id&gt;/</code> 中，打包为 <code>.zip</code> 上传时同样遵循此结构：</p>
+        <pre><code>my-skill/
+├── skill.toml          # 必填：技能元信息、入口路径与语音触发规则
+├── bin/
+│   └── my-skill        # 必填：编译后的独立可执行文件（chmod +x）
+├── icon.svg            # 可选：自定义图标（也可在 skill.toml 直接填 Emoji）
+└── ui/                 # 可选：独立 Web 面板静态目录（嵌入到侧边栏面板展示）
+    └── index.html</code></pre>
+        <div class="tip">
+          <strong>关于运行时与优先级</strong>：服务端镜像<strong>不打包</strong> Python / Node.js 等脚本运行时，因此强烈推荐使用 Go / Rust 等编译为静态或独立单文件二进制（本地宿主机若已装解释器也可直接运行脚本）。<code>data/custom-skills</code> 优先级高于内置 <code>skills/</code> 目录，同 ID 技能会覆盖内置版本。
+        </div>
+      </section>
+
+      <section id="manifest">
+        <h2>2. skill.toml 规范</h2>
+        <pre><code>id = "my-skill"                       # 唯一 ID（字母/数字/-/_，最长 64 字符）
+name = "我的自定义技能"                 # 界面展示名称
+version = "0.1.0"                     # 语义化版本号
+description = "一句话描述技能功能"
+icon = "✨"                           # Emoji、相对路径（如 icon.svg）或 URL
+entrypoint = "bin/my-skill"           # 相对技能目录的可执行入口路径
+# ui_dir = "ui"                       # 可选：独立管理面板静态目录
+
+[triggers]
+priority = 50                         # 匹配优先级（越大越先匹配）
+keywords = ["查一下快递", "我的测试"]    # 命中即触发并同步到音箱端边缘预抢占
+regex = ["^(?:请)?帮我查(.+)$"]        # Rust 正则表达式（非通配正则同步到边缘预抢占）
+events = []                           # 可选订阅：["playback_finished", "playback_state_changed"]
+wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词</code></pre>
+      </section>
+
+      <section id="env">
+        <h2>3. 运行时环境变量</h2>
+        <p><code>xa-server</code> 拉起技能子进程时会自动注入以下环境变量：</p>
+        <table>
+          <thead>
+            <tr><th>变量名</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>XA_SKILL_ID</code></td><td>当前技能 ID（与 <code>skill.toml</code> 一致）</td></tr>
+            <tr><td><code>XA_SKILL_LISTEN_ADDR</code></td><td>技能 HTTP 服务必须监听的回环地址（如 <code>127.0.0.1:54321</code>）</td></tr>
+            <tr><td><code>XA_CORE_API_URL</code></td><td>Core 内部能力 API 基地址（如 <code>http://127.0.0.1:37890/internal/v1</code>）</td></tr>
+            <tr><td><code>XA_SKILL_SECRET</code></td><td>双向鉴权密钥，请求头 <code>Authorization: Bearer &lt;secret&gt;</code></td></tr>
+            <tr><td><code>XA_DATA_DIR</code></td><td>该技能专属持久化数据目录</td></tr>
+            <tr><td><code>XA_CONFIG_PATH</code></td><td>该技能 JSON 配置文件路径</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="callbacks">
+        <h2>4. Core → Skill HTTP 回调协议</h2>
+        <p>技能进程需在 <code>XA_SKILL_LISTEN_ADDR</code> 上提供以下端点（除 <code>/health</code> 外，建议校验 <code>Authorization: Bearer $XA_SKILL_SECRET</code>）：</p>
+        <ul>
+          <li><code>GET /health</code>（必填）：启动后 6 秒内返回 HTTP 200（如 <code>{"status":"ok"}</code>），否则视为启动失败。若技能有动态触发词，可返回 <code>{"status":"ok","dynamic_triggers":{"keywords":[...],"regex":[...]}}</code>。</li>
+          <li><code>POST /invoke/voice</code>（核心）：语音命中触发规则时调用。
+            <pre><code>// Request
+{"device_id": "lx06-xxx", "dialog_id": "dlg-1", "text": "查一下快递", "voiceprint_name": ""}
+
+// Response（handled=true 表示已接管，reply 非空时自动通过音箱播报）
+{"handled": true, "reply": "你的快递已到达驿站"}</code></pre>
+          </li>
+          <li><code>POST /invoke/event</code>（可选）：订阅了 <code>events</code> 时收到播放状态事件。</li>
+          <li><code>POST /config/reload</code>（可选）：用户在 Web 弹窗保存配置后通知热重载。</li>
+          <li><code>/api/*</code>（可选）：自动由 <code>xa-server</code> 反向代理为 <code>/skills/&lt;id&gt;/api/*</code>，供 <code>ui/index.html</code> 面板调用。</li>
+        </ul>
+      </section>
+
+      <section id="core-api">
+        <h2>5. Skill → Core 内部能力 API</h2>
+        <p>调用 <code>$XA_CORE_API_URL</code> 时需携带请求头 <code>Authorization: Bearer $XA_SKILL_SECRET</code>：</p>
+        <ul>
+          <li><code>GET /devices</code>：获取所有已接入音箱列表与在线状态。</li>
+          <li><code>POST /speaker/{device_id}/speak</code>：主动播报文本 <code>{"text":"你好","priority":50,"force":false}</code>。</li>
+          <li><code>POST /speaker/{device_id}/play_url</code>：播放音频 URL <code>{"url":"http://...","priority":25}</code>。</li>
+          <li><code>POST /speaker/{device_id}/control</code>：播放控制 <code>{"action":"play"|"pause"}</code>。</li>
+          <li><code>PUT /triggers</code>：动态上报技能的关键词与正则 <code>{"keywords":[...],"regex":[...]}</code>，实时同步至音箱劫持规则。</li>
+        </ul>
+      </section>
+
+      <section id="go-example">
+        <h2>6. Go 最小可运行示例 <span class="badge">单文件零依赖</span></h2>
+        <p>保存为 <code>main.go</code>，执行 <code>CGO_ENABLED=0 go build -o my-skill/bin/my-skill main.go</code> 即可得到跨发行版可直接运行的静态二进制（Rust 技能可直接复用本仓库的 <code>xa-skill-sdk</code>）：</p>
+        <pre><code>package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+)
+
+type voiceReq struct {
+	DeviceID string `json:"device_id"`
+	DialogID string `json:"dialog_id"`
+	Text     string `json:"text"`
+}
+
+func main() {
+	addr := os.Getenv("XA_SKILL_LISTEN_ADDR")
+	secret := os.Getenv("XA_SKILL_SECRET")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/invoke/voice", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secret {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var req voiceReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			return
+		}
+		log.Printf("[my-skill] received voice: %s", req.Text)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"handled": true,
+			"reply":   "已收到自定义技能指令：" + req.Text,
+		})
+	})
+
+	log.Printf("[my-skill] listening on %s", addr)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}</code></pre>
+      </section>
+
+      <section id="mount">
+        <h2>7. 挂载与部署方式</h2>
+        <h3>方式 A：直接运行（开发推荐）</h3>
+        <pre><code># 默认自动扫描相对目录 data/custom-skills/
+xa-server
+
+# 或指定其他相对路径
+xa-server --custom-skills-dir ./my-skills
+# 或使用环境变量
+XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
+
+        <h3>方式 B：Docker 部署挂载</h3>
+        <pre><code>docker run -d --name xa-server \
+  -p 37890:37890 \
+  -v ./data:./data \
+  -v ./my-skills:./data/custom-skills \
+  xa-server:latest</code></pre>
+
+        <h3>方式 C：打包 .zip 上传热安装</h3>
+        <pre><code>cd my-skill && zip -r ../my-skill.zip .</code></pre>
+        <p>然后在 Web 控制台「技能中心 → + 添加技能」点击上传 <code>my-skill.zip</code>，服务端自动解压至 <code>data/custom-skills/</code> 并热启动。</p>
+      </section>
+
+      <section id="debug">
+        <h2>8. 调试与日志查看</h2>
+        <ul>
+          <li><strong>Web 实时日志</strong>：在「技能中心」点击任意技能卡片的 <strong>「日志」</strong> 按钮，即可查看该技能子进程的 <code>stdout</code> / <code>stderr</code> 以及启动、健康检查、崩溃退出等系统事件（每 2 秒自动刷新，保留最近 500 行）。</li>
+          <li><strong>热重载代码</strong>：重新编译替换二进制后，直接点击卡片上的 <strong>「重启」</strong> 按钮即可重新读取 <code>skill.toml</code> 并重启子进程，无需重启 <code>xa-server</code>。</li>
+          <li><strong>服务端 / Docker 日志</strong>：所有子进程日志同时透传到服务端标准输出，可直接 <code>docker logs -f xa-server</code> 或查看 <code>data/xa-server-dev.log</code>。</li>
+        </ul>
+      </section>
+    </div>
+  </body>
+</html>

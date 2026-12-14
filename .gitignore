@@ -1,0 +1,51 @@
+# OS & Editors
+.DS_Store
+**/.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Runtime Data & Logs
+/data/
+/custom-skills/
+*.log
+*.pid
+*.tmp
+
+# Frontend (packages/xa-web/)
+packages/xa-web/node_modules/
+packages/xa-web/dist/
+packages/xa-web/.vite/
+packages/xa-web/*.tsbuildinfo
+npm-debug.log*
+
+# Python & xa-voice
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Downloaded AI / Voice Models & Archives
+packages/xa-voice/models/
+*.onnx
+*.tar.bz2
+*.tar.gz
+
+# Packaged / Built Skill Binaries
+packages/xa-server/xa-skill/*/bin/

@@ -1,0 +1,11 @@
+.git
+target
+data
+packages/xa-web/node_modules
+packages/xa-web/dist
+packages/xa-voice/models
+packages/xa-voice/.venv
+**/__pycache__
+*.log
+*.pid
+.DS_Store

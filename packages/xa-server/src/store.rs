@@ -1,0 +1,298 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use xa_protocol::skill::{DriverMode, SkillTriggers};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub name: String,
+    pub mode: DriverMode,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default = "default_ws_port")]
+    pub ws_port: u16,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub input_provider_id: Option<String>,
+    #[serde(default)]
+    pub input_provider_params: serde_json::Value,
+    #[serde(default)]
+    pub sn: Option<String>,
+    #[serde(default)]
+    pub cloud_device: Option<xa_driver::XiaomiCloudDevice>,
+    #[serde(default)]
+    pub cloud_account_id: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+fn default_ws_port() -> u16 {
+    xa_protocol::AGENT_DEFAULT_WS_PORT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpApiConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub default_device_id: Option<String>,
+}
+
+impl Default for HttpApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            token: String::new(),
+            default_device_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DndPolicy {
+    pub enabled: bool,
+    /// Local wall-clock start time in "HH:MM" (24-hour), e.g., "23:00"
+    pub start_time: String,
+    /// Local wall-clock end time in "HH:MM" (24-hour), e.g., "07:30"
+    pub end_time: String,
+    /// Pause playing music before high-priority TTS and resume afterward
+    #[serde(default = "default_true")]
+    pub resume_music_after_interrupt: bool,
+}
+
+impl Default for DndPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_time: "23:00".to_string(),
+            end_time: "07:30".to_string(),
+            resume_music_after_interrupt: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceEngineSettings {
+    pub enabled: bool,
+    pub url: String,
+    pub token: Option<String>,
+    /// "custom" (Sherpa KWS + SenseVoice) | "pretrained" (openWakeWord ONNX)
+    pub wake_mode: String,
+    pub global_wake_words: Vec<String>,
+    pub oww_models: Vec<String>,
+    pub oww_threshold: f32,
+    /// "local_hotwords" (Zipformer-zh + Skill hotwords) | "local_sensevoice" (FP32) | "remote" (OpenAI-compatible HTTP ASR)
+    pub asr_mode: String,
+    pub asr_extra_hotwords: Vec<String>,
+    pub asr_remote_url: String,
+    pub asr_remote_api_key: Option<String>,
+    pub asr_remote_model: String,
+    pub default_tts_voice: String,
+    pub default_tts_speed: f32,
+}
+
+impl Default for VoiceEngineSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: "ws://127.0.0.1:37900/ws".to_string(),
+            token: None,
+            wake_mode: "pretrained".to_string(),
+            global_wake_words: vec!["贾维斯".to_string()],
+            oww_models: vec!["hey_jarvis".to_string()],
+            oww_threshold: 0.50,
+            asr_mode: "local_hotwords".to_string(),
+            asr_extra_hotwords: Vec::new(),
+            asr_remote_url: String::new(),
+            asr_remote_api_key: None,
+            asr_remote_model: "FunAudioLLM/SenseVoiceSmall".to_string(),
+            default_tts_voice: String::new(),
+            default_tts_speed: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillSourceRecord {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillsStateRecord {
+    /// Map of `skill_id -> enabled`
+    #[serde(default)]
+    pub enabled: HashMap<String, bool>,
+    /// Tombstones for uninstalled skills so rescans/restarts do not re-enable them automatically.
+    #[serde(default)]
+    pub uninstalled: HashSet<String>,
+    /// User-customized voice/event triggers overriding `skill.toml` defaults per `skill_id`.
+    #[serde(default)]
+    pub trigger_overrides: HashMap<String, SkillTriggers>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistentStore {
+    root: PathBuf,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl PersistentStore {
+    pub fn new(root: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&root)
+            .with_context(|| format!("failed to create data directory {root:?}"))?;
+        std::fs::create_dir_all(root.join("skills"))
+            .with_context(|| format!("failed to create skills data directory"))?;
+        Ok(Self {
+            root,
+            write_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn skill_data_dir(&self, skill_id: &str) -> PathBuf {
+        self.root.join("skills").join(skill_id)
+    }
+
+    pub fn skill_config_path(&self, skill_id: &str) -> PathBuf {
+        self.skill_data_dir(skill_id).join("config.json")
+    }
+
+    pub fn load_devices(&self) -> Result<Vec<DeviceRecord>> {
+        self.load_json_or_default(&self.root.join("devices.json"))
+    }
+
+    pub fn save_devices(&self, devices: &[DeviceRecord]) -> Result<()> {
+        self.save_json_atomic(&self.root.join("devices.json"), &devices)
+    }
+
+    pub fn load_xiaomi_cloud_accounts(&self) -> Result<Vec<xa_driver::XiaomiCloudCredentials>> {
+        let path = self.root.join("xiaomi_cloud.json");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {path:?}"))?;
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let accounts = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse {path:?}"))?;
+        Ok(accounts)
+    }
+
+    pub fn save_xiaomi_cloud_accounts(
+        &self,
+        accounts: &[xa_driver::XiaomiCloudCredentials],
+    ) -> Result<()> {
+        let path = self.root.join("xiaomi_cloud.json");
+        if accounts.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("failed to remove {path:?}"))?;
+            }
+            return Ok(());
+        }
+        self.save_json_atomic(&path, &accounts)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn load_dnd(&self) -> Result<DndPolicy> {
+        self.load_json_or_default(&self.root.join("dnd.json"))
+    }
+
+    pub fn save_dnd(&self, policy: &DndPolicy) -> Result<()> {
+        self.save_json_atomic(&self.root.join("dnd.json"), policy)
+    }
+
+    pub fn load_http_api(&self) -> Result<HttpApiConfig> {
+        self.load_json_or_default(&self.root.join("http_api.json"))
+    }
+
+    pub fn save_http_api(&self, cfg: &HttpApiConfig) -> Result<()> {
+        let path = self.root.join("http_api.json");
+        self.save_json_atomic(&path, cfg)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn load_voice_engine(&self) -> Result<VoiceEngineSettings> {
+        self.load_json_or_default(&self.root.join("voice_engine.json"))
+    }
+
+    pub fn save_voice_engine(&self, settings: &VoiceEngineSettings) -> Result<()> {
+        self.save_json_atomic(&self.root.join("voice_engine.json"), settings)
+    }
+
+    pub fn load_skills_state(&self) -> Result<SkillsStateRecord> {
+        self.load_json_or_default(&self.root.join("skills_state.json"))
+    }
+
+    pub fn save_skills_state(&self, state: &SkillsStateRecord) -> Result<()> {
+        self.save_json_atomic(&self.root.join("skills_state.json"), state)
+    }
+
+    pub fn load_skill_sources(&self) -> Result<Vec<SkillSourceRecord>> {
+        self.load_json_or_default(&self.root.join("skill_sources.json"))
+    }
+
+    pub fn save_skill_sources(&self, sources: &[SkillSourceRecord]) -> Result<()> {
+        self.save_json_atomic(&self.root.join("skill_sources.json"), &sources)
+    }
+
+    pub fn save_skill_config(&self, skill_id: &str, value: &serde_json::Value) -> Result<()> {
+        let path = self.skill_config_path(skill_id);
+        self.save_json_atomic(&path, value)
+    }
+
+    fn load_json_or_default<T: DeserializeOwned + Default>(&self, path: &Path) -> Result<T> {
+        if !path.exists() {
+            return Ok(T::default());
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {path:?}"))?;
+        if raw.trim().is_empty() {
+            return Ok(T::default());
+        }
+        serde_json::from_str(&raw).with_context(|| format!("failed to parse {path:?}"))
+    }
+
+    fn save_json_atomic<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(value)?;
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, json).with_context(|| format!("failed to write {tmp:?}"))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("failed to rename {tmp:?} to {path:?}"))?;
+        Ok(())
+    }
+}

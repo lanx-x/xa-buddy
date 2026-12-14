@@ -1,0 +1,247 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    transition: background-color 0.25s ease, color 0.25s ease;
+  }
+
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 2.25rem !important;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.7rem center;
+    background-size: 14px 14px;
+  }
+}
+
+@keyframes xaFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes xaModalPop {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes xaToastSlide {
+  from {
+    opacity: 0;
+    transform: translateX(16px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.xa-fade-in {
+  animation: xaFadeUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.xa-modal-pop {
+  animation: xaModalPop 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.xa-toast-in {
+  animation: xaToastSlide 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ============================================================================
+   Dark Theme (supports explicit Dark mode and Follow System)
+   ============================================================================ */
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+html[data-theme="dark"] body,
+html[data-theme="dark"] .xa-shell {
+  background-color: #0b1120 !important;
+  background-image:
+    radial-gradient(circle at 12% 8%, rgba(79, 70, 229, 0.14), transparent 36%),
+    radial-gradient(circle at 88% 12%, rgba(14, 165, 233, 0.10), transparent 34%) !important;
+  color: #e2e8f0 !important;
+}
+
+html[data-theme="dark"] .xa-sidebar,
+html[data-theme="dark"] .xa-panel {
+  background-color: #0f172a !important;
+  border-color: #1e293b !important;
+}
+
+html[data-theme="dark"] .bg-\[\#f6f8fc\] {
+  background-color: #0b1120 !important;
+}
+
+html[data-theme="dark"] .xa-card,
+html[data-theme="dark"] .bg-white,
+html[data-theme="dark"] .bg-white\/95,
+html[data-theme="dark"] .bg-white\/90,
+html[data-theme="dark"] .bg-white\/85,
+html[data-theme="dark"] .bg-white\/80,
+html[data-theme="dark"] .bg-white\/75,
+html[data-theme="dark"] .bg-white\/70 {
+  background-color: #111827 !important;
+  border-color: #1f2937 !important;
+}
+
+html[data-theme="dark"] .bg-slate-50,
+html[data-theme="dark"] .bg-slate-50\/90,
+html[data-theme="dark"] .bg-slate-50\/80,
+html[data-theme="dark"] .bg-slate-50\/70,
+html[data-theme="dark"] .bg-slate-50\/60 {
+  background-color: #162033 !important;
+}
+
+html[data-theme="dark"] .bg-slate-100,
+html[data-theme="dark"] .bg-slate-100\/90,
+html[data-theme="dark"] .bg-slate-100\/80,
+html[data-theme="dark"] .bg-slate-200\/70,
+html[data-theme="dark"] .bg-slate-200\/80 {
+  background-color: #1e293b !important;
+}
+
+html[data-theme="dark"] .hover\:bg-slate-50:hover,
+html[data-theme="dark"] .hover\:bg-slate-100:hover,
+html[data-theme="dark"] .hover\:bg-slate-200:hover {
+  background-color: #273449 !important;
+}
+
+html[data-theme="dark"] .bg-indigo-50,
+html[data-theme="dark"] .bg-indigo-50\/60,
+html[data-theme="dark"] .bg-indigo-50\/50,
+html[data-theme="dark"] .bg-indigo-100 {
+  background-color: rgba(79, 70, 229, 0.2) !important;
+}
+
+html[data-theme="dark"] .bg-sky-50,
+html[data-theme="dark"] .bg-sky-50\/90,
+html[data-theme="dark"] .bg-sky-100 {
+  background-color: rgba(14, 165, 233, 0.16) !important;
+}
+
+html[data-theme="dark"] .bg-violet-50,
+html[data-theme="dark"] .bg-violet-100 {
+  background-color: rgba(124, 58, 237, 0.2) !important;
+}
+
+html[data-theme="dark"] .bg-emerald-50,
+html[data-theme="dark"] .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.18) !important;
+}
+
+html[data-theme="dark"] .bg-amber-50,
+html[data-theme="dark"] .bg-amber-100 {
+  background-color: rgba(245, 158, 11, 0.18) !important;
+}
+
+html[data-theme="dark"] .bg-rose-50,
+html[data-theme="dark"] .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.18) !important;
+}
+
+html[data-theme="dark"] .from-sky-50\/90,
+html[data-theme="dark"] .from-indigo-50\/80,
+html[data-theme="dark"] .from-violet-50\/70 {
+  background-image: linear-gradient(135deg, rgba(30, 41, 59, 0.92), rgba(30, 27, 75, 0.72)) !important;
+}
+
+html[data-theme="dark"] .text-slate-900,
+html[data-theme="dark"] .text-slate-800,
+html[data-theme="dark"] .text-indigo-950 {
+  color: #f1f5f9 !important;
+}
+
+html[data-theme="dark"] .text-slate-700,
+html[data-theme="dark"] .text-slate-600 {
+  color: #cbd5e1 !important;
+}
+
+html[data-theme="dark"] .text-slate-500,
+html[data-theme="dark"] .text-slate-400 {
+  color: #94a3b8 !important;
+}
+
+html[data-theme="dark"] .text-indigo-700,
+html[data-theme="dark"] .text-indigo-600 {
+  color: #a5b4fc !important;
+}
+
+html[data-theme="dark"] .text-violet-700 {
+  color: #c4b5fd !important;
+}
+
+html[data-theme="dark"] .text-sky-700 {
+  color: #7dd3fc !important;
+}
+
+html[data-theme="dark"] .text-emerald-700 {
+  color: #6ee7b7 !important;
+}
+
+html[data-theme="dark"] .text-amber-800,
+html[data-theme="dark"] .text-amber-700,
+html[data-theme="dark"] .text-amber-600 {
+  color: #fcd34d !important;
+}
+
+html[data-theme="dark"] .text-rose-600,
+html[data-theme="dark"] .text-rose-700 {
+  color: #fda4af !important;
+}
+
+html[data-theme="dark"] .border-slate-100,
+html[data-theme="dark"] .border-slate-200,
+html[data-theme="dark"] .border-slate-200\/80,
+html[data-theme="dark"] .border-slate-200\/70,
+html[data-theme="dark"] .border-indigo-100,
+html[data-theme="dark"] .border-indigo-200\/80,
+html[data-theme="dark"] .border-sky-100,
+html[data-theme="dark"] .border-sky-100\/80,
+html[data-theme="dark"] .border-sky-200\/80,
+html[data-theme="dark"] .border-violet-200\/80,
+html[data-theme="dark"] .border-emerald-200\/80 {
+  border-color: #263247 !important;
+}
+
+html[data-theme="dark"] input,
+html[data-theme="dark"] select,
+html[data-theme="dark"] textarea {
+  background-color: #0f172a !important;
+  border-color: #334155 !important;
+  color: #f1f5f9 !important;
+}
+
+html[data-theme="dark"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+html[data-theme="dark"] code {
+  background-color: #1e293b !important;
+  color: #e2e8f0 !important;
+}
+
+html[data-theme="dark"] pre code {
+  background-color: transparent !important;
+}
+
+html[data-theme="dark"] .xa-modal-pop {
+  background-color: #0f172a !important;
+  border-color: #263247 !important;
+}

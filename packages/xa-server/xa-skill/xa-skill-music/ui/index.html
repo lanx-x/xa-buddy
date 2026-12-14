@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>音乐库 - xa-companion</title>
+  <style>
+    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 18px;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-size: 14px; line-height: 1.5;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
+    .grid { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .field-stack { display: flex; flex-direction: column; gap: 10px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 12px; font-weight: 600; color: #475569; }
+    .card {
+      background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
+      border-radius: 16px; padding: 16px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+      transition: box-shadow 0.2s ease, transform 0.2s ease;
+      overflow: hidden;
+    }
+    .card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .search-row { display: flex; gap: 8px; align-items: center; }
+    .search-row input { flex: 1; min-width: 0; }
+    input, select, button {
+      font: inherit; font-size: 13px; border-radius: 10px;
+      border: 1px solid var(--border); padding: 8px 12px;
+      background: #f8fafc; color: var(--text);
+      transition: all 0.18s ease;
+    }
+    input:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
+    select {
+      appearance: none; -webkit-appearance: none;
+      padding-right: 34px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      background-size: 14px 14px;
+    }
+    input, .field select { width: 100%; }
+    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+    button:hover { opacity: 0.92; transform: translateY(-0.5px); }
+    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
+    button.secondary:hover { background: #e2e8f0; }
+    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
+    button.danger:hover { background: #ffe4e6; }
+    .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 300px; overflow-y: auto; }
+    .item {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 10px 12px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0;
+      transition: background 0.18s ease, border-color 0.18s ease;
+      min-width: 0;
+    }
+    .item.active { border-color: #6366f1; background: #eef2ff; }
+    .item > div:first-child { min-width: 0; flex: 1; overflow: hidden; }
+    .item .title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .item .title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .item .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item:hover { background: #fff; border-color: #cbd5e1; }
+    .item.active:hover { background: #e0e7ff; }
+    .meta { font-size: 12px; color: var(--muted); }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #e0e7ff; color: #4338ca; font-weight: 600; flex-shrink: 0; }
+    .badge.fnos { background: #dbeafe; color: #1d4ed8; }
+    .badge.plex { background: #fef3c7; color: #b45309; }
+    .badge.subsonic { background: #d1fae5; color: #047857; }
+    .toast { margin-top: 8px; font-size: 12px; color: var(--ok); min-height: 16px; font-weight: 500; }
+    .toast.err { color: var(--danger); }
+    .edit-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 10px; border-radius: 10px; background: #eef2ff; color: #4338ca;
+      font-size: 12px; font-weight: 600; margin-bottom: 10px;
+    }
+    .edit-banner.show { display: flex; }
+    .hidden { display: none !important; }
+    .playlist-block { display: flex; flex-direction: column; gap: 6px; }
+    .playlist-tracks {
+      display: flex; flex-direction: column; gap: 6px;
+      margin-left: 14px; padding: 8px 10px;
+      border-left: 2px solid var(--border);
+      max-height: 240px; overflow-y: auto;
+    }
+    .playlist-tracks .item { padding: 7px 10px; }
+    /* Dark theme */
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185;
+    }
+    html[data-theme="dark"] h3 { color: #f1f5f9; }
+    html[data-theme="dark"] .field label { color: #cbd5e1; }
+    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .card:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
+    html[data-theme="dark"] input, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
+    html[data-theme="dark"] input::placeholder { color: #64748b; }
+    html[data-theme="dark"] select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; background-size: 14px 14px; }
+    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
+    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
+    html[data-theme="dark"] button.secondary:hover { background: #334155; }
+    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
+    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
+    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .item:hover { background: #1e293b; border-color: #334155; }
+    html[data-theme="dark"] .item.active { background: rgba(99, 102, 241, 0.18); border-color: #818cf8; }
+    html[data-theme="dark"] .item.active:hover { background: rgba(99, 102, 241, 0.26); }
+    html[data-theme="dark"] .badge { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+    html[data-theme="dark"] .badge.fnos { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
+    html[data-theme="dark"] .badge.plex { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    html[data-theme="dark"] .badge.subsonic { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+    html[data-theme="dark"] .edit-banner { background: rgba(99, 102, 241, 0.18); color: #c7d2fe; }
+    html[data-theme="dark"] .playlist-tracks { border-left-color: #334155; }
+  </style>
+</head>
+<body>
+  <div class="row" style="justify-content: space-between; margin-bottom: 16px;">
+    <h2>音乐库</h2>
+    <div class="row">
+      <label class="meta">目标音箱:</label>
+      <select id="deviceSelect" onchange="loadQueue()"><option value="default">自动选择在线音箱</option></select>
+    </div>
+  </div>
+
+  <div class="grid">
+    <!-- 1. 搜索 -->
+    <div class="card">
+      <h3>曲库搜索与点播</h3>
+      <div class="field-stack">
+        <div class="field">
+          <label>检索范围</label>
+          <select id="searchServerFilter">
+            <option value="">全部已启用媒体库</option>
+          </select>
+        </div>
+        <div class="search-row">
+          <input id="searchInput" placeholder="输入歌名、歌手或专辑名..." onkeydown="if(event.key==='Enter')searchTracks()" />
+          <button onclick="searchTracks()">搜索</button>
+        </div>
+      </div>
+      <div id="searchToast" class="toast"></div>
+      <div id="trackList" class="list"></div>
+    </div>
+
+    <!-- 2. 远端播放列表（歌单） -->
+    <div class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+        <h3 style="margin: 0;">远端播放列表</h3>
+        <div class="row">
+          <select id="playlistServerFilter" onchange="loadPlaylists()" style="width: auto;">
+            <option value="">全部已启用媒体库</option>
+          </select>
+          <button class="secondary" onclick="loadPlaylists()">刷新歌单</button>
+        </div>
+      </div>
+      <div id="playlistToast" class="toast"></div>
+      <div id="playlistList" class="list"></div>
+    </div>
+
+    <!-- 3. 当前播放队列 -->
+    <div class="card">
+      <h3>当前播放队列</h3>
+      <div class="row">
+        <button class="secondary" onclick="ctrl('prev')">上一首</button>
+        <button class="secondary" onclick="ctrl('pause')">暂停</button>
+        <button class="secondary" onclick="ctrl('play')">继续</button>
+        <button class="danger" onclick="ctrl('stop')">停止</button>
+        <button class="secondary" onclick="ctrl('next')">下一首</button>
+        <select id="loopMode" onchange="setLoopMode()">
+          <option value="list">列表循环</option>
+          <option value="single">单曲循环</option>
+          <option value="shuffle">随机播放</option>
+        </select>
+      </div>
+      <div id="queueToast" class="toast"></div>
+      <div id="queueList" class="list"></div>
+    </div>
+
+    <!-- 3. 媒体库管理 -->
+    <div class="card">
+      <h3>媒体库管理</h3>
+      <div id="editBanner" class="edit-banner">
+        <span id="editBannerText">正在编辑媒体库</span>
+        <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="cancelEdit()">取消编辑</button>
+      </div>
+      <div class="field-stack">
+        <div class="field">
+          <label>媒体库类型</label>
+          <select id="srvKind" onchange="updateKindHints()">
+            <option value="jellyfin">Jellyfin</option>
+            <option value="fnos">飞牛音乐 (fnOS 原生接口)</option>
+            <option value="plex">Plex</option>
+            <option value="subsonic">Subsonic / Navidrome</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>名称</label>
+          <input id="srvName" placeholder="如：家庭 NAS" />
+        </div>
+        <div class="field">
+          <label>服务器地址</label>
+          <input id="srvUrl" placeholder="如：http://192.168.1.10:8096" />
+        </div>
+        <div class="field hidden" id="usernameField">
+          <label>用户名</label>
+          <input id="srvUsername" placeholder="登录账号用户名（如 admin）" />
+        </div>
+        <div class="field">
+          <label id="srvKeyLabel">Jellyfin API Key</label>
+          <input id="srvKey" type="password" placeholder="在 Jellyfin 控制台 → API 密钥 中生成" />
+        </div>
+        <div class="field">
+          <label>指定音乐库 / 分区 ID（可选，逗号分隔，留空全库检索）</label>
+          <input id="srvLibs" placeholder="留空默认检索全部音乐" />
+        </div>
+        <div class="row">
+          <button id="saveServerBtn" onclick="saveServer()">添加媒体库</button>
+          <button id="cancelEditBtn" class="secondary hidden" onclick="cancelEdit()">取消</button>
+        </div>
+      </div>
+      <div id="srvToast" class="toast"></div>
+      <div id="serverList" class="list"></div>
+    </div>
+
+    <!-- 4. 推流与默认音箱设置 -->
+    <div class="card">
+      <h3>推流与默认音箱设置</h3>
+      <div class="field-stack">
+        <div class="field">
+          <label>音频推流模式</label>
+          <select id="cfgStreamMode">
+            <option value="direct">direct — 音箱直连媒体库</option>
+            <option value="proxy">proxy — 经 xa-server 短期签名代理（HTTPS 媒体库推荐）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>服务端局域网/公网基地址（proxy 模式下音箱访问的地址）</label>
+          <input id="cfgPublicBaseUrl" type="url" placeholder="如：http://10.0.0.5:37890" />
+        </div>
+        <div class="field">
+          <label>默认播放音箱</label>
+          <select id="cfgDefaultDevice"><option value="">自动选择首个在线音箱</option></select>
+        </div>
+        <div>
+          <button onclick="saveMusicSettings()">保存播放设置</button>
+        </div>
+      </div>
+      <div id="settingsToast" class="toast"></div>
+    </div>
+  </div>
+
+  <script>
+    const API = '/skills/music/api';
+    let lastTracks = [];
+    let cachedServers = [];
+    let cachedPlaylists = [];
+    let expandedPlaylistKey = null;
+    let playlistTracksCache = {};
+    let editingServerId = null;
+
+    const KIND_META = {
+      jellyfin: {
+        label: 'Jellyfin',
+        urlPlaceholder: '如：http://192.168.1.10:8096',
+        keyLabel: 'Jellyfin API Key',
+        keyPlaceholder: '在 Jellyfin 控制台 → API 密钥 中生成',
+        needUser: false,
+      },
+      fnos: {
+        label: '飞牛音乐',
+        urlPlaceholder: '如：http://192.168.1.10:5666（飞牛 NAS 地址，自动拼接 /music）',
+        keyLabel: '飞牛账号密码',
+        keyPlaceholder: '输入飞牛音乐登录密码',
+        needUser: true,
+      },
+      plex: {
+        label: 'Plex',
+        urlPlaceholder: '如：http://192.168.1.10:32400',
+        keyLabel: 'X-Plex-Token',
+        keyPlaceholder: '输入 Plex 服务器的 X-Plex-Token',
+        needUser: false,
+      },
+      subsonic: {
+        label: 'Subsonic',
+        urlPlaceholder: '如：http://192.168.1.10:4533',
+        keyLabel: '密码 / API Token',
+        keyPlaceholder: '输入 Subsonic / Navidrome 密码',
+        needUser: true,
+      },
+    };
+
+    function notify(level, message) {
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: 'xa:toast', level, message }, '*');
+      }
+    }
+
+    function setToast(elId, msg, isErr = false) {
+      const el = document.getElementById(elId);
+      el.textContent = msg;
+      el.className = isErr ? 'toast err' : 'toast';
+    }
+
+    function updateKindHints() {
+      const kind = document.getElementById('srvKind').value;
+      const meta = KIND_META[kind] || KIND_META.jellyfin;
+      document.getElementById('srvUrl').placeholder = meta.urlPlaceholder;
+      document.getElementById('srvKeyLabel').textContent = editingServerId
+        ? `${meta.keyLabel}（留空保持原值）`
+        : meta.keyLabel;
+      document.getElementById('srvKey').placeholder = editingServerId
+        ? '留空则保持原有密钥/密码不变'
+        : meta.keyPlaceholder;
+      document.getElementById('usernameField').classList.toggle('hidden', !meta.needUser);
+    }
+
+    async function loadDevices() {
+      try {
+        const res = await fetch('/api/v1/devices');
+        if (!res.ok) return;
+        const devs = await res.json();
+        const sel = document.getElementById('deviceSelect');
+        const prev = sel.value;
+        sel.innerHTML = '<option value="default">自动选择在线音箱</option>' +
+          devs.map(d => `<option value="${esc(d.device_id)}">${esc(d.name)} (${d.online ? '在线' : '离线'})</option>`).join('');
+        if (prev) sel.value = prev;
+      } catch {}
+    }
+
+    async function loadServers() {
+      const res = await fetch(`${API}/servers`);
+      const data = await res.json();
+      cachedServers = data.servers || [];
+
+      const filterSel = document.getElementById('searchServerFilter');
+      const prevFilter = filterSel.value;
+      const serverOptions = '<option value="">全部已启用媒体库</option>' +
+        cachedServers.map(s => {
+          const meta = KIND_META[s.kind] || KIND_META.jellyfin;
+          return `<option value="${esc(s.id)}">${esc(s.name)} (${meta.label})</option>`;
+        }).join('');
+      filterSel.innerHTML = serverOptions;
+      if (prevFilter) filterSel.value = prevFilter;
+
+      const plFilterSel = document.getElementById('playlistServerFilter');
+      const prevPlFilter = plFilterSel.value;
+      plFilterSel.innerHTML = serverOptions;
+      if (prevPlFilter) plFilterSel.value = prevPlFilter;
+
+      const list = document.getElementById('serverList');
+      if (!cachedServers.length) {
+        list.innerHTML = '<div class="meta">尚未添加任何音乐媒体库，支持 Jellyfin、飞牛音乐 (fnOS)、Plex 与 Subsonic / Navidrome。</div>';
+        return;
+      }
+      list.innerHTML = cachedServers.map(s => {
+        const meta = KIND_META[s.kind] || KIND_META.jellyfin;
+        const userPart = s.username ? ` · 用户: ${esc(s.username)}` : '';
+        return `
+          <div class="item">
+            <div>
+              <div class="title-line">
+                <span class="badge ${esc(s.kind)}">${meta.label}</span>
+                <span class="title-text">${esc(s.name)}</span>
+              </div>
+              <div class="meta" title="${esc(s.base_url)}">${esc(s.base_url)}${userPart} · Key: ${esc(s.api_key_masked)}</div>
+            </div>
+            <div class="row" style="flex-shrink:0;">
+              <button class="secondary" onclick="testServer('${esc(s.id)}')">检测</button>
+              <button class="secondary" onclick="startEdit('${esc(s.id)}')">编辑</button>
+              <button class="danger" onclick="deleteServer('${esc(s.id)}')">删除</button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function startEdit(id) {
+      const s = cachedServers.find(x => x.id === id);
+      if (!s) return;
+      editingServerId = s.id;
+      document.getElementById('srvKind').value = s.kind || 'jellyfin';
+      document.getElementById('srvName').value = s.name || '';
+      document.getElementById('srvUrl').value = s.base_url || '';
+      document.getElementById('srvUsername').value = s.username || '';
+      document.getElementById('srvKey').value = '';
+      document.getElementById('srvLibs').value = (s.library_ids || []).join(', ');
+      document.getElementById('editBannerText').textContent = `正在编辑媒体库：${s.name}`;
+      document.getElementById('editBanner').classList.add('show');
+      document.getElementById('saveServerBtn').textContent = '保存修改';
+      document.getElementById('cancelEditBtn').classList.remove('hidden');
+      updateKindHints();
+      document.getElementById('srvName').focus();
+    }
+
+    function cancelEdit() {
+      editingServerId = null;
+      document.getElementById('srvName').value = '';
+      document.getElementById('srvUrl').value = '';
+      document.getElementById('srvUsername').value = '';
+      document.getElementById('srvKey').value = '';
+      document.getElementById('srvLibs').value = '';
+      document.getElementById('editBanner').classList.remove('show');
+      document.getElementById('saveServerBtn').textContent = '添加媒体库';
+      document.getElementById('cancelEditBtn').classList.add('hidden');
+      updateKindHints();
+    }
+
+    async function saveServer() {
+      const kind = document.getElementById('srvKind').value;
+      const name = document.getElementById('srvName').value.trim();
+      const base_url = document.getElementById('srvUrl').value.trim();
+      const username = document.getElementById('srvUsername').value.trim();
+      const api_key = document.getElementById('srvKey').value.trim();
+      const library_ids = document.getElementById('srvLibs').value
+        .split(',').map(s => s.trim()).filter(Boolean);
+
+      if (!name || !base_url) {
+        setToast('srvToast', '请填写媒体库名称与服务器地址', true);
+        return;
+      }
+      if (!editingServerId && !api_key) {
+        setToast('srvToast', '新增媒体库时请填写 API Key / Token / 密码', true);
+        return;
+      }
+      if ((kind === 'fnos' || kind === 'subsonic') && !username) {
+        setToast('srvToast', '飞牛音乐 / Subsonic 需要填写用户名', true);
+        return;
+      }
+
+      const payload = {
+        id: editingServerId || undefined,
+        name,
+        kind,
+        base_url,
+        username: username || undefined,
+        api_key: api_key || undefined,
+        library_ids,
+        enabled: true,
+      };
+      const res = await fetch(`${API}/servers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('srvToast', data.error || '保存失败', true);
+        return;
+      }
+      const msg = editingServerId ? '已更新媒体库配置' : '已添加媒体库';
+      setToast('srvToast', msg);
+      notify('success', msg);
+      cancelEdit();
+      await loadServers();
+      loadPlaylists();
+    }
+
+    async function testServer(id) {
+      setToast('srvToast', '正在连接媒体库...');
+      const res = await fetch(`${API}/servers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('srvToast', `连接失败: ${data.error || res.status}`, true);
+        return;
+      }
+      const names = (data.libraries || []).map(l => `${l.name}(${l.id})`).join(', ');
+      setToast('srvToast', `连接成功！发现媒体库: ${names || '默认音乐库'}`);
+    }
+
+    async function deleteServer(id) {
+      await fetch(`${API}/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (editingServerId === id) cancelEdit();
+      setToast('srvToast', '已删除媒体库');
+      await loadServers();
+      loadPlaylists();
+    }
+
+    function plKey(serverId, playlistId) {
+      return `${serverId}::${playlistId}`;
+    }
+
+    async function loadPlaylists() {
+      const serverId = document.getElementById('playlistServerFilter').value;
+      const list = document.getElementById('playlistList');
+      setToast('playlistToast', '正在拉取远端播放列表...');
+      const params = new URLSearchParams();
+      if (serverId) params.set('server_id', serverId);
+      try {
+        const res = await fetch(`${API}/playlists${params.toString() ? '?' + params.toString() : ''}`);
+        const data = await res.json();
+        if (!res.ok) {
+          setToast('playlistToast', `拉取失败: ${data.error || res.status}`, true);
+          return;
+        }
+        cachedPlaylists = data.playlists || [];
+        playlistTracksCache = {};
+        expandedPlaylistKey = null;
+        const errs = data.errors || [];
+        if (errs.length) {
+          setToast('playlistToast', `已拉取 ${cachedPlaylists.length} 个歌单（部分失败: ${errs.join('; ')}）`, true);
+        } else {
+          setToast('playlistToast', cachedPlaylists.length ? `已加载 ${cachedPlaylists.length} 个远端播放列表` : '');
+        }
+        renderPlaylists();
+      } catch (e) {
+        setToast('playlistToast', `拉取异常: ${e.message || e}`, true);
+        list.innerHTML = '';
+      }
+    }
+
+    function renderPlaylists() {
+      const list = document.getElementById('playlistList');
+      if (!cachedPlaylists.length) {
+        list.innerHTML = '<div class="meta">暂无远端播放列表（支持 Jellyfin / 飞牛音乐 / Plex / Subsonic 歌单，请先确保已添加媒体库并创建歌单）。</div>';
+        return;
+      }
+      list.innerHTML = cachedPlaylists.map((p, idx) => {
+        const meta = KIND_META[p.server_kind] || KIND_META.jellyfin;
+        const key = plKey(p.server_id, p.playlist_id);
+        const isOpen = expandedPlaylistKey === key;
+        const tracks = playlistTracksCache[key];
+        let tracksHtml = '';
+        if (isOpen) {
+          if (!tracks) {
+            tracksHtml = '<div class="playlist-tracks"><div class="meta">正在加载歌单曲目...</div></div>';
+          } else if (!tracks.length) {
+            tracksHtml = '<div class="playlist-tracks"><div class="meta">该播放列表为空。</div></div>';
+          } else {
+            tracksHtml = `<div class="playlist-tracks">${tracks.map((t, tidx) => `
+              <div class="item">
+                <div>
+                  <div class="title-line">
+                    <span class="meta">${tidx + 1}.</span>
+                    <span class="title-text">${esc(t.title)}</span>
+                  </div>
+                  <div class="meta">${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''} · ${fmtDur(t.duration_sec)}</div>
+                </div>
+                <button class="secondary" onclick="playPlaylist(${idx}, ${tidx}, false)">播放</button>
+              </div>`).join('')}</div>`;
+          }
+        }
+        const countPart = p.track_count ? `${p.track_count} 首` : '歌单';
+        const durPart = p.duration_sec ? ` · ${fmtDur(p.duration_sec)}` : '';
+        return `
+          <div class="playlist-block">
+            <div class="item">
+              <div>
+                <div class="title-line">
+                  <span class="badge ${esc(p.server_kind)}">${meta.label}</span>
+                  <span class="title-text">${esc(p.name)}</span>
+                </div>
+                <div class="meta">${esc(p.server_name)} · ${countPart}${durPart}</div>
+              </div>
+              <div class="row" style="flex-shrink:0;">
+                <button onclick="playPlaylist(${idx}, 0, false)">播放</button>
+                <button class="secondary" onclick="playPlaylist(${idx}, 0, true)">随机</button>
+                <button class="secondary" onclick="togglePlaylist(${idx})">${isOpen ? '收起' : '曲目'}</button>
+              </div>
+            </div>
+            ${tracksHtml}
+          </div>`;
+      }).join('');
+    }
+
+    async function togglePlaylist(idx) {
+      const p = cachedPlaylists[idx];
+      if (!p) return;
+      const key = plKey(p.server_id, p.playlist_id);
+      if (expandedPlaylistKey === key) {
+        expandedPlaylistKey = null;
+        renderPlaylists();
+        return;
+      }
+      expandedPlaylistKey = key;
+      renderPlaylists();
+      if (!playlistTracksCache[key]) {
+        try {
+          const res = await fetch(`${API}/playlists/${encodeURIComponent(p.server_id)}/${encodeURIComponent(p.playlist_id)}/tracks`);
+          const data = await res.json();
+          if (!res.ok) {
+            setToast('playlistToast', `获取曲目失败: ${data.error || res.status}`, true);
+            expandedPlaylistKey = null;
+            renderPlaylists();
+            return;
+          }
+          playlistTracksCache[key] = data.tracks || [];
+          renderPlaylists();
+        } catch (e) {
+          setToast('playlistToast', `获取曲目异常: ${e.message || e}`, true);
+          expandedPlaylistKey = null;
+          renderPlaylists();
+        }
+      }
+    }
+
+    async function playPlaylist(idx, startIndex = 0, shuffle = false) {
+      const p = cachedPlaylists[idx];
+      if (!p) return;
+      const device_id = document.getElementById('deviceSelect').value;
+      setToast('playlistToast', `正在加载并播放「${p.name}」...`);
+      const res = await fetch(`${API}/playlists/${encodeURIComponent(p.server_id)}/${encodeURIComponent(p.playlist_id)}/play`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id, start_index: startIndex, shuffle }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('playlistToast', `播放失败: ${data.error || res.status}`, true);
+        return;
+      }
+      const modeLabel = shuffle ? '随机播放' : '开始播放';
+      const msg = `${modeLabel}「${p.name}」（共 ${data.track_count || 0} 首）：${data.playing?.title || ''}`;
+      setToast('playlistToast', msg);
+      notify('success', msg);
+      loadQueue();
+    }
+
+    async function searchTracks() {
+      const q = document.getElementById('searchInput').value.trim();
+      const serverId = document.getElementById('searchServerFilter').value;
+      setToast('searchToast', '正在检索曲库...');
+      const params = new URLSearchParams({ q });
+      if (serverId) params.set('server_id', serverId);
+      const res = await fetch(`${API}/search?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('searchToast', `搜索失败: ${data.error || res.status}`, true);
+        return;
+      }
+      lastTracks = data.tracks || [];
+      setToast('searchToast', `找到 ${lastTracks.length} 首曲目`);
+      const list = document.getElementById('trackList');
+      if (!lastTracks.length) {
+        list.innerHTML = '<div class="meta">无匹配曲目，请检查关键词或先在下方添加并检测媒体库。</div>';
+        return;
+      }
+      list.innerHTML = lastTracks.map((t, idx) => `
+        <div class="item">
+          <div>
+            <div class="title-line">
+              <span class="title-text">${esc(t.title)}</span>
+              ${t.server_name ? `<span class="badge">${esc(t.server_name)}</span>` : ''}
+            </div>
+            <div class="meta">${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''} · ${fmtDur(t.duration_sec)}</div>
+          </div>
+          <button onclick="playIndex(${idx})">播放</button>
+        </div>`).join('');
+    }
+
+    async function playIndex(idx) {
+      const device_id = document.getElementById('deviceSelect').value;
+      const res = await fetch(`${API}/play`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id, tracks: lastTracks, start_index: idx }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('searchToast', `推送失败: ${data.error || res.status}`, true);
+        return;
+      }
+      setToast('searchToast', `已推送至音箱: ${data.playing?.title || ''}`);
+      notify('success', `正在播放: ${data.playing?.title || ''}`);
+      loadQueue();
+    }
+
+    async function loadQueue() {
+      const device_id = document.getElementById('deviceSelect').value;
+      const res = await fetch(`${API}/queue?device_id=${encodeURIComponent(device_id)}`);
+      const data = await res.json();
+      if (data.loop_mode) document.getElementById('loopMode').value = data.loop_mode;
+      const list = document.getElementById('queueList');
+      const tracks = data.tracks || [];
+      if (!tracks.length) {
+        list.innerHTML = '<div class="meta">当前播放列表为空，请在上方搜索曲目点击播放或语音点歌。</div>';
+        return;
+      }
+      list.innerHTML = tracks.map((t, idx) => {
+        const active = idx === data.current_index;
+        return `
+          <div class="item ${active ? 'active' : ''}">
+            <div>
+              <div class="title-line">
+                ${active ? '<span class="badge">播放中</span>' : ''}
+                <span class="title-text">${esc(t.title)}</span>
+              </div>
+              <div class="meta">${esc(t.artist)}${t.server_name ? ' · ' + esc(t.server_name) : ''} · ${fmtDur(t.duration_sec)}</div>
+            </div>
+            ${active ? '' : `<button class="secondary" onclick="jumpTo(${idx})">播放</button>`}
+          </div>`;
+      }).join('');
+    }
+
+    async function jumpTo(index) {
+      const device_id = document.getElementById('deviceSelect').value;
+      const res = await fetch(`${API}/queue/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id, action: 'jump', index }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('queueToast', data.error || '切歌失败', true);
+        return;
+      }
+      setToast('queueToast', `正在播放: ${data.playing?.title || ''}`);
+      loadQueue();
+    }
+
+    async function ctrl(action) {
+      const device_id = document.getElementById('deviceSelect').value;
+      const res = await fetch(`${API}/queue/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id, action }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setToast('queueToast', data.error || '操作失败', true);
+        return;
+      }
+      setToast('queueToast', '');
+      loadQueue();
+    }
+
+    async function setLoopMode() {
+      const device_id = document.getElementById('deviceSelect').value;
+      const loop_mode = document.getElementById('loopMode').value;
+      await fetch(`${API}/queue/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id, action: 'loop_mode', loop_mode }),
+      });
+    }
+
+    function fmtDur(sec) {
+      if (!sec) return '--:--';
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function applyTheme(t) {
+      const mode = t === 'light' || t === 'dark' || t === 'system' ? t : 'system';
+      const resolved = mode === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : mode;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
+    }
+    try {
+      applyTheme(localStorage.getItem('xa-theme') || 'system');
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        const saved = localStorage.getItem('xa-theme') || 'system';
+        if (saved === 'system') applyTheme('system');
+      });
+    } catch {}
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'xa:context' && e.data.theme) applyTheme(e.data.theme);
+    });
+
+    async function loadMusicSettings() {
+      try {
+        const [sRes, dRes] = await Promise.all([fetch(`${API}/settings`), fetch('/api/v1/devices')]);
+        if (dRes.ok) {
+          const devs = await dRes.json();
+          const sel = document.getElementById('cfgDefaultDevice');
+          sel.innerHTML = '<option value="">自动选择首个在线音箱</option>' +
+            devs.filter(d => !d.hidden).map(d => `<option value="${esc(d.device_id)}">${esc(d.name || d.device_id)} (${esc(d.device_id)})</option>`).join('');
+        }
+        if (sRes.ok) {
+          const st = await sRes.json();
+          document.getElementById('cfgStreamMode').value = st.stream_mode || 'direct';
+          document.getElementById('cfgPublicBaseUrl').value = st.public_base_url || '';
+          document.getElementById('cfgDefaultDevice').value = st.default_device_id || '';
+        }
+      } catch {}
+    }
+
+    async function saveMusicSettings() {
+      const stream_mode = document.getElementById('cfgStreamMode').value;
+      const public_base_url = document.getElementById('cfgPublicBaseUrl').value.trim();
+      const default_device_id = document.getElementById('cfgDefaultDevice').value || null;
+      const res = await fetch(`${API}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stream_mode, public_base_url, default_device_id }),
+      });
+      if (res.ok) {
+        setToast('settingsToast', '播放设置已保存并生效');
+        notify('success', '音乐库播放设置已保存');
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setToast('settingsToast', err.error || '保存失败', true);
+      }
+    }
+
+    updateKindHints();
+    loadDevices();
+    loadServers().then(() => loadPlaylists());
+    loadQueue();
+    loadMusicSettings();
+  </script>
+</body>
+</html>

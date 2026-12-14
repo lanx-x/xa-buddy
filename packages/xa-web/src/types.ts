@@ -1,0 +1,217 @@
+export type InputKind = 'audio_stream' | 'transcript'
+export type OutputCapability = 'pcm_stream' | 'media_url' | 'native_tts'
+
+export interface InputProviderDesc {
+  id: string
+  label: string
+  description: string
+  kind: InputKind
+  diagram_svg?: string
+}
+
+export interface SpeakerCapabilities {
+  inputs: InputProviderDesc[]
+  outputs: OutputCapability[]
+}
+
+export interface DeviceSummary {
+  device_id: string
+  name: string
+  model: string
+  online: boolean
+  mode: 'enhanced_lan' | 'enhanced_reverse' | 'cloud'
+  playback_status: 'playing' | 'paused' | 'idle'
+  capabilities: string[]
+  host?: string | null
+  ws_port?: number | null
+  hostname?: string | null
+  agent_version?: string | null
+  firmware_version?: string | null
+  mic_muted?: boolean | null
+  sn?: string | null
+  mac?: string | null
+  vendor?: string
+  speaker_caps?: SpeakerCapabilities
+  input_provider_id?: string | null
+  input_provider_active?: string | null
+  input_provider_detail?: string | null
+  has_lan?: boolean
+  has_cloud?: boolean
+  hidden?: boolean
+}
+
+export interface XiaomiCloudAccountStatus {
+  user_id: string
+  cloud_devices_count: number
+  last_sync_ms?: number | null
+  last_error?: string | null
+}
+
+export interface XiaomiCloudStatus {
+  accounts: XiaomiCloudAccountStatus[]
+}
+
+export interface QrStartResponse {
+  session_id: string
+  qr_url: string
+  login_url: string
+  timeout_sec: number
+}
+
+export interface DiscoveredDevice {
+  ip: string
+  device: {
+    device_id: string
+    model: string
+    hostname: string
+    ws_port: number
+    agent_version: string
+    capabilities: string[]
+  }
+}
+
+export interface SkillSummary {
+  id: string
+  name: string
+  version: string
+  description: string
+  icon?: string | null
+  source?: 'builtin' | 'custom' | string
+  enabled: boolean
+  status: 'running' | 'stopped' | 'error'
+  error?: string | null
+  ui_mount?: string | null
+  api_mount: string
+  triggers: {
+    priority: number
+    keywords: string[]
+    regex: string[]
+    events: string[]
+    wake_words?: string[]
+  }
+  triggers_customized?: boolean
+  config_schema?: Record<string, unknown> | null
+}
+
+export interface SkillPathsMeta {
+  skills_dir: string
+  custom_skills_dir: string
+}
+
+export interface SkillLogEntry {
+  ts_ms: number
+  stream: 'stdout' | 'stderr' | 'system' | string
+  line: string
+}
+
+export interface ServerLogEntry {
+  id: number
+  ts_ms: number
+  level: string
+  target: string
+  category: 'cloud' | 'skill' | 'playback' | 'voice' | 'device' | 'system' | string
+  message: string
+}
+
+export interface DndPolicy {
+  enabled: boolean
+  start_time: string
+  end_time: string
+  resume_music_after_interrupt: boolean
+}
+
+export interface HttpApiConfig {
+  enabled: boolean
+  token: string
+  default_device_id?: string | null
+}
+
+export interface QueueSnapshot {
+  dnd: DndPolicy
+  dnd_active_now: boolean
+  devices: {
+    device_id: string
+    active: boolean
+    pending_count: number
+  }[]
+}
+
+export interface ActivityEntry {
+  id: string
+  ts: string
+  type: string
+  summary: string
+  raw: unknown
+}
+
+export interface RemoteCatalogSkill {
+  id: string
+  name: string
+  version: string
+  description: string
+  author?: string | null
+  icon?: string | null
+  download_url: string
+  homepage?: string | null
+  keywords: string[]
+  source_id: string
+  source_name: string
+  installed: boolean
+  installed_version?: string | null
+  has_update: boolean
+}
+
+export interface RemoteSourceCatalog {
+  id: string
+  name: string
+  url: string
+  enabled: boolean
+  ok: boolean
+  error?: string | null
+  description?: string | null
+  skills: RemoteCatalogSkill[]
+}
+
+export interface HostedAgentInfo {
+  available: boolean
+  arch: string
+  version: string
+  sha256?: string | null
+  size_bytes?: number | null
+  source?: string | null
+}
+
+export interface VoiceEngineSettings {
+  enabled: boolean
+  url: string
+  token?: string | null
+  wake_mode: 'custom' | 'pretrained'
+  global_wake_words: string[]
+  oww_models: string[]
+  oww_threshold: number
+  asr_mode: 'local_hotwords' | 'local_sensevoice' | 'remote'
+  asr_extra_hotwords: string[]
+  asr_remote_url: string
+  asr_remote_api_key?: string | null
+  asr_remote_model: string
+  default_tts_voice: string
+  default_tts_speed: number
+}
+
+export interface UplinkStreamInfo {
+  device_id: string
+  stream_id: number
+  sample_rate: number
+  channels: number
+  format: string
+  s32_shift: number
+  frames_forwarded: number
+}
+
+export interface VoiceEngineSnapshot {
+  settings: VoiceEngineSettings
+  connected: boolean
+  last_error?: string | null
+  active_uplinks: UplinkStreamInfo[]
+  available_oww_models?: string[]
+}

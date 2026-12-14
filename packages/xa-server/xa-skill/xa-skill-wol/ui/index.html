@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>局域网唤醒 (WoL) - xa-companion</title>
+  <style>
+    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 18px;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-size: 14px; line-height: 1.5;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
+    .stack { display: flex; flex-direction: column; gap: 14px; max-width: 920px; }
+    .card {
+      background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
+      border-radius: 16px; padding: 16px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+      transition: box-shadow 0.2s ease;
+    }
+    .card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: #475569; }
+    input, select, button {
+      font: inherit; font-size: 13px; border-radius: 10px;
+      border: 1px solid var(--border); padding: 8px 12px;
+      background: #f8fafc; color: var(--text);
+      transition: all 0.18s ease;
+    }
+    input:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
+    input { min-width: 0; }
+    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; }
+    button:hover { opacity: 0.92; transform: translateY(-0.5px); }
+    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
+    button.secondary:hover { background: #e2e8f0; }
+    button.ok { background: #10b981; color: #fff; }
+    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
+    .list { display: flex; flex-direction: column; gap: 10px; }
+    .item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 14px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0; flex-wrap: wrap; }
+    .meta { font-size: 12px; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .badge { display: inline-flex; align-items: center; font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+    .badge.ok { background: #d1fae5; color: #047857; }
+    .badge.kw { background: #eef2ff; color: #4338ca; }
+    .badge.off { background: #f1f5f9; color: #64748b; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .toast { font-size: 12px; color: var(--ok); min-height: 16px; font-weight: 500; }
+    /* Dark theme */
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185;
+    }
+    html[data-theme="dark"] h3 { color: #f1f5f9; }
+    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .card:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
+    html[data-theme="dark"] label.field { color: #cbd5e1; }
+    html[data-theme="dark"] input, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
+    html[data-theme="dark"] input::placeholder { color: #64748b; }
+    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
+    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
+    html[data-theme="dark"] button.secondary:hover { background: #334155; }
+    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
+    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
+    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .badge.ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+    html[data-theme="dark"] .badge.kw { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+    html[data-theme="dark"] .badge.off { background: #1e293b; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="stack">
+    <div class="row" style="justify-content: space-between;">
+      <div>
+        <h2>局域网唤醒 (Wake-on-LAN)</h2>
+        <div class="meta">说出「唤醒 + 主机名/别名」或直接点击下方按钮发送魔术包开机</div>
+      </div>
+      <div class="row">
+        <span id="hostCountBadge" class="badge off">0 台主机</span>
+        <button class="secondary" onclick="loadAll()">刷新</button>
+      </div>
+    </div>
+    <div id="toast" class="toast"></div>
+
+    <!-- 1. 可唤醒主机列表 -->
+    <div class="card">
+      <h3>可唤醒主机列表</h3>
+      <div id="hostList" class="list">
+        <div class="meta">正在加载主机列表...</div>
+      </div>
+    </div>
+
+    <!-- 2. 添加 / 编辑主机 -->
+    <div class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+        <h3 id="formTitle" style="margin: 0;">添加可唤醒主机</h3>
+        <button id="cancelEditBtn" class="secondary" style="display: none;" onclick="resetForm()">取消编辑</button>
+      </div>
+      <div class="grid2">
+        <label class="field">
+          主机名称
+          <input id="fName" placeholder="如：台式机" />
+        </label>
+        <label class="field">
+          语音别名（逗号分隔，可选）
+          <input id="fAliases" placeholder="如：电脑, 主力机" />
+        </label>
+        <label class="field">
+          MAC 地址
+          <input id="fMac" class="mono" placeholder="AA:BB:CC:DD:EE:FF" />
+        </label>
+        <label class="field">
+          发包方式
+          <select id="fVia">
+            <option value="server">服务端直发 (server)</option>
+          </select>
+        </label>
+        <label class="field">
+          广播地址
+          <input id="fBroadcast" class="mono" value="255.255.255.255" placeholder="255.255.255.255" />
+        </label>
+        <label class="field">
+          UDP 端口
+          <input id="fPort" type="number" min="1" max="65535" value="9" />
+        </label>
+      </div>
+      <div class="row" style="margin-top: 12px;">
+        <button id="saveHostBtn" onclick="saveHost()">添加主机</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API = '/skills/wol/api';
+    let hosts = [];
+    let editingIndex = -1;
+
+    function notify(level, message) {
+      const t = document.getElementById('toast');
+      t.style.color = level === 'error' ? 'var(--danger)' : 'var(--ok)';
+      t.textContent = message;
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: 'xa:toast', level, message }, '*');
+      }
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    async function loadAll() {
+      try {
+        const [cRes, dRes] = await Promise.all([fetch(`${API}/config`), fetch('/api/v1/devices')]);
+        if (dRes.ok) {
+          const devs = await dRes.json();
+          const sel = document.getElementById('fVia');
+          const cur = sel.value;
+          sel.innerHTML = '<option value="server">服务端直发 (server)</option>' +
+            devs.filter(d => !d.hidden).map(d => `<option value="${esc(d.device_id)}">由音箱代发: ${esc(d.name || d.device_id)} (${esc(d.device_id)})</option>`).join('');
+          if (cur) sel.value = cur;
+        }
+        const cfg = await cRes.json();
+        hosts = Array.isArray(cfg.hosts) ? cfg.hosts : [];
+        const badge = document.getElementById('hostCountBadge');
+        badge.className = hosts.length ? 'badge ok' : 'badge off';
+        badge.textContent = `${hosts.length} 台主机`;
+        renderHosts();
+      } catch (err) {
+        notify('error', '读取主机列表失败: ' + err);
+      }
+    }
+
+    function renderHosts() {
+      const el = document.getElementById('hostList');
+      if (!hosts.length) {
+        el.innerHTML = '<div class="meta">暂无可唤醒主机，请在下方添加。</div>';
+        return;
+      }
+      el.innerHTML = hosts.map((h, idx) => {
+        const aliases = (h.aliases || []).map(a => `<span class="badge kw">${esc(a)}</span>`).join('');
+        const viaLabel = !h.via_device_id || h.via_device_id === 'server' ? '服务端直发' : `音箱代发: ${h.via_device_id}`;
+        return `
+          <div class="item">
+            <div style="flex: 1; min-width: 220px;">
+              <div class="row" style="gap: 6px;">
+                <strong>${esc(h.name)}</strong>
+                <span class="badge off mono">${esc(h.mac)}</span>
+                <span class="meta">${esc(viaLabel)} · ${esc(h.broadcast || '255.255.255.255')}:${h.port || 9}</span>
+              </div>
+              ${aliases ? `<div class="chips">${aliases}</div>` : ''}
+            </div>
+            <div class="row">
+              <button class="ok" onclick="wakeHost('${esc(h.name)}')">⚡ 立即唤醒</button>
+              <button class="secondary" onclick="editHost(${idx})">编辑</button>
+              <button class="danger" onclick="deleteHost(${idx})">删除</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function editHost(idx) {
+      const h = hosts[idx];
+      if (!h) return;
+      editingIndex = idx;
+      document.getElementById('formTitle').textContent = `编辑主机：${h.name}`;
+      document.getElementById('saveHostBtn').textContent = '保存修改';
+      document.getElementById('cancelEditBtn').style.display = '';
+      document.getElementById('fName').value = h.name || '';
+      document.getElementById('fAliases').value = (h.aliases || []).join(', ');
+      document.getElementById('fMac').value = h.mac || '';
+      document.getElementById('fBroadcast').value = h.broadcast || '255.255.255.255';
+      document.getElementById('fPort').value = h.port || 9;
+      document.getElementById('fVia').value = h.via_device_id || 'server';
+    }
+
+    function resetForm() {
+      editingIndex = -1;
+      document.getElementById('formTitle').textContent = '添加可唤醒主机';
+      document.getElementById('saveHostBtn').textContent = '添加主机';
+      document.getElementById('cancelEditBtn').style.display = 'none';
+      document.getElementById('fName').value = '';
+      document.getElementById('fAliases').value = '';
+      document.getElementById('fMac').value = '';
+      document.getElementById('fBroadcast').value = '255.255.255.255';
+      document.getElementById('fPort').value = 9;
+      document.getElementById('fVia').value = 'server';
+    }
+
+    async function persistHosts(nextHosts, okMsg) {
+      const res = await fetch(`${API}/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hosts: nextHosts }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        notify('error', err.error || '保存失败');
+        return false;
+      }
+      notify('success', okMsg);
+      await loadAll();
+      return true;
+    }
+
+    async function saveHost() {
+      const name = document.getElementById('fName').value.trim();
+      const mac = document.getElementById('fMac').value.trim();
+      const aliases = document.getElementById('fAliases').value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+      const broadcast = document.getElementById('fBroadcast').value.trim() || '255.255.255.255';
+      const port = Math.max(1, Math.min(65535, parseInt(document.getElementById('fPort').value, 10) || 9));
+      const via_device_id = document.getElementById('fVia').value || 'server';
+
+      if (!name || !mac) {
+        notify('error', '请填写主机名称与 MAC 地址');
+        return;
+      }
+      const host = { name, aliases, mac, broadcast, port, via_device_id, use_source_speaker: false };
+      const next = [...hosts];
+      if (editingIndex >= 0) next[editingIndex] = host;
+      else next.push(host);
+      const ok = await persistHosts(next, editingIndex >= 0 ? '主机配置已更新' : '已添加主机');
+      if (ok) resetForm();
+    }
+
+    async function deleteHost(idx) {
+      const next = hosts.filter((_, i) => i !== idx);
+      await persistHosts(next, '已删除主机');
+      if (editingIndex === idx) resetForm();
+    }
+
+    async function wakeHost(name) {
+      try {
+        const res = await fetch(`${API}/wake/${encodeURIComponent(name)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          notify('success', `已向 ${data.host || name} (${data.mac || ''}) 发送唤醒魔术包`);
+        } else {
+          notify('error', data.error || `唤醒失败 (HTTP ${res.status})`);
+        }
+      } catch (err) {
+        notify('error', '发送唤醒请求失败: ' + err);
+      }
+    }
+
+    function applyTheme(t) {
+      const mode = t === 'light' || t === 'dark' || t === 'system' ? t : 'system';
+      const resolved = mode === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : mode;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
+    }
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'xa:context' && e.data.theme) {
+        applyTheme(e.data.theme);
+      }
+    });
+    try {
+      applyTheme(localStorage.getItem('xa-theme') || 'system');
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        const saved = localStorage.getItem('xa-theme') || 'system';
+        if (saved === 'system') applyTheme('system');
+      });
+    } catch (_) {}
+
+    loadAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Webhook 网关 - xa-companion</title>
+  <style>
+    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; --amber: #f59e0b; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 18px;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-size: 14px; line-height: 1.5;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
+    .stack { display: flex; flex-direction: column; gap: 14px; max-width: 960px; margin: 0 auto; }
+    .card {
+      background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
+      border-radius: 16px; padding: 16px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+      transition: box-shadow 0.2s ease;
+    }
+    .card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: #475569; }
+    input, textarea, select, button {
+      font: inherit; font-size: 13px; border-radius: 10px;
+      border: 1px solid var(--border); padding: 8px 12px;
+      background-color: #f8fafc; color: var(--text);
+      transition: all 0.18s ease;
+    }
+    select {
+      appearance: none; -webkit-appearance: none;
+      padding-right: 34px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      background-size: 14px 14px;
+    }
+    textarea { resize: vertical; min-height: 64px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
+    input { min-width: 0; }
+    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; }
+    button:hover { opacity: 0.92; transform: translateY(-0.5px); }
+    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
+    button.secondary:hover { background: #e2e8f0; }
+    button.ok { background: #10b981; color: #fff; }
+    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
+    .list { display: flex; flex-direction: column; gap: 10px; }
+    .item { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 12px 14px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0; flex-wrap: wrap; }
+    .meta { font-size: 12px; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .badge { display: inline-flex; align-items: center; font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+    .badge.ok { background: #d1fae5; color: #047857; }
+    .badge.kw { background: #eef2ff; color: #4338ca; }
+    .badge.re { background: #fef3c7; color: #b45309; }
+    .badge.off { background: #f1f5f9; color: #64748b; }
+    .badge.get { background: #dbeafe; color: #1d4ed8; }
+    .badge.post { background: #dcfce7; color: #15803d; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .toast { font-size: 12px; color: var(--ok); min-height: 16px; font-weight: 500; }
+    .toast.err { color: var(--danger); }
+    pre.result {
+      margin: 10px 0 0; padding: 12px; border-radius: 12px;
+      background: #0f172a; color: #a7f3d0; font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    }
+    details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--accent); user-select: none; }
+
+    /* Dark theme */
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185; --amber: #fbbf24;
+    }
+    html[data-theme="dark"] h3 { color: #f1f5f9; }
+    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .card:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
+    html[data-theme="dark"] label.field { color: #cbd5e1; }
+    html[data-theme="dark"] input, html[data-theme="dark"] textarea, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
+    html[data-theme="dark"] select {
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      background-size: 14px 14px;
+    }
+    html[data-theme="dark"] input::placeholder, html[data-theme="dark"] textarea::placeholder { color: #64748b; }
+    html[data-theme="dark"] input:focus, html[data-theme="dark"] textarea:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
+    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
+    html[data-theme="dark"] button.secondary:hover { background: #334155; }
+    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
+    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
+    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .badge.ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+    html[data-theme="dark"] .badge.kw { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+    html[data-theme="dark"] .badge.re { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    html[data-theme="dark"] .badge.off { background: #1e293b; color: #94a3b8; }
+    html[data-theme="dark"] .badge.get { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
+    html[data-theme="dark"] .badge.post { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+    html[data-theme="dark"] pre.result { background: #020617; border: 1px solid #1f2937; }
+  </style>
+</head>
+<body>
+  <div class="stack">
+    <div id="toast" class="toast"></div>
+
+    <!-- 协议速查 -->
+    <div class="card">
+      <details>
+        <summary>外部服务返回协议速查（v2 标准）</summary>
+        <pre class="result" style="margin-top: 10px;">1) 直接返回音频流（Content-Type: audio/* 或 application/octet-stream）
+   - GET 请求：实时透传代理给音箱（支持直播电台、内网/鉴权流）
+   - POST 分块流（无 Content-Length）：LivePipe 边收边播（流式 TTS 零等待）
+   - POST 有限长度（&lt;= 32MB）：短时缓存 + Range 206 支持
+
+2) 返回标准 JSON 动作协议（Content-Type: application/json）
+   // 单动作：
+   { "type": "speak", "text": "当前室内温度 24 度" }
+   { "type": "play", "url": "https://example.com/live.mp3", "proxy": true, "headers": { "Authorization": "Bearer xxx" } }
+   { "type": "control", "action": "volume", "value": 45 }
+
+   // 多动作（按顺序执行）：
+   {
+     "actions": [
+       { "type": "control", "action": "volume", "value": 45 },
+       { "type": "speak", "text": "即将为你播放早间新闻" },
+       { "type": "play", "url": "https://example.com/news.mp3", "proxy": true }
+     ]
+   }
+
+3) 返回纯文本（Content-Type: text/plain）
+   直接作为 TTS 文本播报。
+
+4) 204 No Content / 空正文
+   静默执行，或播报规则配置的兜底回复（fallback_reply）。</pre>
+      </details>
+    </div>
+
+    <!-- 1. 规则列表 -->
+    <div class="card">
+      <h3>已配置规则</h3>
+      <div id="ruleList" class="list">
+        <div class="meta">正在加载规则...</div>
+      </div>
+    </div>
+
+    <!-- 2. 添加 / 编辑规则 -->
+    <div class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+        <h3 id="formTitle" style="margin: 0;">添加规则</h3>
+        <button id="cancelEditBtn" class="secondary" style="display: none;" onclick="resetForm()">取消编辑</button>
+      </div>
+      <div class="grid2">
+        <label class="field">
+          规则名称
+          <input id="fName" placeholder="如：自建流式 TTS / 查天气 / 切显示器" />
+        </label>
+        <label class="field">
+          规则 ID（唯一标识）
+          <input id="fId" placeholder="留空自动生成" />
+        </label>
+        <label class="field">
+          触发关键词（逗号分隔）
+          <input id="fKeywords" placeholder="如：切到HDMI1, 播放新闻" />
+        </label>
+        <label class="field">
+          触发正则（可选，逗号分隔；支持捕获组 {{match.1}}）
+          <input id="fRegex" placeholder="如：^查一下(.+)天气$" />
+        </label>
+        <label class="field">
+          HTTP 请求方法
+          <select id="fMethod" onchange="updateMethodState()">
+            <option value="POST">POST</option>
+            <option value="GET">GET</option>
+            <option value="PUT">PUT</option>
+            <option value="PATCH">PATCH</option>
+            <option value="DELETE">DELETE</option>
+          </select>
+        </label>
+        <label class="field">
+          超时时间（毫秒）
+          <input id="fTimeout" type="number" min="500" max="60000" value="10000" />
+        </label>
+      </div>
+      <label class="field" style="margin-top: 10px;">
+        目标 URL（支持 {{text}} / {{match.1}} / {{device_id}} / {{rule_id}}，自动 URL 编码）
+        <input id="fUrl" class="mono" placeholder="http://10.0.0.5:8080/tts?q={{match.1}}" />
+      </label>
+      <label id="bodyFieldWrap" class="field" style="margin-top: 10px;">
+        自定义请求 Body（留空则发送默认 JSON；支持 {{text}} / {{match.1}} / {{device_id}} / {{dialog_id}}）
+        <textarea id="fBody" placeholder='例如：{"city": "{{match.1}}", "device": "{{device_id}}"}'></textarea>
+      </label>
+      <div class="grid2" style="margin-top: 10px;">
+        <label class="field">
+          自定义 Headers（每行 Key: Value）
+          <textarea id="fHeaders" placeholder="Authorization: Bearer your-token"></textarea>
+        </label>
+        <label class="field">
+          兜底回复（204、空响应或「仅触发」模式时播报，留空则静默）
+          <input id="fFallback" placeholder="如：已执行" />
+        </label>
+      </div>
+      <label class="row" style="margin-top: 10px; cursor: pointer; font-size: 13px; font-weight: 600;">
+        <input id="fIgnoreResp" type="checkbox" style="width: auto;" />
+        仅触发（忽略响应体，适合第三方接口；HTTP 2xx 即视为成功）
+      </label>
+      <div class="row" style="margin-top: 12px;">
+        <button id="saveBtn" onclick="saveRule()">保存规则</button>
+        <button class="secondary" onclick="resetForm()">清空表单</button>
+      </div>
+    </div>
+
+    <!-- 3. 代理流基地址设置 -->
+    <div class="card">
+      <h3>代理音频流设置</h3>
+      <div class="row">
+        <label class="field" style="flex: 1; min-width: 260px;">
+          代理推流基地址（Docker / 跨网段场景必填，如 http://10.0.0.5:37890；留空自动探测局域网 IP）
+          <input id="cfgPublicBase" class="mono" placeholder="http://10.0.0.5:37890" />
+        </label>
+        <button style="margin-top: 18px;" onclick="saveGlobalSettings()">保存设置</button>
+      </div>
+    </div>
+
+    <!-- 4. 在线测试 -->
+    <div class="card">
+      <h3>规则匹配与联调测试</h3>
+      <div class="row">
+        <input id="testText" style="flex: 1; min-width: 220px;" placeholder="输入模拟语音，如：查一下北京天气" />
+        <button class="secondary" onclick="runTest(true)">仅预览请求（Dry Run）</button>
+        <button class="ok" onclick="runTest(false)">真实请求外部服务</button>
+      </div>
+      <pre id="testOutput" class="result" style="display: none;"></pre>
+    </div>
+  </div>
+
+  <script>
+    const API = '/skills/webhook/api';
+    let config = { public_base_url: null, rules: [] };
+    let editingId = null;
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = isErr ? 'toast err' : 'toast';
+    }
+
+    function splitCsv(raw) {
+      return String(raw || '').split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+    }
+
+    function parseHeaders(raw) {
+      const out = {};
+      for (const line of String(raw || '').split('\n')) {
+        const idx = line.indexOf(':');
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k) out[k] = v;
+        }
+      }
+      return out;
+    }
+
+    function formatHeaders(obj) {
+      return Object.entries(obj || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+    }
+
+    function updateMethodState() {
+      const m = document.getElementById('fMethod').value;
+      document.getElementById('bodyFieldWrap').style.display = (m === 'GET' || m === 'DELETE') ? 'none' : 'flex';
+    }
+
+    async function loadConfig() {
+      try {
+        const res = await fetch(`${API}/config`);
+        config = await res.json();
+        config.rules = config.rules || [];
+        document.getElementById('cfgPublicBase').value = config.public_base_url || '';
+        renderRules();
+      } catch (err) {
+        showToast('加载配置失败：' + err.message, true);
+      }
+    }
+
+    function renderRules() {
+      const list = document.getElementById('ruleList');
+      // const badge = document.getElementById('ruleCountBadge');
+      // badge.textContent = `${config.rules.length} 条规则`;
+      // badge.className = config.rules.length ? 'badge ok' : 'badge off';
+
+      if (!config.rules.length) {
+        list.innerHTML = '<div class="meta">暂无规则，请在下方表单添加。</div>';
+        return;
+      }
+
+      list.innerHTML = config.rules.map(r => {
+        const method = (r.method || 'POST').toUpperCase();
+        const mClass = method === 'GET' ? 'get' : 'post';
+        const kwChips = (r.keywords || []).map(k => `<span class="badge kw">${esc(k)}</span>`).join('');
+        const reChips = (r.regex || []).map(p => `<span class="badge re mono">/${esc(p)}/</span>`).join('');
+        return `
+          <div class="item">
+            <div style="flex: 1; min-width: 240px;">
+              <div class="row">
+                <span class="badge ${mClass}">${esc(method)}</span>
+                ${r.ignore_response ? '<span class="badge off">仅触发</span>' : ''}
+                <strong>${esc(r.name || r.id)}</strong>
+                <span class="meta mono">${esc(r.id)}</span>
+              </div>
+              <div class="meta mono" style="margin-top: 4px; word-break: break-all;">${esc(r.url)}</div>
+              <div class="chips">${kwChips}${reChips}</div>
+            </div>
+            <div class="row">
+              <button class="secondary" onclick="editRule('${esc(r.id)}')">编辑</button>
+              <button class="danger" onclick="deleteRule('${esc(r.id)}')">删除</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function editRule(id) {
+      const r = config.rules.find(x => x.id === id);
+      if (!r) return;
+      editingId = id;
+      document.getElementById('formTitle').textContent = `编辑规则：${r.name || r.id}`;
+      document.getElementById('cancelEditBtn').style.display = 'inline-block';
+      document.getElementById('fId').value = r.id;
+      document.getElementById('fId').disabled = true;
+      document.getElementById('fName').value = r.name || '';
+      document.getElementById('fKeywords').value = (r.keywords || []).join(', ');
+      document.getElementById('fRegex').value = (r.regex || []).join(', ');
+      document.getElementById('fMethod').value = (r.method || 'POST').toUpperCase();
+      document.getElementById('fTimeout').value = r.timeout_ms || 10000;
+      document.getElementById('fUrl').value = r.url || '';
+      document.getElementById('fBody').value = r.body_template || '';
+      document.getElementById('fHeaders').value = formatHeaders(r.headers);
+      document.getElementById('fFallback').value = r.fallback_reply || '';
+      document.getElementById('fIgnoreResp').checked = !!r.ignore_response;
+      updateMethodState();
+    }
+
+    function resetForm() {
+      editingId = null;
+      document.getElementById('formTitle').textContent = '添加规则';
+      document.getElementById('cancelEditBtn').style.display = 'none';
+      document.getElementById('fId').value = '';
+      document.getElementById('fId').disabled = false;
+      document.getElementById('fName').value = '';
+      document.getElementById('fKeywords').value = '';
+      document.getElementById('fRegex').value = '';
+      document.getElementById('fMethod').value = 'POST';
+      document.getElementById('fTimeout').value = 10000;
+      document.getElementById('fUrl').value = '';
+      document.getElementById('fBody').value = '';
+      document.getElementById('fHeaders').value = '';
+      document.getElementById('fFallback').value = '';
+      document.getElementById('fIgnoreResp').checked = false;
+      updateMethodState();
+    }
+
+    async function persistConfig(nextCfg, msg) {
+      try {
+        const res = await fetch(`${API}/config`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(nextCfg),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '保存失败');
+        if (!Array.isArray(data.rules)) {
+          throw new Error('后端仍是旧版 xa-skill-webhook 进程，请先重新构建并重启 xa-server / webhook 技能');
+        }
+        config = data;
+        renderRules();
+        showToast(msg);
+      } catch (err) {
+        showToast('保存失败：' + err.message, true);
+      }
+    }
+
+    async function saveRule() {
+      const url = document.getElementById('fUrl').value.trim();
+      const keywords = splitCsv(document.getElementById('fKeywords').value);
+      const regex = splitCsv(document.getElementById('fRegex').value);
+      if (!url) return showToast('请填写目标 URL', true);
+      if (!keywords.length && !regex.length) return showToast('请至少填写一个触发关键词或正则表达式', true);
+
+      const id = editingId || document.getElementById('fId').value.trim() || ('rule-' + Math.random().toString(36).slice(2, 8));
+      const rule = {
+        id,
+        name: document.getElementById('fName').value.trim() || id,
+        keywords,
+        regex,
+        method: document.getElementById('fMethod').value,
+        url,
+        body_template: document.getElementById('fBody').value,
+        headers: parseHeaders(document.getElementById('fHeaders').value),
+        timeout_ms: Number(document.getElementById('fTimeout').value) || 10000,
+        fallback_reply: document.getElementById('fFallback').value.trim(),
+        ignore_response: document.getElementById('fIgnoreResp').checked,
+      };
+
+      const nextRules = config.rules.filter(r => r.id !== id);
+      nextRules.push(rule);
+      await persistConfig({ ...config, rules: nextRules }, `规则「${rule.name}」已保存并同步触发词`);
+      resetForm();
+    }
+
+    async function deleteRule(id) {
+      if (!confirm(`确定删除规则 ${id} 吗？`)) return;
+      const nextRules = config.rules.filter(r => r.id !== id);
+      await persistConfig({ ...config, rules: nextRules }, `规则 ${id} 已删除`);
+      if (editingId === id) resetForm();
+    }
+
+    async function saveGlobalSettings() {
+      const base = document.getElementById('cfgPublicBase').value.trim() || null;
+      await persistConfig({ ...config, public_base_url: base }, '代理流基地址已保存');
+    }
+
+    async function runTest(dryRun) {
+      const text = document.getElementById('testText').value.trim();
+      if (!text) return showToast('请输入测试语音文本', true);
+      const out = document.getElementById('testOutput');
+      out.style.display = 'block';
+      out.textContent = dryRun ? '正在匹配并渲染请求...' : '正在请求外部服务...';
+      try {
+        const res = await fetch(`${API}/test`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, dry_run: dryRun }),
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        out.textContent = '请求失败：' + err.message;
+      }
+    }
+
+    function applyTheme(t) {
+      const mode = t === 'light' || t === 'dark' || t === 'system' ? t : 'system';
+      const resolved = mode === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : mode;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
+    }
+    window.addEventListener('message', (e) => {
+      if (e.data?.type === 'xa:context' && e.data?.theme) {
+        applyTheme(e.data.theme);
+      }
+    });
+    try {
+      applyTheme(localStorage.getItem('xa-theme') || 'system');
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        const saved = localStorage.getItem('xa-theme') || 'system';
+        if (saved === 'system') applyTheme('system');
+      });
+    } catch {}
+
+    updateMethodState();
+    loadConfig();
+  </script>
+</body>
+</html>

@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "packages/xa-agent",
+    "packages/xa-server",
+    "packages/xa-server/xa-protocol",
+    "packages/xa-server/xa-driver",
+    "packages/xa-server/xa-skill-sdk",
+    "packages/xa-server/xa-skill/xa-skill-wol",
+    "packages/xa-server/xa-skill/xa-skill-webhook",
+    "packages/xa-server/xa-skill/xa-skill-music",
+    "packages/xa-server/xa-skill/xa-skill-radio",
+    "packages/xa-server/xa-skill/xa-skill-schedule",
+    "packages/xa-server/xa-skill/xa-skill-llm",
+    "packages/xa-server/xa-skill/xa-skills-builtin",
+]
+
+[workspace.package]
+version = "0.1.0-beta.0"
+edition = "2021"
+license = "MIT"
+authors = ["xa-companion contributors"]
+
+[workspace.dependencies]
+xa-protocol = { path = "packages/xa-server/xa-protocol" }
+xa-driver = { path = "packages/xa-server/xa-driver" }
+xa-skill-sdk = { path = "packages/xa-server/xa-skill-sdk" }
+
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+libc = "0.2"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rust-embed = "8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "process",
+    "sync",
+    "time",
+    "signal",
+    "fs",
+] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"

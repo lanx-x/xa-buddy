@@ -1,0 +1,395 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const MAX_AGENT_BINARY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedAgentInfo {
+    pub available: bool,
+    pub arch: String,
+    pub version: String,
+    pub sha256: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct StoredAgentMeta {
+    version: Option<String>,
+    arch: Option<String>,
+    sha256: Option<String>,
+}
+
+pub fn normalize_arch(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("aarch64") | Some("arm64") => "aarch64".to_string(),
+        Some("armv7") | Some("armv7l") | Some("arm") | Some("armhf") => "armv7".to_string(),
+        Some("x86_64") | Some("amd64") => "x86_64".to_string(),
+        _ => "aarch64".to_string(),
+    }
+}
+
+pub fn resolve_agent_binary(
+    data_dir: &Path,
+    requested_arch: Option<&str>,
+) -> Option<(PathBuf, String, String)> {
+    let arch = normalize_arch(requested_arch);
+    let agent_dir = data_dir.join("agent");
+
+    let mut candidates: Vec<(PathBuf, String, String)> = Vec::new();
+    if requested_arch.is_some() {
+        candidates.push((
+            agent_dir.join(format!("xa-agent-{arch}")),
+            arch.clone(),
+            "uploaded".to_string(),
+        ));
+    }
+    candidates.push((
+        agent_dir.join("xa-agent"),
+        arch.clone(),
+        "uploaded".to_string(),
+    ));
+
+    // Check cargo cross-compile output directories (LX06 primary aarch64 + armv7 fallback)
+    let target_order: &[(&str, &str)] = match arch.as_str() {
+        "armv7" => &[
+            ("armv7-unknown-linux-musleabihf", "armv7"),
+            ("aarch64-unknown-linux-musl", "aarch64"),
+        ],
+        "x86_64" => &[
+            ("x86_64-unknown-linux-musl", "x86_64"),
+            ("aarch64-unknown-linux-musl", "aarch64"),
+        ],
+        _ => &[
+            ("aarch64-unknown-linux-musl", "aarch64"),
+            ("armv7-unknown-linux-musleabihf", "armv7"),
+        ],
+    };
+
+    for (triple, a) in target_order {
+        candidates.push((
+            PathBuf::from(format!("target/{triple}/release/xa-agent")),
+            (*a).to_string(),
+            format!("target/{triple}/release"),
+        ));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push((
+                dir.join(format!("xa-agent-{arch}")),
+                arch.clone(),
+                "bin".to_string(),
+            ));
+            candidates.push((dir.join("xa-agent"), arch.clone(), "bin".to_string()));
+        }
+    }
+
+    for (path, resolved_arch, source) in candidates {
+        if path.is_file() {
+            return Some((path, resolved_arch, source));
+        }
+    }
+    None
+}
+
+pub fn inspect_hosted_agent(data_dir: &Path, requested_arch: Option<&str>) -> HostedAgentInfo {
+    let meta = load_meta(data_dir);
+    let Some((path, arch, source)) = resolve_agent_binary(data_dir, requested_arch) else {
+        return HostedAgentInfo {
+            available: false,
+            arch: normalize_arch(requested_arch),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            sha256: None,
+            size_bytes: None,
+            source: None,
+        };
+    };
+
+    let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+    let binary_bytes = std::fs::read(&path).ok();
+    let sha256 = binary_bytes
+        .as_deref()
+        .map(xa_protocol::sha256_hex)
+        .or(meta.sha256);
+    let embedded_ver = binary_bytes.as_deref().and_then(extract_embedded_agent_version);
+    let version = if let Some(ver) = embedded_ver {
+        ver
+    } else if source == "uploaded" {
+        meta.version
+            .or_else(|| {
+                sha256
+                    .as_deref()
+                    .map(|h| format!("{}+{}", env!("CARGO_PKG_VERSION"), &h[..8.min(h.len())]))
+            })
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    } else if let Some(h) = sha256.as_deref() {
+        format!("{}+{}", env!("CARGO_PKG_VERSION"), &h[..8.min(h.len())])
+    } else {
+        env!("CARGO_PKG_VERSION").to_string()
+    };
+
+    HostedAgentInfo {
+        available: true,
+        arch: if source == "uploaded" {
+            meta.arch.unwrap_or(arch)
+        } else {
+            arch
+        },
+        version,
+        sha256,
+        size_bytes,
+        source: Some(source),
+    }
+}
+
+fn extract_embedded_agent_version(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"XA_AGENT_VER=";
+    let pos = bytes.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+    let rest = &bytes[pos + PREFIX.len()..];
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len().min(64));
+    let s = std::str::from_utf8(&rest[..end.min(64)]).ok()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+pub fn save_uploaded_binary(
+    data_dir: &Path,
+    arch: Option<&str>,
+    version: Option<&str>,
+    bytes: &[u8],
+) -> Result<HostedAgentInfo> {
+    if bytes.len() < 4096 {
+        bail!("上传的文件过小（{} 字节），不是有效的 xa-agent 可执行文件", bytes.len());
+    }
+    if bytes.len() > MAX_AGENT_BINARY_BYTES {
+        bail!("文件超过 64 MiB 大小限制");
+    }
+
+    let agent_dir = data_dir.join("agent");
+    std::fs::create_dir_all(&agent_dir)
+        .with_context(|| format!("failed to create {}", agent_dir.display()))?;
+
+    let norm_arch = normalize_arch(arch);
+    let sha256 = xa_protocol::sha256_hex(bytes);
+    let ver = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
+    let dst = agent_dir.join("xa-agent");
+    let tmp = agent_dir.join(format!("xa-agent.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &dst)?;
+
+    // Also store arch-specific copy when arch is specified
+    if arch.is_some() {
+        let arch_dst = agent_dir.join(format!("xa-agent-{norm_arch}"));
+        let arch_tmp = agent_dir.join(format!("xa-agent-{norm_arch}.{}.tmp", Uuid::new_v4()));
+        std::fs::write(&arch_tmp, bytes)?;
+        std::fs::rename(&arch_tmp, &arch_dst)?;
+    }
+
+    let meta = StoredAgentMeta {
+        version: Some(ver.clone()),
+        arch: Some(norm_arch.clone()),
+        sha256: Some(sha256.clone()),
+    };
+    let meta_json = serde_json::to_string_pretty(&meta)?;
+    std::fs::write(agent_dir.join("meta.json"), meta_json)?;
+
+    Ok(HostedAgentInfo {
+        available: true,
+        arch: norm_arch,
+        version: ver,
+        sha256: Some(sha256),
+        size_bytes: Some(bytes.len() as u64),
+        source: Some("uploaded".to_string()),
+    })
+}
+
+fn load_meta(data_dir: &Path) -> StoredAgentMeta {
+    let path = data_dir.join("agent").join("meta.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn escape_sh_single(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// Derives the reverse WebSocket endpoint URL and `allow_insecure_ws` flag from an HTTP(S) server base URL.
+pub fn derive_reverse_ws_url(server_base_url: &str) -> (String, bool) {
+    let trimmed = server_base_url.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        (format!("wss://{rest}/api/v1/agent/ws"), false)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (format!("ws://{rest}/api/v1/agent/ws"), true)
+    } else if trimmed.starts_with("wss://") {
+        if trimmed.ends_with("/api/v1/agent/ws") {
+            (trimmed.to_string(), false)
+        } else {
+            (format!("{trimmed}/api/v1/agent/ws"), false)
+        }
+    } else if trimmed.starts_with("ws://") {
+        if trimmed.ends_with("/api/v1/agent/ws") {
+            (trimmed.to_string(), true)
+        } else {
+            (format!("{trimmed}/api/v1/agent/ws"), true)
+        }
+    } else {
+        (format!("ws://{trimmed}/api/v1/agent/ws"), true)
+    }
+}
+
+/// Renders a POSIX `sh` bootstrap script compatible with LX06 OpenWrt BusyBox `ash`.
+pub fn render_install_script(
+    server_base_url: &str,
+    ws_port: u16,
+    secret: Option<&str>,
+    device_id: Option<&str>,
+) -> String {
+    let base = escape_sh_single(server_base_url.trim_end_matches('/'));
+    let (reverse_ws_url, allow_insecure_ws) = derive_reverse_ws_url(server_base_url);
+    let reverse_ws_escaped = reverse_ws_url.replace('"', "\\\"");
+    let secret_line = match secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec) => format!("secret = \"{}\"", sec.replace('"', "\\\"")),
+        None => "# secret = \"\"".to_string(),
+    };
+    let device_id_line = match device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => format!("device_id = \"{}\"", id.replace('"', "\\\"")),
+        None => "# device_id = \"\"".to_string(),
+    };
+
+    format!(
+        r#"#!/bin/sh
+set -eu
+
+SERVER_URL='{base}'
+WS_PORT='{ws_port}'
+
+echo "==> [xa-agent] Detecting environment..."
+RAW_ARCH="$(uname -m 2>/dev/null || echo aarch64)"
+case "$RAW_ARCH" in
+  aarch64|arm64) ARCH="aarch64" ;;
+  armv7*|arm*)   ARCH="armv7" ;;
+  x86_64|amd64)  ARCH="x86_64" ;;
+  *)             ARCH="aarch64" ;;
+esac
+
+if [ -d /data ] && [ -w /data ]; then
+  INSTALL_DIR="/data/xa-agent"
+else
+  INSTALL_DIR="/tmp/xa-agent"
+fi
+mkdir -p "$INSTALL_DIR"
+
+BIN_PATH="$INSTALL_DIR/xa-agent"
+TMP_PATH="/tmp/xa-agent.new.$$"
+CFG_PATH="$INSTALL_DIR/agent.toml"
+LOG_PATH="/tmp/xa-agent.log"
+DOWNLOAD_URL="$SERVER_URL/api/v1/agent/binary?arch=$ARCH"
+
+echo "==> [xa-agent] Downloading binary ($ARCH) from $DOWNLOAD_URL ..."
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL -o "$TMP_PATH" "$DOWNLOAD_URL"
+elif command -v wget >/dev/null 2>&1; then
+  wget -O "$TMP_PATH" "$DOWNLOAD_URL"
+else
+  echo "ERROR: neither curl nor wget is available on this device" >&2
+  exit 1
+fi
+
+if [ ! -s "$TMP_PATH" ]; then
+  echo "ERROR: downloaded xa-agent binary is empty" >&2
+  rm -f "$TMP_PATH"
+  exit 1
+fi
+
+chmod 755 "$TMP_PATH"
+
+echo "==> [xa-agent] Stopping any existing xa-agent process..."
+killall xa-agent 2>/dev/null || true
+sleep 1
+
+rm -f "$BIN_PATH"
+cp "$TMP_PATH" "$BIN_PATH"
+chmod 755 "$BIN_PATH"
+rm -f "$TMP_PATH"
+
+cat > "$CFG_PATH" <<'EOF'
+{device_id_line}
+
+[watcher]
+instruction_log_path = "/tmp/mico_aivs_lab/instruction.log"
+poll_interval_ms = 40
+
+[playback]
+status_poll_interval_ms = 1000
+default_interrupt_mode = "soft"
+suppress_mute_volume = true
+suppress_ttl_ms = 12000
+
+[listen]
+enabled = true
+bind_addr = "0.0.0.0:{ws_port}"
+{secret_line}
+
+[discovery]
+enabled = true
+udp_port = 19090
+
+[[remote_servers]]
+id = "primary"
+url = "{reverse_ws_escaped}"
+allow_insecure_ws = {allow_insecure_ws}
+{secret_line}
+EOF
+
+START_SCRIPT="$INSTALL_DIR/start.sh"
+cat > "$START_SCRIPT" <<EOF
+#!/bin/sh
+if ps 2>/dev/null | grep -v grep | grep -q "$BIN_PATH"; then
+  exit 0
+fi
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$BIN_PATH" --config "$CFG_PATH" </dev/null >"$LOG_PATH" 2>&1 &
+elif command -v nohup >/dev/null 2>&1; then
+  nohup "$BIN_PATH" --config "$CFG_PATH" </dev/null >"$LOG_PATH" 2>&1 &
+else
+  ( trap '' HUP; exec "$BIN_PATH" --config "$CFG_PATH" </dev/null >"$LOG_PATH" 2>&1 ) &
+fi
+EOF
+chmod 755 "$START_SCRIPT"
+
+if [ -f /data/init.sh ] && [ -w /data/init.sh ]; then
+  if grep -q "$START_SCRIPT" /data/init.sh 2>/dev/null; then
+    echo "==> [xa-agent] Boot autostart already configured in /data/init.sh"
+  else
+    printf '\n# xa-agent autostart\n%s\n' "$START_SCRIPT" >> /data/init.sh
+    echo "==> [xa-agent] Added boot autostart to /data/init.sh"
+  fi
+fi
+
+echo "==> [xa-agent] Starting xa-agent in background..."
+"$START_SCRIPT"
+sleep 1
+
+if ps 2>/dev/null | grep -v grep | grep -q "$BIN_PATH"; then
+  echo "✅ xa-agent is running! (dir: $INSTALL_DIR, port: $WS_PORT)"
+  echo "   Logs: tail -f $LOG_PATH"
+else
+  echo "⚠️  xa-agent started, check logs if not visible in ps: tail -n 30 $LOG_PATH"
+fi
+"#
+    )
+}

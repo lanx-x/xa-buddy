@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>大模型对话 - xa-companion</title>
+  <style>
+    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-size: 14px; line-height: 1.5;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    .container { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    h2 { margin: 0; font-size: 18px; font-weight: 700; }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
+    .card {
+      background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
+      border-radius: 16px; padding: 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+      overflow: hidden;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .field-stack { display: flex; flex-direction: column; gap: 10px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 12px; font-weight: 600; color: #475569; }
+    input, select, textarea, button {
+      font: inherit; font-size: 13px; border-radius: 10px;
+      border: 1px solid var(--border); padding: 9px 12px;
+      background: #f8fafc; color: var(--text);
+      transition: all 0.18s ease;
+    }
+    input[type="text"], input[type="password"], input[type="url"], select, textarea { width: 100%; }
+    select {
+      appearance: none; -webkit-appearance: none;
+      padding-right: 34px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      background-size: 14px 14px;
+    }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
+    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+    button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
+    button.secondary:hover { background: #e2e8f0; }
+    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
+    .chat-box { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; padding: 4px 0; }
+    .turn { display: flex; flex-direction: column; gap: 6px; }
+    .bubble { padding: 10px 14px; border-radius: 14px; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+    .bubble.user { align-self: flex-end; background: linear-gradient(135deg, #4f46e5, #6366f1); color: #fff; max-width: 85%; }
+    .bubble.bot { align-self: flex-start; background: #f8fafc; border: 1px solid #e2e8f0; color: #0f172a; max-width: 90%; }
+    .bot-tag { font-size: 11px; color: #6366f1; font-weight: 600; margin-bottom: 3px; }
+    .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+    .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 14px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0; min-width: 0; }
+    .item-main { min-width: 0; flex: 1; overflow: hidden; }
+    .meta { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #e0e7ff; color: #4338ca; font-weight: 600; }
+    .badge.def { background: #d1fae5; color: #047857; }
+    .toast { font-size: 12px; color: var(--ok); min-height: 16px; font-weight: 500; }
+    /* Dark theme */
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185;
+    }
+    html[data-theme="dark"] h3 { color: #f1f5f9; }
+    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .field label { color: #cbd5e1; }
+    html[data-theme="dark"] input, html[data-theme="dark"] select, html[data-theme="dark"] textarea { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
+    html[data-theme="dark"] input::placeholder, html[data-theme="dark"] textarea::placeholder { color: #64748b; }
+    html[data-theme="dark"] select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; background-size: 14px 14px; }
+    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus, html[data-theme="dark"] textarea:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
+    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
+    html[data-theme="dark"] button.secondary:hover { background: #334155; }
+    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
+    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
+    html[data-theme="dark"] .bubble.bot { background: #162033; border-color: #243247; color: #f1f5f9; }
+    html[data-theme="dark"] .bot-tag { color: #a5b4fc; }
+    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .badge { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+    html[data-theme="dark"] .badge.def { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="row" style="justify-content: space-between;">
+      <h2>大模型对话</h2>
+      <button class="secondary" onclick="clearHistory()">清空对话上下文</button>
+    </div>
+    <div id="toast" class="toast"></div>
+
+    <!-- 1. 实时对话区 -->
+    <div class="card">
+      <h3>选择 Provider 对话</h3>
+      <div class="field-stack" style="margin-bottom: 12px;">
+        <div class="field">
+          <label>目标大模型 Provider</label>
+          <select id="providerSelect"></select>
+        </div>
+        <div class="field">
+          <label>音箱同步播报（可选）</label>
+          <select id="speakerSelect"><option value="">仅在网页显示（不播报）</option></select>
+        </div>
+      </div>
+
+      <div id="chatBox" class="chat-box">
+        <div class="meta">暂无对话记录，可以直接在下方输入问题，或对小爱说「问一下 DeepSeek ...」</div>
+      </div>
+
+      <div class="field-stack" style="margin-top: 12px;">
+        <textarea id="chatInput" rows="2" placeholder="输入你想问大模型的问题（Ctrl/Cmd + Enter 发送）..." onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendChat()"></textarea>
+        <div>
+          <button id="sendBtn" onclick="sendChat()">发送对话</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. 添加/编辑 OpenAI 兼容 Provider（一行一控件） -->
+    <div class="card">
+      <h3 id="formTitle">管理 OpenAI 兼容 Provider</h3>
+      <div class="field-stack">
+        <div class="field">
+          <label>名称（语音指定用，如 DeepSeek / 千问 / GPT）</label>
+          <input id="pName" type="text" placeholder="如：DeepSeek" />
+        </div>
+        <div class="field">
+          <label>语音别名（可选，逗号分隔）</label>
+          <input id="pAliases" type="text" placeholder="如：深度求索, DS" />
+        </div>
+        <div class="field">
+          <label>API Base URL（LM Studio 用 /v1，Ollama 用 /v1）</label>
+          <input id="pUrl" type="url" placeholder="如：http://localhost:1234/v1 或 https://api.deepseek.com/v1" />
+        </div>
+        <div class="field">
+          <label>API Key（编辑时留空保持原 Key 不变，本地 Ollama 可留空）</label>
+          <input id="pKey" type="password" placeholder="sk-..." />
+        </div>
+        <div class="field">
+          <label>模型名称</label>
+          <input id="pModel" type="text" placeholder="如：deepseek-chat / gpt-4o-mini / qwen2.5:7b" />
+        </div>
+        <div class="field">
+          <label>专属系统提示词（可选，留空使用下方全局系统提示词）</label>
+          <textarea id="pSysPrompt" rows="2" placeholder="可选：为该 Provider 定制人设或回答风格"></textarea>
+        </div>
+        <div class="row">
+          <button id="saveProviderBtn" onclick="saveProvider()">添加 Provider</button>
+          <button id="cancelEditBtn" class="secondary" style="display:none;" onclick="cancelEdit()">取消编辑</button>
+        </div>
+      </div>
+      <div id="providerList" class="list"></div>
+    </div>
+
+    <!-- 3. 全局对话设置 -->
+    <div class="card">
+      <h3>全局对话设置</h3>
+      <div class="field-stack">
+        <div class="field">
+          <label>全局系统提示词（控制音箱回答风格与字数）</label>
+          <textarea id="gSysPrompt" rows="3" placeholder="你是部署在小爱音箱上的中文语音助手..."></textarea>
+        </div>
+        <div class="field">
+          <label>上下文记忆轮数（0 表示单轮无记忆，默认 6）</label>
+          <input id="gMaxTurns" type="number" min="0" max="50" value="6" />
+        </div>
+        <div>
+          <button onclick="saveGlobalSettings()">保存对话设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API = '/skills/llm/api';
+    let providersCache = [];
+    let editingProviderId = null;
+    let chatLogs = [];
+
+    function notify(level, msg) {
+      const t = document.getElementById('toast');
+      t.style.color = level === 'error' ? 'var(--danger)' : 'var(--ok)';
+      t.textContent = msg;
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: 'xa:toast', level, message: msg }, '*');
+      }
+    }
+
+    async function loadDevices() {
+      try {
+        const res = await fetch('/api/v1/devices');
+        if (!res.ok) return;
+        const devs = await res.json();
+        const sel = document.getElementById('speakerSelect');
+        sel.innerHTML = '<option value="">仅在网页显示（不播报）</option>' +
+          devs.map(d => `<option value="${esc(d.device_id)}">${esc(d.name)} (${d.online ? '在线' : '离线'})</option>`).join('');
+      } catch {}
+    }
+
+    async function loadProviders() {
+      const res = await fetch(`${API}/providers`);
+      const data = await res.json();
+      const list = data.providers || [];
+      providersCache = list;
+      document.getElementById('gSysPrompt').value = data.system_prompt ?? '';
+      document.getElementById('gMaxTurns').value = data.max_history_turns ?? 6;
+
+      const sel = document.getElementById('providerSelect');
+      if (!list.length) {
+        sel.innerHTML = '<option value="">尚未添加 Provider</option>';
+      } else {
+        sel.innerHTML = list.map(p =>
+          `<option value="${esc(p.id)}" ${p.is_default ? 'selected' : ''}>${esc(p.name)} (${esc(p.model)})${p.is_default ? ' · 默认' : ''}</option>`
+        ).join('');
+      }
+
+      const el = document.getElementById('providerList');
+      if (!list.length) {
+        el.innerHTML = '<div class="meta">尚未配置 Provider，请在上方添加任意 OpenAI 兼容服务</div>';
+        return;
+      }
+      el.innerHTML = list.map(p => `
+        <div class="item">
+          <div class="item-main">
+            <div>
+              <strong>${esc(p.name)}</strong>
+              <span class="badge">${esc(p.model)}</span>
+              ${p.is_default ? '<span class="badge def">默认</span>' : ''}
+            </div>
+            <div class="meta" title="${esc(p.base_url)}">${esc(p.base_url)} · Key: ${esc(p.api_key_masked)}</div>
+          </div>
+          <div class="row" style="flex-shrink:0;">
+            ${p.is_default ? '' : `<button class="secondary" onclick="setDefault('${esc(p.id)}')">设为默认</button>`}
+            <button class="secondary" onclick="startEdit('${esc(p.id)}')">编辑</button>
+            <button class="danger" onclick="delProvider('${esc(p.id)}')">删除</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderChatLogs() {
+      const box = document.getElementById('chatBox');
+      if (!chatLogs.length) {
+        box.innerHTML = '<div class="meta">暂无对话记录，可以直接在下方输入问题，或对小爱说「问一下 DeepSeek ...」</div>';
+        return;
+      }
+      box.innerHTML = chatLogs.map(t => `
+        <div class="turn">
+          <div class="bubble user">${esc(t.user)}</div>
+          <div class="bubble bot">
+            <div class="bot-tag">${esc(t.provider_name)} · ${esc(t.model)} (${esc(t.session_id)})</div>
+            <div>${esc(t.assistant)}</div>
+          </div>
+        </div>
+      `).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function loadHistory() {
+      const res = await fetch(`${API}/history`);
+      const data = await res.json();
+      chatLogs = data.logs || [];
+      renderChatLogs();
+    }
+
+    function connectChatStream() {
+      const es = new EventSource(`${API}/events`);
+      es.addEventListener('chat_turn', (e) => {
+        try {
+          const entry = JSON.parse(e.data);
+          chatLogs.push(entry);
+          if (chatLogs.length > 50) chatLogs = chatLogs.slice(-50);
+          renderChatLogs();
+        } catch {}
+      });
+    }
+
+    async function sendChat() {
+      const input = document.getElementById('chatInput');
+      const btn = document.getElementById('sendBtn');
+      const message = input.value.trim();
+      const provider_id = document.getElementById('providerSelect').value || null;
+      const speak_device_id = document.getElementById('speakerSelect').value || null;
+      if (!message) return;
+
+      btn.disabled = true;
+      btn.textContent = '思考中...';
+      try {
+        const res = await fetch(`${API}/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message, provider_id, session_id: 'web', speak_device_id })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          input.value = '';
+          notify('success', `${data.provider_name} 已回复`);
+        } else {
+          notify('error', data.error || ('HTTP ' + res.status));
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '发送对话';
+      }
+    }
+
+    function startEdit(id) {
+      const p = providersCache.find(x => x.id === id);
+      if (!p) return;
+      editingProviderId = p.id;
+      document.getElementById('formTitle').textContent = `编辑 Provider：${p.name}`;
+      document.getElementById('pName').value = p.name || '';
+      document.getElementById('pAliases').value = (p.aliases || []).join(', ');
+      document.getElementById('pUrl').value = p.base_url || '';
+      document.getElementById('pKey').value = '';
+      document.getElementById('pModel').value = p.model || '';
+      document.getElementById('pSysPrompt').value = p.system_prompt || '';
+      document.getElementById('saveProviderBtn').textContent = '保存修改';
+      document.getElementById('cancelEditBtn').style.display = 'inline-block';
+      document.getElementById('pName').focus();
+    }
+
+    function cancelEdit() {
+      editingProviderId = null;
+      document.getElementById('formTitle').textContent = '管理 OpenAI 兼容 Provider';
+      document.getElementById('pName').value = '';
+      document.getElementById('pAliases').value = '';
+      document.getElementById('pUrl').value = '';
+      document.getElementById('pKey').value = '';
+      document.getElementById('pModel').value = '';
+      document.getElementById('pSysPrompt').value = '';
+      document.getElementById('saveProviderBtn').textContent = '添加 Provider';
+      document.getElementById('cancelEditBtn').style.display = 'none';
+    }
+
+    async function saveProvider() {
+      const name = document.getElementById('pName').value.trim();
+      const aliasesRaw = document.getElementById('pAliases').value.trim();
+      const base_url = document.getElementById('pUrl').value.trim();
+      const api_key = document.getElementById('pKey').value.trim();
+      const model = document.getElementById('pModel').value.trim();
+      const system_prompt = document.getElementById('pSysPrompt').value.trim() || null;
+      const aliases = aliasesRaw ? aliasesRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean) : [];
+      const payload = { id: editingProviderId, name, aliases, base_url, model, system_prompt, enabled: true };
+      if (api_key) payload.api_key = api_key;
+      const res = await fetch(`${API}/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        notify('success', editingProviderId ? `已更新 Provider: ${name}` : `已添加 Provider: ${name}`);
+        cancelEdit();
+        loadProviders();
+      } else {
+        notify('error', data.error || '保存失败');
+      }
+    }
+
+    async function saveGlobalSettings() {
+      const system_prompt = document.getElementById('gSysPrompt').value.trim();
+      const max_history_turns = Math.max(0, Math.min(50, parseInt(document.getElementById('gMaxTurns').value, 10) || 0));
+      const res = await fetch(`${API}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ system_prompt, max_history_turns }),
+      });
+      if (res.ok) {
+        notify('success', '已保存全局对话设置');
+        loadProviders();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify('error', err.error || '保存失败');
+      }
+    }
+
+    async function setDefault(id) {
+      await fetch(`${API}/providers/${encodeURIComponent(id)}/default`, { method: 'POST' });
+      notify('success', '已更新默认 Provider');
+      loadProviders();
+    }
+
+    async function delProvider(id) {
+      await fetch(`${API}/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      notify('info', '已删除 Provider');
+      loadProviders();
+    }
+
+    async function clearHistory() {
+      await fetch(`${API}/history`, { method: 'DELETE' });
+      notify('info', '已清空对话上下文');
+      loadHistory();
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function applyTheme(t) {
+      const mode = t === 'light' || t === 'dark' || t === 'system' ? t : 'system';
+      const resolved = mode === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : mode;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.style.colorScheme = resolved;
+    }
+    window.addEventListener('message', (e) => {
+      if (e.data?.type === 'xa:context' && e.data?.theme) {
+        applyTheme(e.data.theme);
+      }
+    });
+    try {
+      applyTheme(localStorage.getItem('xa-theme') || 'system');
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        const saved = localStorage.getItem('xa-theme') || 'system';
+        if (saved === 'system') applyTheme('system');
+      });
+    } catch {}
+
+    loadDevices();
+    loadProviders();
+    loadHistory();
+    connectChatStream();
+  </script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+services:
+  xa-voice:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: xa-voice:latest
+    container_name: xa-voice
+    restart: unless-stopped
+    ports:
+      - "${XA_VOICE_PORT:-37900}:37900"
+    environment:
+      XA_VOICE_HOST: "0.0.0.0"
+      XA_VOICE_PORT: "37900"
+      XA_VOICE_MODELS_DIR: "/models"
+      XA_VOICE_THREADS: "${XA_VOICE_THREADS:-2}"
+      XA_VOICE_GAIN_DB: "${XA_VOICE_GAIN_DB:-24.0}"
+      XA_VOICE_KWS_SCORE: "${XA_VOICE_KWS_SCORE:-3.2}"
+      XA_VOICE_KWS_THRESHOLD: "${XA_VOICE_KWS_THRESHOLD:-0.12}"
+      XA_VOICE_OWW_MODELS: "${XA_VOICE_OWW_MODELS:-all}"
+      XA_VOICE_OWW_THRESHOLD: "${XA_VOICE_OWW_THRESHOLD:-0.50}"
+      XA_VOICE_ASR_LANGUAGE: "${XA_VOICE_ASR_LANGUAGE:-zh}"
+      XA_VOICE_TOKEN: "${XA_VOICE_TOKEN:-}"
+      XA_VOICE_LOG_LEVEL: "${XA_VOICE_LOG_LEVEL:-INFO}"
+    volumes:
+      - ./models:/models

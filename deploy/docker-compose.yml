@@ -1,0 +1,37 @@
+# Prebuilt GHCR image deployment (no need to clone the repository).
+# Usage:
+#   mkdir -p xa-companion && cd xa-companion
+#   wget https://raw.githubusercontent.com/lanx-x/xa-companion/main/deploy/docker-compose.yml
+#   docker compose up -d
+#
+# Upgrade:
+#   docker compose pull && docker compose up -d
+
+services:
+  xa-server:
+    image: ghcr.io/lanx-x/xa-companion:${XA_VERSION:-latest}
+    container_name: xa-server
+    restart: unless-stopped
+    ports:
+      - "37890:37890"
+    volumes:
+      - ./data:/app/data
+      - ./custom-skills:/app/data/custom-skills
+    environment:
+      - RUST_LOG=info
+      - TZ=Asia/Shanghai
+
+  # Optional standalone voice engine (wake word + local ASR/VAD).
+  # Start with: docker compose --profile voice up -d
+  xa-voice:
+    profiles: ["all"]
+    image: ghcr.io/lanx-x/xa-companion-voice:${XA_VERSION:-latest}
+    container_name: xa-voice
+    restart: unless-stopped
+    ports:
+      - "37900:37900"
+    volumes:
+      - ./voice-models:/models
+    environment:
+      - XA_VOICE_MODELS_DIR=/models
+      - TZ=Asia/Shanghai

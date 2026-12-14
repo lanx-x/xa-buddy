@@ -1,0 +1,1590 @@
+mod providers;
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use uuid::Uuid;
+use xa_protocol::{PlaybackEvent, PlaybackStatus};
+use xa_protocol::skill::{
+    CoreControlAction, CoreControlRequest, CorePlayUrlRequest, EventInvokeRequest,
+    VoiceInvokeRequest, VoiceInvokeResponse, priority,
+};
+use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};
+
+use crate::providers::{
+    MediaClient, MediaProviderKind, MediaServerConfig, PlaylistInfo, TrackItem,
+};
+
+const STREAM_TOKEN_TTL: Duration = Duration::from_secs(2 * 3600);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum StreamMode {
+    #[default]
+    Direct,
+    Proxy,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum LoopMode {
+    #[default]
+    List,
+    Single,
+    Shuffle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct MusicConfig {
+    #[serde(default)]
+    stream_mode: StreamMode,
+    #[serde(default)]
+    public_base_url: Option<String>,
+    #[serde(default)]
+    default_device_id: Option<String>,
+    #[serde(default)]
+    servers: Vec<MediaServerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+struct DeviceQueueState {
+    tracks: Vec<TrackItem>,
+    current_index: usize,
+    loop_mode: LoopMode,
+    /// When true (user explicitly paused or stopped), `PlaybackEvent::Finished`
+    /// must NOT auto-advance to the next track.
+    paused_or_stopped: bool,
+    /// Monotonic timestamp when the current track started or resumed playing.
+    #[serde(skip)]
+    playing_since: Option<Instant>,
+    /// Accumulated playback duration for the current track prior to pause/interrupt.
+    #[serde(skip)]
+    accumulated_played: Duration,
+}
+
+impl DeviceQueueState {
+    fn current(&self) -> Option<&TrackItem> {
+        self.tracks.get(self.current_index)
+    }
+
+    fn mark_track_started(&mut self, now: Instant) {
+        self.paused_or_stopped = false;
+        self.accumulated_played = Duration::ZERO;
+        self.playing_since = Some(now);
+    }
+
+    fn mark_resumed(&mut self, now: Instant) {
+        self.paused_or_stopped = false;
+        if self.playing_since.is_none() {
+            self.playing_since = Some(now);
+        }
+    }
+
+    fn mark_paused(&mut self, now: Instant, explicit_pause: bool) {
+        if let Some(since) = self.playing_since.take() {
+            self.accumulated_played = self
+                .accumulated_played
+                .saturating_add(now.saturating_duration_since(since));
+        }
+        if explicit_pause {
+            self.paused_or_stopped = true;
+        }
+    }
+
+    fn elapsed_played(&self, now: Instant) -> Duration {
+        let active = self
+            .playing_since
+            .map(|since| now.saturating_duration_since(since))
+            .unwrap_or(Duration::ZERO);
+        self.accumulated_played.saturating_add(active)
+    }
+
+    /// Returns true only when enough of the current track has played that a `Finished`
+    /// event represents natural end-of-track rather than a wake-up / TTS interruption.
+    fn is_likely_natural_finish(&self, now: Instant) -> bool {
+        let Some(track) = self.current() else {
+            return false;
+        };
+        let elapsed_sec = self.elapsed_played(now).as_secs();
+        if track.duration_sec > 0 {
+            let tolerance = (track.duration_sec / 10).clamp(10, 20);
+            elapsed_sec.saturating_add(tolerance) >= track.duration_sec
+        } else {
+            elapsed_sec >= 5
+        }
+    }
+
+    fn advance_next(&mut self) -> Option<&TrackItem> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+        match self.loop_mode {
+            LoopMode::Single => {}
+            LoopMode::List => {
+                self.current_index = (self.current_index + 1) % self.tracks.len();
+            }
+            LoopMode::Shuffle => {
+                if self.tracks.len() > 1 {
+                    let seed = Uuid::new_v4().as_u128() as usize;
+                    let mut next = seed % self.tracks.len();
+                    if next == self.current_index {
+                        next = (next + 1) % self.tracks.len();
+                    }
+                    self.current_index = next;
+                }
+            }
+        }
+        self.tracks.get(self.current_index)
+    }
+
+    fn advance_prev(&mut self) -> Option<&TrackItem> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+        if self.current_index == 0 {
+            self.current_index = self.tracks.len() - 1;
+        } else {
+            self.current_index -= 1;
+        }
+        self.tracks.get(self.current_index)
+    }
+}
+
+struct StreamTokenEntry {
+    server_id: String,
+    item_id: String,
+    expires_at: Instant,
+}
+
+struct MusicSkill {
+    config: Arc<RwLock<MusicConfig>>,
+    queues: Arc<RwLock<HashMap<String, DeviceQueueState>>>,
+    tokens: Arc<RwLock<HashMap<String, StreamTokenEntry>>>,
+    client: MediaClient,
+    playlist_regex: Regex,
+    play_regex: Regex,
+}
+
+impl MusicSkill {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            config: Arc::new(RwLock::new(MusicConfig::default())),
+            queues: Arc::new(RwLock::new(HashMap::new())),
+            tokens: Arc::new(RwLock::new(HashMap::new())),
+            client: MediaClient::new()?,
+            playlist_regex: Regex::new(
+                r"^(?:请)?(?:帮我)?(?:本地(?:播放|放|听)(?:歌单|播放列表)|(?:播放|放|听)本地(?:歌单|播放列表))(.+)$",
+            )
+            .expect("valid playlist regex"),
+            play_regex: Regex::new(
+                r"^(?:请)?(?:帮我)?(?:本地(?:播放歌曲|播放音乐|播放|放一首|点歌|点播|听)|(?:播放|放一首|点歌|点播|听)本地(?:歌曲|音乐)?)(.+)$",
+            )
+            .expect("valid play regex"),
+        })
+    }
+
+    async fn list_all_playlists(
+        &self,
+        server_filter: Option<&str>,
+    ) -> (Vec<PlaylistInfo>, Vec<String>) {
+        let servers: Vec<MediaServerConfig> = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.servers
+                .iter()
+                .filter(|s| s.enabled && server_filter.map(|f| f == s.id).unwrap_or(true))
+                .cloned()
+                .collect()
+        };
+
+        let mut all = Vec::new();
+        let mut errors = Vec::new();
+        for srv in &servers {
+            match self.client.list_playlists(srv).await {
+                Ok(mut lists) => all.append(&mut lists),
+                Err(err) => {
+                    warn!(server_id = %srv.id, kind = ?srv.kind, error = %err, "media server list_playlists failed");
+                    errors.push(format!("{}: {err}", srv.name));
+                }
+            }
+        }
+        (all, errors)
+    }
+
+    async fn fetch_playlist_tracks(
+        &self,
+        server_id: &str,
+        playlist_id: &str,
+    ) -> Result<Vec<TrackItem>> {
+        let server = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.servers
+                .iter()
+                .find(|s| s.id == server_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("media server `{server_id}` not found"))?
+        };
+        self.client.get_playlist_tracks(&server, playlist_id).await
+    }
+
+    async fn search_all_servers(
+        &self,
+        query: &str,
+        server_filter: Option<&str>,
+    ) -> Result<Vec<TrackItem>> {
+        let servers: Vec<MediaServerConfig> = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.servers
+                .iter()
+                .filter(|s| s.enabled && server_filter.map(|f| f == s.id).unwrap_or(true))
+                .cloned()
+                .collect()
+        };
+
+        let mut all = Vec::new();
+        for srv in &servers {
+            match self.client.search_audio(srv, query, 25).await {
+                Ok(mut tracks) => all.append(&mut tracks),
+                Err(err) => {
+                    warn!(server_id = %srv.id, kind = ?srv.kind, error = %err, "media server search failed");
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    async fn resolve_playback_url(&self, ctx: &SkillContext, track: &TrackItem) -> Result<String> {
+        let (mode, public_base, server) = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            let srv = cfg
+                .servers
+                .iter()
+                .find(|s| s.id == track.server_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("media server `{}` not found", track.server_id))?;
+            (cfg.stream_mode, cfg.public_base_url.clone(), srv)
+        };
+
+        let must_proxy = server.kind == MediaProviderKind::Fnos;
+        if mode == StreamMode::Proxy || must_proxy {
+            let base = public_base
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| derive_lan_core_base_url(&ctx.env.core_api_url));
+            if let Some(base) = base {
+                let token = self.issue_stream_token(&server.id, &track.item_id);
+                return Ok(format!("{base}/skills/music/api/stream/{token}"));
+            }
+            if must_proxy {
+                bail!("飞牛音乐需要通过 xa-server 代理推流，请在「推流与默认音箱设置」中填写服务端局域网基地址");
+            }
+        }
+
+        self.client
+            .build_direct_stream_url(&server, &track.item_id)
+            .await
+    }
+
+    fn issue_stream_token(&self, server_id: &str, item_id: &str) -> String {
+        let now = Instant::now();
+        let token = Uuid::new_v4().to_string();
+        let mut guard = self.tokens.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        guard.insert(
+            token.clone(),
+            StreamTokenEntry {
+                server_id: server_id.to_string(),
+                item_id: item_id.to_string(),
+                expires_at: now + STREAM_TOKEN_TTL,
+            },
+        );
+        token
+    }
+
+    async fn play_track_on_device(
+        &self,
+        ctx: &SkillContext,
+        device_id: &str,
+        track: &TrackItem,
+        dialog_id: Option<String>,
+    ) -> Result<()> {
+        let url = self.resolve_playback_url(ctx, track).await?;
+        let safe_url = redact_url(&url);
+        info!(
+            %device_id,
+            server_id = %track.server_id,
+            server_name = %track.server_name,
+            title = %track.title,
+            artist = %track.artist,
+            url = %safe_url,
+            "dispatching music track play_url"
+        );
+        let outcome = ctx
+            .core
+            .play_url(
+                device_id,
+                &CorePlayUrlRequest {
+                    url,
+                    priority: Some(priority::MUSIC),
+                    force: false,
+                    dialog_id,
+                    interrupt_first: Some(true),
+                },
+            )
+            .await
+            .map_err(|err| {
+                warn!(%device_id, title = %track.title, url = %safe_url, error = %err, "core play_url request failed");
+                err
+            })?;
+        if !outcome.accepted {
+            warn!(%device_id, title = %track.title, reason = ?outcome.skipped_reason, "music play_url skipped by arbiter");
+            bail!(
+                "playback skipped by arbiter: {:?}",
+                outcome.skipped_reason
+            );
+        }
+        {
+            let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = q.get_mut(device_id) {
+                st.mark_track_started(Instant::now());
+            }
+        }
+        info!(%device_id, title = %track.title, artist = %track.artist, url = %safe_url, "started music track playback");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SkillHandler for MusicSkill {
+    async fn on_config_reload(&self, ctx: &SkillContext) -> Result<()> {
+        let loaded: MusicConfig = ctx.load_config()?;
+        let count = loaded.servers.len();
+        {
+            let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+            *guard = loaded;
+        }
+        info!(servers = count, "music skill config loaded");
+        Ok(())
+    }
+
+    async fn on_voice(
+        &self,
+        ctx: &SkillContext,
+        req: VoiceInvokeRequest,
+    ) -> Result<VoiceInvokeResponse> {
+        let text = req.text.trim();
+
+        // Loop mode commands
+        if text.contains("本地单曲循环") {
+            let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+            q.entry(req.device_id.clone()).or_default().loop_mode = LoopMode::Single;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: Some("已切换为单曲循环".into()),
+            });
+        }
+        if text.contains("本地列表循环") {
+            let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+            q.entry(req.device_id.clone()).or_default().loop_mode = LoopMode::List;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: Some("已切换为列表循环".into()),
+            });
+        }
+        if text.contains("本地随机播放") {
+            let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+            q.entry(req.device_id.clone()).or_default().loop_mode = LoopMode::Shuffle;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: Some("已切换为随机播放".into()),
+            });
+        }
+
+        // Playback transport commands (pause / stop / resume)
+        if text.contains("本地停止")
+            || text.contains("停止本地")
+            || text.contains("本地音乐停止")
+            || text.contains("关闭本地音乐")
+            || text.contains("本地暂停")
+            || text.contains("暂停本地")
+            || text.contains("本地音乐暂停")
+        {
+            {
+                let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.entry(req.device_id.clone()).or_default().paused_or_stopped = true;
+            }
+            ctx.core
+                .control(
+                    &req.device_id,
+                    &CoreControlRequest {
+                        action: CoreControlAction::Pause,
+                        value: None,
+                    },
+                )
+                .await?;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: None,
+            });
+        }
+        if text.contains("本地继续") || text.contains("继续本地") {
+            {
+                let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.entry(req.device_id.clone()).or_default().paused_or_stopped = false;
+            }
+            ctx.core
+                .control(
+                    &req.device_id,
+                    &CoreControlRequest {
+                        action: CoreControlAction::Play,
+                        value: None,
+                    },
+                )
+                .await?;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: None,
+            });
+        }
+
+        // Next / Previous track
+        if text.contains("本地下一首") || text.contains("本地切歌") {
+            let next = {
+                let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.get_mut(&req.device_id).and_then(|st| {
+                    st.paused_or_stopped = false;
+                    st.advance_next().cloned()
+                })
+            };
+            let Some(track) = next else {
+                return Ok(VoiceInvokeResponse {
+                    handled: true,
+                    reply: Some("当前播放队列为空".into()),
+                });
+            };
+            self.play_track_on_device(ctx, &req.device_id, &track, Some(req.dialog_id))
+                .await?;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: None,
+            });
+        }
+        if text.contains("本地上一首") {
+            let prev = {
+                let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.get_mut(&req.device_id).and_then(|st| {
+                    st.paused_or_stopped = false;
+                    st.advance_prev().cloned()
+                })
+            };
+            let Some(track) = prev else {
+                return Ok(VoiceInvokeResponse {
+                    handled: true,
+                    reply: Some("当前播放队列为空".into()),
+                });
+            };
+            self.play_track_on_device(ctx, &req.device_id, &track, Some(req.dialog_id))
+                .await?;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: None,
+            });
+        }
+
+        // Play remote playlist by name (e.g. "本地播放歌单 我的最爱" / "播放本地播放列表 轻音乐")
+        if let Some(caps) = self.playlist_regex.captures(text) {
+            let playlist_query = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let has_servers = {
+                let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+                cfg.servers.iter().any(|s| s.enabled)
+            };
+            if !has_servers {
+                return Ok(VoiceInvokeResponse {
+                    handled: true,
+                    reply: Some("请先在技能中心添加音乐媒体库".into()),
+                });
+            }
+            let (playlists, _) = self.list_all_playlists(None).await;
+            let q_lower = playlist_query.to_lowercase();
+            let matched = playlists
+                .iter()
+                .find(|p| p.name.to_lowercase() == q_lower)
+                .or_else(|| {
+                    playlists
+                        .iter()
+                        .find(|p| p.name.to_lowercase().contains(&q_lower))
+                })
+                .cloned();
+            let Some(pl) = matched else {
+                return Ok(VoiceInvokeResponse {
+                    handled: true,
+                    reply: Some(format!("在音乐库中未找到歌单{playlist_query}")),
+                });
+            };
+            let tracks = self
+                .fetch_playlist_tracks(&pl.server_id, &pl.playlist_id)
+                .await?;
+            let Some(first) = tracks.first().cloned() else {
+                return Ok(VoiceInvokeResponse {
+                    handled: true,
+                    reply: Some(format!("歌单{}为空", pl.name)),
+                });
+            };
+            {
+                let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                let entry = q.entry(req.device_id.clone()).or_default();
+                entry.tracks = tracks;
+                entry.current_index = 0;
+                entry.paused_or_stopped = false;
+            }
+            self.play_track_on_device(ctx, &req.device_id, &first, Some(req.dialog_id))
+                .await?;
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: None,
+            });
+        }
+
+        // Play / Search query
+        let query = if let Some(caps) = self.play_regex.captures(text) {
+            caps.get(1).map(|m| m.as_str().trim()).unwrap_or("")
+        } else if matches!(
+            text,
+            "本地播放音乐"
+                | "本地播放歌曲"
+                | "本地播放"
+                | "播放本地音乐"
+                | "播放本地歌曲"
+                | "播放本地"
+        ) {
+            ""
+        } else {
+            return Ok(VoiceInvokeResponse {
+                handled: false,
+                reply: None,
+            });
+        };
+
+        let has_servers = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            cfg.servers.iter().any(|s| s.enabled)
+        };
+        if !has_servers {
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: Some("请先在技能中心添加音乐媒体库".into()),
+            });
+        }
+
+        let tracks = self.search_all_servers(query, None).await?;
+        let Some(first) = tracks.first().cloned() else {
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: Some(format!("在音乐库中未找到{query}")),
+            });
+        };
+
+        {
+            let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+            let entry = q.entry(req.device_id.clone()).or_default();
+            entry.tracks = tracks;
+            entry.current_index = 0;
+            entry.paused_or_stopped = false;
+        }
+
+        self.play_track_on_device(ctx, &req.device_id, &first, Some(req.dialog_id))
+            .await?;
+        Ok(VoiceInvokeResponse {
+            handled: true,
+            reply: None,
+        })
+    }
+
+    async fn on_event(&self, ctx: &SkillContext, req: EventInvokeRequest) -> Result<()> {
+        let now = Instant::now();
+        match req.event {
+            PlaybackEvent::StateChanged => {
+                let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = q.get_mut(&req.device_id) {
+                    match req.status {
+                        PlaybackStatus::Playing => st.mark_resumed(now),
+                        PlaybackStatus::Paused => st.mark_paused(now, true),
+                        PlaybackStatus::Idle => st.mark_paused(now, false),
+                    }
+                }
+                return Ok(());
+            }
+            PlaybackEvent::Finished => {}
+        }
+
+        let next = {
+            let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+            q.get_mut(&req.device_id).and_then(|st| {
+                let natural = st.is_likely_natural_finish(now);
+                let elapsed = st.elapsed_played(now).as_secs();
+                let dur = st.current().map(|t| t.duration_sec).unwrap_or(0);
+                st.mark_paused(now, false);
+                if st.paused_or_stopped {
+                    None
+                } else if !natural {
+                    info!(
+                        device_id = %req.device_id,
+                        elapsed_sec = elapsed,
+                        duration_sec = dur,
+                        "ignoring premature playback_finished (likely interrupted by wake-up or TTS)"
+                    );
+                    None
+                } else {
+                    st.advance_next().cloned()
+                }
+            })
+        };
+        if let Some(track) = next {
+            info!(
+                device_id = %req.device_id,
+                next_title = %track.title,
+                "auto-advancing music queue on playback_finished"
+            );
+            if let Err(err) = self
+                .play_track_on_device(ctx, &req.device_id, &track, None)
+                .await
+            {
+                warn!(device_id = %req.device_id, error = %err, "auto-advance playback failed");
+            }
+        }
+        Ok(())
+    }
+
+    fn api_router(&self, ctx: SkillContext) -> Option<Router> {
+        let state = ApiState {
+            skill: Arc::new(Self {
+                config: self.config.clone(),
+                queues: self.queues.clone(),
+                tokens: self.tokens.clone(),
+                client: self.client.clone(),
+                playlist_regex: self.playlist_regex.clone(),
+                play_regex: self.play_regex.clone(),
+            }),
+            ctx,
+        };
+        Some(
+            Router::new()
+                .route("/servers", get(api_list_servers).post(api_upsert_server))
+                .route("/servers/{id}", delete(api_delete_server))
+                .route("/servers/{id}/test", post(api_test_server))
+                .route("/settings", get(api_get_settings).put(api_put_settings))
+                .route("/search", get(api_search))
+                .route("/playlists", get(api_list_playlists))
+                .route(
+                    "/playlists/{server_id}/{playlist_id}/tracks",
+                    get(api_get_playlist_tracks),
+                )
+                .route(
+                    "/playlists/{server_id}/{playlist_id}/play",
+                    post(api_play_playlist),
+                )
+                .route("/queue", get(api_get_queue))
+                .route("/play", post(api_play))
+                .route("/queue/control", post(api_queue_control))
+                .route("/stream/{token}", get(api_stream_proxy))
+                .with_state(state),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct ApiState {
+    skill: Arc<MusicSkill>,
+    ctx: SkillContext,
+}
+
+#[derive(Serialize)]
+struct MaskedServer {
+    id: String,
+    name: String,
+    kind: MediaProviderKind,
+    base_url: String,
+    api_key_masked: String,
+    username: Option<String>,
+    user_id: Option<String>,
+    library_ids: Vec<String>,
+    enabled: bool,
+}
+
+fn mask_key(key: &str) -> String {
+    if key.len() <= 6 {
+        "***".to_string()
+    } else {
+        format!("{}***{}", &key[..3], &key[key.len() - 3..])
+    }
+}
+
+async fn api_list_servers(State(st): State<ApiState>) -> impl IntoResponse {
+    let cfg = st.skill.config.read().unwrap_or_else(|e| e.into_inner());
+    let servers: Vec<MaskedServer> = cfg
+        .servers
+        .iter()
+        .map(|s| MaskedServer {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            kind: s.kind,
+            base_url: s.base_url.clone(),
+            api_key_masked: mask_key(&s.api_key),
+            username: s.username.clone(),
+            user_id: s.user_id.clone(),
+            library_ids: s.library_ids.clone(),
+            enabled: s.enabled,
+        })
+        .collect();
+    Json(serde_json::json!({ "servers": servers }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertServerReq {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    kind: MediaProviderKind,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    library_ids: Vec<String>,
+    #[serde(default = "default_true_val")]
+    enabled: bool,
+}
+
+fn default_true_val() -> bool {
+    true
+}
+
+async fn api_upsert_server(
+    State(st): State<ApiState>,
+    Json(req): Json<UpsertServerReq>,
+) -> impl IntoResponse {
+    let base_url = MediaClient::normalize_base_url(&req.base_url);
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "base_url must start with http:// or https://" })),
+        )
+            .into_response();
+    }
+
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("lib-{}", &Uuid::new_v4().to_string()[..8]));
+
+    let clean_username = req
+        .username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    let clean_user_id = req
+        .user_id
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+
+    let updated_cfg = {
+        let mut cfg = st.skill.config.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cfg.servers.iter_mut().find(|s| s.id == id) {
+            existing.name = req.name.trim().to_string();
+            existing.kind = req.kind;
+            existing.base_url = base_url;
+            if let Some(k) = req
+                .api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+            {
+                existing.api_key = k;
+            }
+            existing.username = clean_username;
+            existing.user_id = clean_user_id;
+            existing.library_ids = req.library_ids;
+            existing.enabled = req.enabled;
+        } else {
+            let Some(api_key) = req
+                .api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+            else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "api_key / token / 密码不能为空" })),
+                )
+                    .into_response();
+            };
+            cfg.servers.push(MediaServerConfig {
+                id: id.clone(),
+                name: req.name.trim().to_string(),
+                kind: req.kind,
+                base_url,
+                api_key,
+                username: clean_username,
+                user_id: clean_user_id,
+                library_ids: req.library_ids,
+                enabled: req.enabled,
+            });
+        }
+        cfg.clone()
+    };
+
+    if let Err(err) = st.ctx.save_config(&updated_cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "id": id }))).into_response()
+}
+
+async fn api_delete_server(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let (removed, updated_cfg) = {
+        let mut cfg = st.skill.config.write().unwrap_or_else(|e| e.into_inner());
+        let before = cfg.servers.len();
+        cfg.servers.retain(|s| s.id != id);
+        (cfg.servers.len() != before, cfg.clone())
+    };
+    if !removed {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("server `{id}` not found") })),
+        )
+            .into_response();
+    }
+    if let Err(err) = st.ctx.save_config(&updated_cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "deleted": true })).into_response()
+}
+
+async fn api_test_server(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let srv = {
+        let cfg = st.skill.config.read().unwrap_or_else(|e| e.into_inner());
+        cfg.servers.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(srv) = srv else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("server `{id}` not found") })),
+        )
+            .into_response();
+    };
+
+    match st.skill.client.test_and_list_libraries(&srv).await {
+        Ok((user_id, libs)) => Json(serde_json::json!({
+            "ok": true,
+            "kind": srv.kind,
+            "user_id": user_id,
+            "libraries": libs,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SettingsPayload {
+    stream_mode: StreamMode,
+    public_base_url: Option<String>,
+    default_device_id: Option<String>,
+}
+
+async fn api_get_settings(State(st): State<ApiState>) -> impl IntoResponse {
+    let cfg = st.skill.config.read().unwrap_or_else(|e| e.into_inner());
+    Json(SettingsPayload {
+        stream_mode: cfg.stream_mode,
+        public_base_url: cfg.public_base_url.clone(),
+        default_device_id: cfg.default_device_id.clone(),
+    })
+}
+
+async fn api_put_settings(
+    State(st): State<ApiState>,
+    Json(req): Json<SettingsPayload>,
+) -> impl IntoResponse {
+    let updated = {
+        let mut cfg = st.skill.config.write().unwrap_or_else(|e| e.into_inner());
+        cfg.stream_mode = req.stream_mode;
+        cfg.public_base_url = req.public_base_url.filter(|s| !s.trim().is_empty());
+        cfg.default_device_id = req.default_device_id.filter(|s| !s.trim().is_empty());
+        cfg.clone()
+    };
+    if let Err(err) = st.ctx.save_config(&updated) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
+async fn api_search(
+    State(st): State<ApiState>,
+    Query(params): Query<SearchQuery>,
+) -> impl IntoResponse {
+    match st
+        .skill
+        .search_all_servers(&params.q, params.server_id.as_deref())
+        .await
+    {
+        Ok(tracks) => Json(serde_json::json!({ "tracks": tracks })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PlaylistsQuery {
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
+async fn api_list_playlists(
+    State(st): State<ApiState>,
+    Query(params): Query<PlaylistsQuery>,
+) -> impl IntoResponse {
+    let filter = params
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (playlists, errors) = st.skill.list_all_playlists(filter).await;
+    Json(serde_json::json!({
+        "playlists": playlists,
+        "errors": errors,
+    }))
+}
+
+async fn api_get_playlist_tracks(
+    State(st): State<ApiState>,
+    Path((server_id, playlist_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match st
+        .skill
+        .fetch_playlist_tracks(&server_id, &playlist_id)
+        .await
+    {
+        Ok(tracks) => Json(serde_json::json!({ "tracks": tracks })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PlayPlaylistReq {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    start_index: usize,
+    #[serde(default)]
+    shuffle: bool,
+}
+
+async fn api_play_playlist(
+    State(st): State<ApiState>,
+    Path((server_id, playlist_id)): Path<(String, String)>,
+    Json(req): Json<PlayPlaylistReq>,
+) -> impl IntoResponse {
+    let tracks = match st
+        .skill
+        .fetch_playlist_tracks(&server_id, &playlist_id)
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if tracks.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "该远端播放列表为空" })),
+        )
+            .into_response();
+    }
+
+    let dev = req
+        .device_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            st.skill
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .default_device_id
+                .clone()
+        })
+        .unwrap_or_else(|| "default".to_string());
+
+    let idx = if req.shuffle {
+        (Uuid::new_v4().as_u128() as usize) % tracks.len()
+    } else {
+        req.start_index.min(tracks.len() - 1)
+    };
+    let target = tracks[idx].clone();
+    let count = tracks.len();
+
+    {
+        let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+        let entry = q.entry(dev.clone()).or_default();
+        entry.tracks = tracks;
+        entry.current_index = idx;
+        entry.paused_or_stopped = false;
+        if req.shuffle {
+            entry.loop_mode = LoopMode::Shuffle;
+        }
+    }
+
+    match st
+        .skill
+        .play_track_on_device(&st.ctx, &dev, &target, None)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "playing": target,
+            "track_count": count,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeviceQuery {
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
+async fn api_get_queue(
+    State(st): State<ApiState>,
+    Query(params): Query<DeviceQuery>,
+) -> impl IntoResponse {
+    let dev = params
+        .device_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            st.skill
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .default_device_id
+                .clone()
+        })
+        .unwrap_or_else(|| "default".to_string());
+    let state = st
+        .skill
+        .queues
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&dev)
+        .cloned()
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "device_id": dev,
+        "current": state.current().cloned(),
+        "current_index": state.current_index,
+        "loop_mode": state.loop_mode,
+        "tracks": state.tracks,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayReq {
+    #[serde(default)]
+    device_id: Option<String>,
+    tracks: Vec<TrackItem>,
+    #[serde(default)]
+    start_index: usize,
+}
+
+async fn api_play(State(st): State<ApiState>, Json(req): Json<PlayReq>) -> impl IntoResponse {
+    if req.tracks.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "tracks list must not be empty" })),
+        )
+            .into_response();
+    }
+    let dev = req
+        .device_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            st.skill
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .default_device_id
+                .clone()
+        })
+        .unwrap_or_else(|| "default".to_string());
+    let idx = req.start_index.min(req.tracks.len() - 1);
+    let target = req.tracks[idx].clone();
+
+    {
+        let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+        let entry = q.entry(dev.clone()).or_default();
+        entry.tracks = req.tracks;
+        entry.current_index = idx;
+        entry.paused_or_stopped = false;
+    }
+
+    match st
+        .skill
+        .play_track_on_device(&st.ctx, &dev, &target, None)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "playing": target })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueCtrlReq {
+    #[serde(default)]
+    device_id: Option<String>,
+    action: String,
+    #[serde(default)]
+    loop_mode: Option<LoopMode>,
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+async fn api_queue_control(
+    State(st): State<ApiState>,
+    Json(req): Json<QueueCtrlReq>,
+) -> impl IntoResponse {
+    let dev = req
+        .device_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            st.skill
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .default_device_id
+                .clone()
+        })
+        .unwrap_or_else(|| "default".to_string());
+
+    match req.action.as_str() {
+        "next" => {
+            let next = {
+                let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.get_mut(&dev).and_then(|s| {
+                    s.paused_or_stopped = false;
+                    s.advance_next().cloned()
+                })
+            };
+            let Some(track) = next else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "queue is empty" })),
+                )
+                    .into_response();
+            };
+            match st
+                .skill
+                .play_track_on_device(&st.ctx, &dev, &track, None)
+                .await
+            {
+                Ok(()) => Json(serde_json::json!({ "ok": true, "playing": track })).into_response(),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        "prev" => {
+            let prev = {
+                let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.get_mut(&dev).and_then(|s| {
+                    s.paused_or_stopped = false;
+                    s.advance_prev().cloned()
+                })
+            };
+            let Some(track) = prev else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "queue is empty" })),
+                )
+                    .into_response();
+            };
+            match st
+                .skill
+                .play_track_on_device(&st.ctx, &dev, &track, None)
+                .await
+            {
+                Ok(()) => Json(serde_json::json!({ "ok": true, "playing": track })).into_response(),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        "jump" => {
+            let Some(idx) = req.index else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "index is required" })),
+                )
+                    .into_response();
+            };
+            let target = {
+                let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+                q.get_mut(&dev).and_then(|s| {
+                    if idx < s.tracks.len() {
+                        s.current_index = idx;
+                        s.paused_or_stopped = false;
+                        s.tracks.get(idx).cloned()
+                    } else {
+                        None
+                    }
+                })
+            };
+            let Some(track) = target else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "track index out of range" })),
+                )
+                    .into_response();
+            };
+            match st
+                .skill
+                .play_track_on_device(&st.ctx, &dev, &track, None)
+                .await
+            {
+                Ok(()) => Json(serde_json::json!({ "ok": true, "playing": track })).into_response(),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        "pause" | "stop" | "play" => {
+            let is_pause_or_stop = matches!(req.action.as_str(), "pause" | "stop");
+            {
+                let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+                let entry = q.entry(dev.clone()).or_default();
+                entry.paused_or_stopped = is_pause_or_stop;
+                if req.action == "stop" {
+                    entry.tracks.clear();
+                    entry.current_index = 0;
+                }
+            }
+            let action = if is_pause_or_stop {
+                CoreControlAction::Pause
+            } else {
+                CoreControlAction::Play
+            };
+            match st
+                .ctx
+                .core
+                .control(&dev, &CoreControlRequest { action, value: None })
+                .await
+            {
+                Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        "loop_mode" => {
+            let Some(mode) = req.loop_mode else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "loop_mode is required" })),
+                )
+                    .into_response();
+            };
+            let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
+            q.entry(dev).or_default().loop_mode = mode;
+            Json(serde_json::json!({ "ok": true, "loop_mode": mode })).into_response()
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("unknown action `{other}`") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_stream_proxy(
+    State(st): State<ApiState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let entry = {
+        let now = Instant::now();
+        let guard = st.skill.tokens.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&token)
+            .filter(|e| e.expires_at > now)
+            .map(|e| (e.server_id.clone(), e.item_id.clone()))
+    };
+    let Some((server_id, item_id)) = entry else {
+        warn!(token_prefix = %token.chars().take(8).collect::<String>(), "stream proxy rejected invalid or expired token");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid or expired stream token" })),
+        )
+            .into_response();
+    };
+
+    let srv = {
+        let cfg = st.skill.config.read().unwrap_or_else(|e| e.into_inner());
+        cfg.servers.iter().find(|s| s.id == server_id).cloned()
+    };
+    let Some(srv) = srv else {
+        warn!(%server_id, %item_id, "stream proxy media server not found");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "media server not found" })),
+        )
+            .into_response();
+    };
+
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    info!(%server_id, kind = ?srv.kind, %item_id, range = ?range, "stream proxy request from speaker");
+    let upstream = match st.skill.client.fetch_audio_stream(&srv, &item_id, range).await {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(%server_id, %item_id, error = %err, "stream proxy upstream fetch failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let status = upstream.status();
+    let ct = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+    let cl = upstream
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+    info!(%server_id, %item_id, %status, content_type = %ct, content_length = %cl, "stream proxy serving audio");
+    let mut out_headers = HeaderMap::new();
+    for name in [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+    ] {
+        if let Some(val) = upstream.headers().get(name) {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_bytes(val.as_bytes()),
+            ) {
+                out_headers.insert(hn, hv);
+            }
+        }
+    }
+
+    let mut resp = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = out_headers;
+    resp
+}
+
+pub async fn run() -> Result<()> {
+    SkillRuntime::run(MusicSkill::new()?).await
+}
+
+fn redact_url(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _)) = pair.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                if matches!(kl.as_str(), "api_key" | "x-plex-token" | "p" | "token" | "t") {
+                    return format!("{k}=***");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    format!("{base}?{}", masked.join("&"))
+}
+
+fn derive_lan_core_base_url(core_api_url: &str) -> Option<String> {
+    let rest = core_api_url
+        .strip_prefix("http://")
+        .or_else(|| core_api_url.strip_prefix("https://"))?;
+    let scheme = if core_api_url.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let host_port = rest.split('/').next()?;
+    let port = host_port
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or("37890");
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(format!("{scheme}://{ip}:{port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_advances_list_and_single_modes() {
+        let mut q = DeviceQueueState {
+            tracks: vec![
+                TrackItem {
+                    server_id: "s1".into(),
+                    server_name: "Demo".into(),
+                    item_id: "1".into(),
+                    title: "A".into(),
+                    artist: "X".into(),
+                    album: "".into(),
+                    duration_sec: 100,
+                },
+                TrackItem {
+                    server_id: "s1".into(),
+                    server_name: "Demo".into(),
+                    item_id: "2".into(),
+                    title: "B".into(),
+                    artist: "Y".into(),
+                    album: "".into(),
+                    duration_sec: 120,
+                },
+            ],
+            current_index: 0,
+            loop_mode: LoopMode::List,
+            paused_or_stopped: false,
+            playing_since: None,
+            accumulated_played: Duration::ZERO,
+        };
+        assert_eq!(q.advance_next().unwrap().item_id, "2");
+        assert_eq!(q.advance_next().unwrap().item_id, "1");
+        q.loop_mode = LoopMode::Single;
+        assert_eq!(q.advance_next().unwrap().item_id, "1");
+    }
+
+    #[test]
+    fn premature_finish_is_not_treated_as_natural_end() {
+        let mut q = DeviceQueueState {
+            tracks: vec![TrackItem {
+                server_id: "s1".into(),
+                server_name: "Demo".into(),
+                item_id: "1".into(),
+                title: "天黑黑".into(),
+                artist: "孙燕姿".into(),
+                album: "".into(),
+                duration_sec: 240,
+            }],
+            current_index: 0,
+            loop_mode: LoopMode::List,
+            paused_or_stopped: false,
+            playing_since: None,
+            accumulated_played: Duration::ZERO,
+        };
+        let t0 = Instant::now();
+        q.mark_track_started(t0);
+        // Interrupted at 79s of a 240s track
+        assert!(!q.is_likely_natural_finish(t0 + Duration::from_secs(79)));
+        q.mark_paused(t0 + Duration::from_secs(79), false);
+        // Resumed 10s later, then played another 155s (total played = 234s >= 240 - 20)
+        q.mark_resumed(t0 + Duration::from_secs(89));
+        assert!(q.is_likely_natural_finish(t0 + Duration::from_secs(89 + 155)));
+    }
+
+    #[test]
+    fn play_regex_supports_both_word_orders_and_ignores_factory_play() {
+        let skill = MusicSkill::new().unwrap();
+        let cap = |s: &str| {
+            skill
+                .play_regex
+                .captures(s)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+        };
+        assert_eq!(cap("播放本地歌曲天黑黑").as_deref(), Some("天黑黑"));
+        assert_eq!(cap("本地播放晴天").as_deref(), Some("晴天"));
+        assert_eq!(cap("帮我播放本地音乐周杰伦").as_deref(), Some("周杰伦"));
+        assert_eq!(cap("听本地七里香").as_deref(), Some("七里香"));
+        assert_eq!(cap("播放晴天"), None);
+    }
+}
