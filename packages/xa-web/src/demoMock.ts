@@ -341,6 +341,24 @@ export function installDemoMock() {
         events: [],
       },
     },
+    {
+      id: 'wol',
+      name: '局域网唤醒',
+      version: '0.1.0',
+      description: '通过语音或面板发送 Wake-on-LAN 魔术包一键唤醒局域网电脑',
+      icon: '⚡',
+      source: 'builtin',
+      enabled: true,
+      status: 'running',
+      ui_mount: `${base}skills/wol/ui/index.html`,
+      api_mount: '/skills/wol/api',
+      triggers: {
+        priority: 55,
+        keywords: ['打开电脑', '唤醒主机', '打开台式机'],
+        regex: [],
+        events: [],
+      },
+    },
   ]
 
   let dnd: DndPolicy = {
@@ -791,6 +809,19 @@ export function installDemoMock() {
         timeout_sec: 8,
         ignore_response: false,
         fixed_reply: '',
+      },
+    ],
+  }
+
+  let wolConfig = {
+    hosts: [
+      {
+        name: '书房台式机',
+        aliases: ['电脑', '主机', '台式机'],
+        mac: '00:11:22:33:44:55',
+        broadcast: '192.168.1.255',
+        port: 9,
+        via_device_id: null as string | null,
       },
     ],
   }
@@ -1307,6 +1338,24 @@ export function installDemoMock() {
       }
       if (sub === '/test' && method === 'POST') {
         return jsonResp({ ok: true, status: 200, action: 'speak', reply: '（Demo）Webhook 测试请求已模拟触发成功' })
+      }
+      return jsonResp({ ok: true })
+    }
+
+    if (path.startsWith('/skills/wol/api')) {
+      const sub = path.slice('/skills/wol/api'.length)
+      if (sub === '/config') {
+        if (method === 'PUT') {
+          const b = await readJsonBody(init)
+          wolConfig = { ...wolConfig, ...(b as typeof wolConfig) }
+          pushLog('skill', 'xa_skill_wol', 'updated WoL host list (Demo)')
+        }
+        return jsonResp(wolConfig)
+      }
+      if (sub.startsWith('/wake/') && method === 'POST') {
+        const hostName = decodeURIComponent(sub.slice('/wake/'.length))
+        pushLog('skill', 'xa_skill_wol', `demo sent WoL magic packet host="${hostName}"`)
+        return jsonResp({ ok: true, via: 'server (demo)' })
       }
       return jsonResp({ ok: true })
     }
