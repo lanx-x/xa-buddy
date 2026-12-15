@@ -259,6 +259,7 @@ pub enum PlaybackAction {
     Play,
     Pause,
     GetStatus,
+    SetVolume { volume: u8 },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

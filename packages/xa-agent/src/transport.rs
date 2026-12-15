@@ -260,6 +260,12 @@ impl AgentRuntime {
                         let _ = session_cancel_tx.send(true);
                     }
                 }
+                PlaybackAction::SetVolume { volume } => {
+                    let res = self.platform.media_control().set_volume_pct(volume).await;
+                    if !send_ack(out_tx, reply_to, res) {
+                        let _ = session_cancel_tx.send(true);
+                    }
+                }
                 PlaybackAction::GetStatus => {
                     match self.platform.media_control().playback_status().await {
                         Ok(status) => {

@@ -211,6 +211,9 @@ pub trait SpeakerDriver: Send + Sync {
     fn is_online(&self) -> bool;
     fn device_info(&self) -> Option<DeviceInfo>;
     fn playback_status(&self) -> PlaybackStatus;
+    fn volume(&self) -> Option<u8> {
+        None
+    }
 
     async fn speak(&self, cmd: SpeakCmd) -> DriverResult<()>;
     async fn play_url(&self, cmd: PlayUrlCmd) -> DriverResult<()>;

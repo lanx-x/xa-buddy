@@ -1,6 +1,6 @@
 mod ics;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Local, NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use xa_protocol::skill::{
@@ -30,14 +30,37 @@ struct IcsSubscription {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct DailySummarySlot {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_summary_time")]
+    time: String,
+}
+
+impl Default for DailySummarySlot {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            time: default_summary_time(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScheduleConfig {
     #[serde(default)]
     default_device_id: Option<String>,
     #[serde(default = "default_true")]
     daily_summary_enabled: bool,
+    /// Legacy single time used as fallback when migrating older configs without per-day slots.
     #[serde(default = "default_summary_time")]
     daily_summary_time: String,
+    /// Per-weekday (1 = Mon .. 7 = Sun) morning summary enable flag & HH:MM time.
+    #[serde(default)]
+    daily_summary_schedule: BTreeMap<u8, DailySummarySlot>,
+    #[serde(default = "default_true")]
+    remind_enabled: bool,
     #[serde(default = "default_remind_before")]
     remind_before_minutes: u32,
     #[serde(default)]
@@ -50,9 +73,48 @@ impl Default for ScheduleConfig {
             default_device_id: None,
             daily_summary_enabled: true,
             daily_summary_time: default_summary_time(),
+            daily_summary_schedule: default_summary_schedule(&default_summary_time()),
+            remind_enabled: true,
             remind_before_minutes: default_remind_before(),
             ics_subscriptions: Vec::new(),
         }
+    }
+}
+
+fn default_summary_schedule(fallback_time: &str) -> BTreeMap<u8, DailySummarySlot> {
+    let time = if NaiveTime::parse_from_str(fallback_time.trim(), "%H:%M").is_ok() {
+        fallback_time.trim().to_string()
+    } else {
+        default_summary_time()
+    };
+    (1u8..=7)
+        .map(|d| {
+            (
+                d,
+                DailySummarySlot {
+                    enabled: true,
+                    time: time.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn normalize_schedule_config(cfg: &mut ScheduleConfig) {
+    let fallback = if NaiveTime::parse_from_str(cfg.daily_summary_time.trim(), "%H:%M").is_ok() {
+        cfg.daily_summary_time.trim().to_string()
+    } else {
+        default_summary_time()
+    };
+    cfg.daily_summary_time = fallback.clone();
+    cfg.daily_summary_schedule.retain(|d, _| (1..=7).contains(d));
+    for d in 1u8..=7 {
+        cfg.daily_summary_schedule
+            .entry(d)
+            .or_insert_with(|| DailySummarySlot {
+                enabled: true,
+                time: fallback.clone(),
+            });
     }
 }
 
@@ -186,14 +248,24 @@ impl ScheduleShared {
     async fn check_and_fire_reminders(&self, ctx: &SkillContext) {
         let now = Local::now();
         let today = now.date_naive();
+        let today_iso = now.weekday().number_from_monday() as u8;
         let today_str = today.format("%Y-%m-%d").to_string();
         let now_hm = now.time().format("%H:%M").to_string();
 
-        let (summary_enabled, summary_time, lead_min, target_device) = {
+        let (summary_enabled, today_slot, remind_enabled, lead_min, target_device) = {
             let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            let slot = cfg
+                .daily_summary_schedule
+                .get(&today_iso)
+                .cloned()
+                .unwrap_or_else(|| DailySummarySlot {
+                    enabled: true,
+                    time: cfg.daily_summary_time.clone(),
+                });
             (
                 cfg.daily_summary_enabled,
-                cfg.daily_summary_time.clone(),
+                slot,
+                cfg.remind_enabled,
                 cfg.remind_before_minutes,
                 cfg.default_device_id
                     .clone()
@@ -208,8 +280,8 @@ impl ScheduleShared {
             fired.retain(|k| k.starts_with(&today_str));
         }
 
-        // 1. Daily morning summary
-        if summary_enabled && now_hm == summary_time.trim() {
+        // 1. Daily morning summary (per-weekday enabled + HH:MM)
+        if summary_enabled && today_slot.enabled && now_hm == today_slot.time.trim() {
             let key = format!("{today_str}:daily_summary");
             let should_fire = {
                 let mut fired = self.fired.write().unwrap_or_else(|e| e.into_inner());
@@ -236,7 +308,10 @@ impl ScheduleShared {
             }
         }
 
-        // 2. Pre-event reminders (`lead_min` minutes before start_time)
+        // 2. Pre-event reminders (`lead_min` minutes before start_time, all days)
+        if !remind_enabled || lead_min == 0 {
+            return;
+        }
         let items = self.events_for_date(today);
         let now_min = (now.time().hour() * 60 + now.time().minute()) as i32;
         for item in items {
@@ -304,7 +379,8 @@ impl ScheduleSkill {
 #[async_trait]
 impl SkillHandler for ScheduleSkill {
     async fn on_config_reload(&self, ctx: &SkillContext) -> Result<()> {
-        let loaded: ScheduleConfig = ctx.load_config()?;
+        let mut loaded: ScheduleConfig = ctx.load_config()?;
+        normalize_schedule_config(&mut loaded);
         let subs = loaded.ics_subscriptions.len();
         {
             let mut guard = self.shared.config.write().unwrap_or_else(|e| e.into_inner());
@@ -419,14 +495,19 @@ async fn api_get_config(State(st): State<ApiState>) -> impl IntoResponse {
 
 async fn api_put_config(
     State(st): State<ApiState>,
-    Json(cfg): Json<ScheduleConfig>,
+    Json(mut cfg): Json<ScheduleConfig>,
 ) -> impl IntoResponse {
-    if NaiveTime::parse_from_str(cfg.daily_summary_time.trim(), "%H:%M").is_err() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "daily_summary_time must be HH:MM" })),
-        )
-            .into_response();
+    normalize_schedule_config(&mut cfg);
+    for (day, slot) in &cfg.daily_summary_schedule {
+        if NaiveTime::parse_from_str(slot.time.trim(), "%H:%M").is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("day {day} summary time `{}` must be HH:MM", slot.time)
+                })),
+            )
+                .into_response();
+        }
     }
     if let Err(err) = st.ctx.save_config(&cfg) {
         return (

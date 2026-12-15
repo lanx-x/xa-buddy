@@ -424,14 +424,16 @@ async fn api_device_control(
         CoreControlAction::Pause => PlaybackAction::Pause,
         CoreControlAction::GetStatus => PlaybackAction::GetStatus,
         CoreControlAction::Volume => {
-            return json_error(
-                StatusCode::NOT_IMPLEMENTED,
-                "volume control not implemented in enhanced agent yet",
-            );
+            let Some(v) = req.value else {
+                return json_error(StatusCode::BAD_REQUEST, "volume value (0-100) is required");
+            };
+            PlaybackAction::SetVolume {
+                volume: v.min(100),
+            }
         }
     };
     match driver.playback_ctrl(action).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(()) => Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response(),
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
@@ -1435,6 +1437,19 @@ async fn internal_play_url(
     {
         Ok(outcome) => {
             info!(%skill_id, device_id = %dev_id, ?mode, accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "internal play_url completed");
+            if outcome.accepted && skill_id != "music" {
+                let skills = state.skills.clone();
+                let target_dev = dev_id.clone();
+                tokio::spawn(async move {
+                    skills
+                        .dispatch_event(xa_protocol::skill::EventInvokeRequest {
+                            device_id: target_dev,
+                            event: xa_protocol::PlaybackEvent::StateChanged,
+                            status: xa_protocol::PlaybackStatus::Paused,
+                        })
+                        .await;
+                });
+            }
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
                 device_id: dev_id,
@@ -1497,11 +1512,16 @@ async fn internal_control(
         CoreControlAction::Pause => PlaybackAction::Pause,
         CoreControlAction::GetStatus => PlaybackAction::GetStatus,
         CoreControlAction::Volume => {
-            return json_error(StatusCode::NOT_IMPLEMENTED, "volume control unsupported");
+            let Some(v) = req.value else {
+                return json_error(StatusCode::BAD_REQUEST, "volume value (0-100) is required");
+            };
+            PlaybackAction::SetVolume {
+                volume: v.min(100),
+            }
         }
     };
     match driver.playback_ctrl(action).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(()) => Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response(),
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }

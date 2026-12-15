@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -59,12 +59,39 @@ impl Default for HttpApiConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DndPolicy {
+pub struct DndDaySlot {
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Local wall-clock start time in "HH:MM" (24-hour), e.g., "23:00"
+    #[serde(default = "default_dnd_start")]
     pub start_time: String,
     /// Local wall-clock end time in "HH:MM" (24-hour), e.g., "07:30"
+    #[serde(default = "default_dnd_end")]
     pub end_time: String,
+}
+
+impl Default for DndDaySlot {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start_time: default_dnd_start(),
+            end_time: default_dnd_end(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DndPolicy {
+    pub enabled: bool,
+    /// Legacy/default start time in "HH:MM" (24-hour), used as fallback for older configs.
+    #[serde(default = "default_dnd_start")]
+    pub start_time: String,
+    /// Legacy/default end time in "HH:MM" (24-hour), used as fallback for older configs.
+    #[serde(default = "default_dnd_end")]
+    pub end_time: String,
+    /// Per-weekday (1 = Mon .. 7 = Sun) quiet window configuration.
+    #[serde(default)]
+    pub schedule: BTreeMap<u8, DndDaySlot>,
     /// Pause playing music before high-priority TTS and resume afterward
     #[serde(default = "default_true")]
     pub resume_music_after_interrupt: bool,
@@ -72,13 +99,39 @@ pub struct DndPolicy {
 
 impl Default for DndPolicy {
     fn default() -> Self {
+        let start = default_dnd_start();
+        let end = default_dnd_end();
         Self {
             enabled: false,
-            start_time: "23:00".to_string(),
-            end_time: "07:30".to_string(),
+            schedule: default_dnd_schedule(&start, &end),
+            start_time: start,
+            end_time: end,
             resume_music_after_interrupt: true,
         }
     }
+}
+
+pub fn default_dnd_schedule(start: &str, end: &str) -> BTreeMap<u8, DndDaySlot> {
+    (1u8..=7)
+        .map(|d| {
+            (
+                d,
+                DndDaySlot {
+                    enabled: true,
+                    start_time: start.to_string(),
+                    end_time: end.to_string(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn default_dnd_start() -> String {
+    "23:00".to_string()
+}
+
+fn default_dnd_end() -> String {
+    "07:30".to_string()
 }
 
 fn default_true() -> bool {

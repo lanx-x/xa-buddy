@@ -559,6 +559,10 @@ impl MediaControl for XiaomiMediaControl {
         self.executor.seek_position(position_ms).await
     }
 
+    async fn set_volume_pct(&self, volume: u8) -> Result<()> {
+        self.executor.set_volume_pct(volume).await
+    }
+
     fn playback_generation(&self) -> u64 {
         self.executor.playback_generation()
     }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use chrono::{Local, NaiveTime};
+use chrono::{Datelike, Local, NaiveTime, Weekday};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, oneshot};
 use tracing::{debug, info, warn};
@@ -14,7 +14,7 @@ use xa_driver::{PlayUrlCmd, SpeakCmd, SpeakerDriver};
 use xa_protocol::skill::{ArbiterOutcome, DriverMode, priority};
 use xa_protocol::{PlaybackAction, PlaybackStatus, RoutingMeta};
 
-use crate::store::{DndPolicy, PersistentStore};
+use crate::store::{DndDaySlot, DndPolicy, PersistentStore};
 
 const MAX_QUEUE_DEPTH: usize = 32;
 
@@ -313,7 +313,8 @@ pub struct AudioArbiter {
 
 impl AudioArbiter {
     pub fn new(store: PersistentStore) -> Result<Self> {
-        let dnd = store.load_dnd()?;
+        let mut dnd = store.load_dnd()?;
+        normalize_dnd_policy(&mut dnd);
         Ok(Self {
             store,
             dnd: Arc::new(RwLock::new(dnd)),
@@ -327,9 +328,16 @@ impl AudioArbiter {
         self.dnd.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn set_dnd(&self, policy: DndPolicy) -> Result<DndPolicy> {
+    pub fn set_dnd(&self, mut policy: DndPolicy) -> Result<DndPolicy> {
+        normalize_dnd_policy(&mut policy);
         validate_hhmm(&policy.start_time)?;
         validate_hhmm(&policy.end_time)?;
+        for (day, slot) in &policy.schedule {
+            validate_hhmm(&slot.start_time)
+                .map_err(|e| anyhow::anyhow!("day {day} start_time invalid: {e}"))?;
+            validate_hhmm(&slot.end_time)
+                .map_err(|e| anyhow::anyhow!("day {day} end_time invalid: {e}"))?;
+        }
         let _write_guard = self.dnd_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.store.save_dnd(&policy)?;
         {
@@ -338,8 +346,7 @@ impl AudioArbiter {
         }
         info!(
             enabled = policy.enabled,
-            start = %policy.start_time,
-            end = %policy.end_time,
+            days_enabled = policy.schedule.values().filter(|s| s.enabled).count(),
             "updated global DND policy"
         );
         Ok(policy)
@@ -502,33 +509,84 @@ pub fn validate_hhmm(s: &str) -> Result<NaiveTime> {
         .map_err(|_| anyhow::anyhow!("invalid time `{s}`: expected HH:MM (24-hour)"))
 }
 
-/// Evaluates whether `now` falls within `[start_time, end_time)` when `policy.enabled` is true.
-/// Supports overnight windows (e.g. `23:00` to `07:30`) and full-day windows (`start == end`).
-pub fn is_in_dnd_window(policy: &DndPolicy, now: NaiveTime) -> bool {
+pub fn normalize_dnd_policy(policy: &mut DndPolicy) {
+    let fallback_start = if validate_hhmm(&policy.start_time).is_ok() {
+        policy.start_time.trim().to_string()
+    } else {
+        "23:00".to_string()
+    };
+    let fallback_end = if validate_hhmm(&policy.end_time).is_ok() {
+        policy.end_time.trim().to_string()
+    } else {
+        "07:30".to_string()
+    };
+    policy.start_time = fallback_start.clone();
+    policy.end_time = fallback_end.clone();
+    policy.schedule.retain(|d, _| (1..=7).contains(d));
+    for d in 1u8..=7 {
+        policy.schedule.entry(d).or_insert_with(|| DndDaySlot {
+            enabled: true,
+            start_time: fallback_start.clone(),
+            end_time: fallback_end.clone(),
+        });
+    }
+}
+
+/// Evaluates whether `(weekday, now)` falls within today's configured quiet window
+/// or yesterday's overnight quiet window when `policy.enabled` is true.
+pub fn is_in_dnd_window_at(policy: &DndPolicy, weekday: Weekday, now: NaiveTime) -> bool {
     if !policy.enabled {
         return false;
     }
-    let Ok(start) = validate_hhmm(&policy.start_time) else {
-        return false;
-    };
-    let Ok(end) = validate_hhmm(&policy.end_time) else {
-        return false;
+
+    let today_num = weekday.number_from_monday() as u8;
+    let prev_num = weekday.pred().number_from_monday() as u8;
+
+    let slot_for = |day: u8| -> DndDaySlot {
+        policy.schedule.get(&day).cloned().unwrap_or_else(|| DndDaySlot {
+            enabled: true,
+            start_time: policy.start_time.clone(),
+            end_time: policy.end_time.clone(),
+        })
     };
 
-    if start == end {
-        return true;
+    // 1. Check today's window
+    let today_slot = slot_for(today_num);
+    if today_slot.enabled {
+        if let (Ok(start), Ok(end)) = (
+            validate_hhmm(&today_slot.start_time),
+            validate_hhmm(&today_slot.end_time),
+        ) {
+            if start == end || (start < end && now >= start && now < end) || (start > end && now >= start) {
+                return true;
+            }
+        }
     }
-    if start < end {
-        now >= start && now < end
-    } else {
-        // Overnight window: e.g., 23:00 .. 24:00 or 00:00 .. 07:30
-        now >= start || now < end
+
+    // 2. Check overnight spillover from yesterday's window
+    let prev_slot = slot_for(prev_num);
+    if prev_slot.enabled {
+        if let (Ok(start), Ok(end)) = (
+            validate_hhmm(&prev_slot.start_time),
+            validate_hhmm(&prev_slot.end_time),
+        ) {
+            if start > end && now < end {
+                return true;
+            }
+        }
     }
+
+    false
+}
+
+pub fn is_in_dnd_window(policy: &DndPolicy, now: NaiveTime) -> bool {
+    is_in_dnd_window_at(policy, Local::now().weekday(), now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::default_dnd_schedule;
     use async_trait::async_trait;
     use std::sync::atomic::AtomicBool;
     use xa_driver::{DriverResult, PcmStreamHandle, PcmStreamParams};
@@ -610,6 +668,7 @@ mod tests {
             enabled: true,
             start_time: "23:00".into(),
             end_time: "07:30".into(),
+            schedule: default_dnd_schedule("23:00", "07:30"),
             resume_music_after_interrupt: true,
         };
         assert!(is_in_dnd_window(
@@ -633,6 +692,7 @@ mod tests {
             enabled: true,
             start_time: "13:00".into(),
             end_time: "14:30".into(),
+            schedule: default_dnd_schedule("13:00", "14:30"),
             resume_music_after_interrupt: true,
         };
         assert!(is_in_dnd_window(
@@ -648,11 +708,69 @@ mod tests {
             enabled: true,
             start_time: "00:00".into(),
             end_time: "00:00".into(),
+            schedule: default_dnd_schedule("00:00", "00:00"),
             resume_music_after_interrupt: true,
         };
         assert!(is_in_dnd_window(
             &all_day,
             NaiveTime::from_hms_opt(15, 0, 0).unwrap()
+        ));
+
+        // Per-weekday different windows: Mon-Thu 23:00..07:30, Fri 23:30..09:00, Sat/Sun disabled
+        let mut sched = default_dnd_schedule("23:00", "07:30");
+        sched.insert(
+            5,
+            DndDaySlot {
+                enabled: true,
+                start_time: "23:30".into(),
+                end_time: "09:00".into(),
+            },
+        );
+        sched.get_mut(&6).unwrap().enabled = false;
+        sched.get_mut(&7).unwrap().enabled = false;
+
+        let custom = DndPolicy {
+            enabled: true,
+            start_time: "23:00".into(),
+            end_time: "07:30".into(),
+            schedule: sched,
+            resume_music_after_interrupt: true,
+        };
+        // Friday 23:15 -> before Friday's 23:30 start -> NOT active
+        assert!(!is_in_dnd_window_at(
+            &custom,
+            Weekday::Fri,
+            NaiveTime::from_hms_opt(23, 15, 0).unwrap()
+        ));
+        // Friday 23:45 -> active
+        assert!(is_in_dnd_window_at(
+            &custom,
+            Weekday::Fri,
+            NaiveTime::from_hms_opt(23, 45, 0).unwrap()
+        ));
+        // Saturday 08:30 -> still inside Friday's 23:30..09:00 overnight spillover -> active
+        assert!(is_in_dnd_window_at(
+            &custom,
+            Weekday::Sat,
+            NaiveTime::from_hms_opt(8, 30, 0).unwrap()
+        ));
+        // Saturday 09:00 -> ended -> NOT active
+        assert!(!is_in_dnd_window_at(
+            &custom,
+            Weekday::Sat,
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap()
+        ));
+        // Saturday 23:30 -> Sat disabled -> NOT active
+        assert!(!is_in_dnd_window_at(
+            &custom,
+            Weekday::Sat,
+            NaiveTime::from_hms_opt(23, 30, 0).unwrap()
+        ));
+        // Monday 02:00 -> Sun disabled -> NOT active
+        assert!(!is_in_dnd_window_at(
+            &custom,
+            Weekday::Mon,
+            NaiveTime::from_hms_opt(2, 0, 0).unwrap()
         ));
     }
 
@@ -666,6 +784,7 @@ mod tests {
                 enabled: true,
                 start_time: "23:00".into(),
                 end_time: "07:30".into(),
+                schedule: default_dnd_schedule("23:00", "07:30"),
                 resume_music_after_interrupt: true,
             })
             .unwrap();
@@ -753,6 +872,7 @@ mod tests {
                 enabled: false,
                 start_time: "23:00".into(),
                 end_time: "07:30".into(),
+                schedule: default_dnd_schedule("23:00", "07:30"),
                 resume_music_after_interrupt: true,
             })
             .unwrap();

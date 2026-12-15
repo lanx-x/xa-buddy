@@ -100,6 +100,11 @@ pub trait MediaControl: Send + Sync {
         Ok(())
     }
 
+    /// Sets speaker volume percentage (0..=100).
+    async fn set_volume_pct(&self, _volume: u8) -> Result<()> {
+        Ok(())
+    }
+
     /// Monotonically incremented whenever a new track is started or playback is explicitly
     /// stopped, so the playback monitor never carries a stale resume position across tracks.
     fn playback_generation(&self) -> u64 {

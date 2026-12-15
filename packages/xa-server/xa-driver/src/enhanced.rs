@@ -60,6 +60,7 @@ struct DriverShared {
     shut_down: AtomicBool,
     device_info: RwLock<Option<DeviceInfo>>,
     playback_status: RwLock<PlaybackStatus>,
+    volume: RwLock<Option<u8>>,
     session: Mutex<Option<ActiveSession>>,
     event_tx: broadcast::Sender<DriverEvent>,
 }
@@ -216,6 +217,7 @@ impl EnhancedDriver {
             shut_down: AtomicBool::new(false),
             device_info: RwLock::new(None),
             playback_status: RwLock::new(PlaybackStatus::Idle),
+            volume: RwLock::new(None),
             session: Mutex::new(None),
             event_tx,
         });
@@ -246,6 +248,7 @@ impl EnhancedDriver {
             shut_down: AtomicBool::new(false),
             device_info: RwLock::new(None),
             playback_status: RwLock::new(PlaybackStatus::Idle),
+            volume: RwLock::new(None),
             session: Mutex::new(None),
             event_tx,
         });
@@ -310,6 +313,10 @@ impl SpeakerDriver for EnhancedDriver {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn volume(&self) -> Option<u8> {
+        *self.shared.volume.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn speak(&self, mut cmd: SpeakCmd) -> DriverResult<()> {
         if cmd.meta.server_id.is_none() {
             cmd.meta.server_id = Some(self.shared.server_id.clone());
@@ -365,7 +372,15 @@ impl SpeakerDriver for EnhancedDriver {
     async fn playback_ctrl(&self, action: PlaybackAction) -> DriverResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::PlaybackCtrl { action }, DEFAULT_ACK_TIMEOUT)
-            .await
+            .await?;
+        if let PlaybackAction::SetVolume { volume } = action {
+            *self
+                .shared
+                .volume
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(volume.min(100));
+        }
+        Ok(())
     }
 
     async fn send_wol(&self, mac: &str, broadcast: &str, port: u16) -> DriverResult<()> {

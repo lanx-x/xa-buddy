@@ -11,7 +11,7 @@ use uuid::Uuid;
 use xa_protocol::skill::DriverMode;
 use xa_protocol::{
     DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability, PlaybackAction,
-    PlaybackStatus, SpeakerCapabilities,
+    PlaybackEvent, PlaybackStatus, SpeakerCapabilities,
 };
 
 use crate::{
@@ -594,6 +594,8 @@ pub struct XiaomiCloudDriver {
     creds: Arc<RwLock<XiaomiCloudCredentials>>,
     online: Arc<AtomicBool>,
     playback_status: Arc<RwLock<PlaybackStatus>>,
+    volume: Arc<RwLock<Option<u8>>>,
+    last_play_started_at: Arc<RwLock<Option<std::time::Instant>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -612,6 +614,8 @@ impl XiaomiCloudDriver {
             .unwrap_or(true);
         let online = Arc::new(AtomicBool::new(initial_online));
         let playback_status = Arc::new(RwLock::new(PlaybackStatus::Idle));
+        let volume = Arc::new(RwLock::new(None));
+        let last_play_started_at = Arc::new(RwLock::new(None));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let drv = Arc::new(Self {
@@ -621,6 +625,8 @@ impl XiaomiCloudDriver {
             creds: creds.clone(),
             online: online.clone(),
             playback_status,
+            volume,
+            last_play_started_at,
             shutdown_tx,
         });
 
@@ -636,6 +642,72 @@ impl XiaomiCloudDriver {
             active: "xiaomi_cloud_poll".to_string(),
             detail: "Xiaomi MiNA cloud conversation poller".to_string(),
         });
+
+        // Background playback status monitor (active only while Playing so playlists auto-advance)
+        {
+            let monitor_drv = Arc::clone(&drv);
+            let monitor_event_tx = event_tx.clone();
+            let mut monitor_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                // Initial best-effort status fetch so Web UI displays current speaker volume immediately
+                let _ = monitor_drv.playback_ctrl(PlaybackAction::GetStatus).await;
+                const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_secs(3);
+                const STARTUP_GRACE: Duration = Duration::from_secs(5);
+                loop {
+                    tokio::select! {
+                        _ = monitor_shutdown.changed() => {
+                            if *monitor_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(PLAYBACK_POLL_INTERVAL) => {}
+                    }
+                    if *monitor_shutdown.borrow() {
+                        break;
+                    }
+                    if monitor_drv.playback_status() != PlaybackStatus::Playing {
+                        continue;
+                    }
+                    let within_grace = monitor_drv
+                        .last_play_started_at
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .map(|t| t.elapsed() < STARTUP_GRACE)
+                        .unwrap_or(false);
+                    if within_grace {
+                        continue;
+                    }
+
+                    if let Err(err) = monitor_drv.playback_ctrl(PlaybackAction::GetStatus).await {
+                        debug!(
+                            device_id = %monitor_drv.device_id,
+                            error = %err,
+                            "cloud playback status poll failed"
+                        );
+                        continue;
+                    }
+                    let cur = monitor_drv.playback_status();
+                    if cur != PlaybackStatus::Playing {
+                        let event = if cur == PlaybackStatus::Idle {
+                            PlaybackEvent::Finished
+                        } else {
+                            PlaybackEvent::StateChanged
+                        };
+                        info!(
+                            device_id = %monitor_drv.device_id,
+                            status = ?cur,
+                            event = ?event,
+                            "cloud playback status transition detected"
+                        );
+                        let _ = monitor_event_tx.send(DriverEvent::PlaybackState {
+                            device_id: monitor_drv.device_id.clone(),
+                            status: cur,
+                            event,
+                        });
+                    }
+                }
+            });
+        }
 
         // Background conversation polling loop
         tokio::spawn(async move {
@@ -829,6 +901,10 @@ impl SpeakerDriver for XiaomiCloudDriver {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn volume(&self) -> Option<u8> {
+        *self.volume.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn speak(&self, cmd: SpeakCmd) -> DriverResult<()> {
         let preview: String = cmd.text.chars().take(80).collect();
         info!(
@@ -952,6 +1028,10 @@ impl SpeakerDriver for XiaomiCloudDriver {
             .playback_status
             .write()
             .unwrap_or_else(|e| e.into_inner()) = PlaybackStatus::Playing;
+        *self
+            .last_play_started_at
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -986,6 +1066,10 @@ impl SpeakerDriver for XiaomiCloudDriver {
                     .playback_status
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = PlaybackStatus::Playing;
+                *self
+                    .last_play_started_at
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             }
             PlaybackAction::Pause => {
                 self.ubus_with_refresh(
@@ -1022,8 +1106,26 @@ impl SpeakerDriver for XiaomiCloudDriver {
                             .playback_status
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) = st;
+                        if let Some(vol) = info
+                            .get("volume")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v.min(100) as u8)
+                        {
+                            *self.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol);
+                        }
                     }
                 }
+            }
+            PlaybackAction::SetVolume { volume } => {
+                let vol = volume.min(100);
+                self.ubus_with_refresh(
+                    "mediaplayer",
+                    "player_set_volume",
+                    serde_json::json!({ "volume": vol, "media": "app_ios" }),
+                )
+                .await?;
+                *self.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol);
+                info!(device_id = %self.device_id, volume = vol, "cloud driver set speaker volume");
             }
         }
         Ok(())

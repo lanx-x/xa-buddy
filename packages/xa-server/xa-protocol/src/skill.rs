@@ -108,6 +108,8 @@ pub struct CoreDeviceSummary {
     pub mode: DriverMode,
     pub playback_status: PlaybackStatus,
     #[serde(default)]
+    pub volume: Option<u8>,
+    #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub host: Option<String>,

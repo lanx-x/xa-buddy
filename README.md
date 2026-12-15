@@ -2,6 +2,9 @@
 
 小米音箱伴侣, 扩展小米音箱的使用场景，将小爱音箱打造成**低延迟、可编程、支持独立技能热插拔**的家庭语音交互与音频终端。
 
+> 🌐 **在线体验（免服务器纯前端 Demo）**：[https://lanx-x.github.io/xa-companion/](https://lanx-x.github.io/xa-companion/)  
+> 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、6 个内置技能面板、全局静音策略与明暗主题切换。
+
 ## 核心特性
 
 - **双通道接入，兼容原厂与折腾玩家**
@@ -49,9 +52,7 @@ docker compose pull && docker compose up -d
 ```
 
 - 持久化数据目录：`./data`（挂载至容器 `/app/data`）
-- 自定义技能目录：`./custom-skills`（挂载至容器 `/app/data/custom-skills`，不覆盖内置技能）
 - 可选语音模型目录：`./voice-models`（启用 `voice` profile 时挂载至 `/models`）
-- 如需从源码自行构建镜像，可克隆仓库后在根目录执行 `docker compose up -d --build`（对应根目录 [docker-compose.yml](docker-compose.yml)）。
 
 启动后浏览器访问 `http://<服务器IP>:37890`：
 1. 点击 **「设备中心 → + 添加音箱」**：
@@ -64,7 +65,7 @@ docker compose pull && docker compose up -d
 环境要求：Rust 1.80+、Node.js 20+。
 
 ```bash
-# 1. 构建前端并启动开发服务
+# 1. 构建服务、前端、agent并显示日志
 make dev
 
 # 2. 交叉编译小米音箱端 xa-agent（需安装 cargo-zigbuild 与 zig）
@@ -73,20 +74,11 @@ make build-agent
 # 3. 生产发布构建（前端 + xa-server + 全部内置 Skill）
 make build
 ```
-
-直接运行指定自定义技能目录：
-
-```bash
-./target/release/xa-server --bind 0.0.0.0:37890 --custom-skills-dir ./my-skills
-# 或通过环境变量
-XA_CUSTOM_SKILLS_DIR=./my-skills ./target/release/xa-server
-```
-
 ---
 
 ## 自定义技能开发
 
-服务端与 Docker 镜像**不打包** Python/Node 等额外运行时，推荐使用 **Go 或 Rust** 编译为单文件独立二进制（零运行时依赖）：
+服务端与 Docker 镜像**不打包** Python/Node 等额外运行时，必须是单文件独立二进制（零运行时依赖）：
 
 - 启动 `xa-server` 后，在 Web 控制台点击 **「技能中心 → + 添加技能 → 查看完整开发指南」**（`/skill-dev-guide.html`）即可查看完整目录规范、`skill.toml` 配置、HTTP 回调协议、Go 零依赖示例与 AI Prompt 模板。
 - 开发调试期间，在技能卡片点击 **「日志」** 可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击 **「重启」** 即可热重载代码。
@@ -110,6 +102,13 @@ XA_CUSTOM_SKILLS_DIR=./my-skills ./target/release/xa-server
 - [通信协议与 API 规范（docs/PROTOCOL.md）](docs/PROTOCOL.md)
 - [待办清单（docs/TODO.md）](docs/TODO.md)
 - [xa-voice 独立语音引擎说明（packages/xa-voice/README.md）](packages/xa-voice/README.md)
+
+## 致谢与参考
+
+本项目在音箱底层接入、语音交互拦截与音频采集等实现过程中参考并受益于以下优秀开源项目，在此表示诚挚感谢：
+
+- [open-xiaoai](https://github.com/idootop/open-xiaoai)：提供了小爱音箱开启 SSH 刷机教程以及音箱端通信与音频/指令交互的重要参考。
+- [xiaoai-plus](https://github.com/kslr/xiaoai-plus)：为小爱音箱端侧音频采集、远场唤醒与双助手共存等方案提供了宝贵的实践参考。
 
 ## 免责声明
 

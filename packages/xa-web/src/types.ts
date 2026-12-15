@@ -21,6 +21,7 @@ export interface DeviceSummary {
   online: boolean
   mode: 'enhanced_lan' | 'enhanced_reverse' | 'cloud'
   playback_status: 'playing' | 'paused' | 'idle'
+  volume?: number | null
   capabilities: string[]
   host?: string | null
   ws_port?: number | null
@@ -113,10 +114,17 @@ export interface ServerLogEntry {
   message: string
 }
 
+export interface DndDaySlot {
+  enabled: boolean
+  start_time: string
+  end_time: string
+}
+
 export interface DndPolicy {
   enabled: boolean
   start_time: string
   end_time: string
+  schedule: Record<string, DndDaySlot>
   resume_music_after_interrupt: boolean
 }
 

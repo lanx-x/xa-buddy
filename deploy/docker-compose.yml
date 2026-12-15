@@ -16,7 +16,6 @@ services:
       - "37890:37890"
     volumes:
       - ./data:/app/data
-      - ./custom-skills:/app/data/custom-skills
     environment:
       - RUST_LOG=info
       - TZ=Asia/Shanghai

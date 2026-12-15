@@ -1,5 +1,7 @@
 /* Shared by the console and the standalone built-in skill documents. */
 :root {
+  --control-h: 32px;
+  --control-h-sm: 28px;
   --field-bg: #f5f6f7;
   --field-focus: #fff;
   --field-text: #414b55;
@@ -33,18 +35,24 @@ html[data-theme="dark"] {
   box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
-  padding: 9px 12px;
+  padding: 7px 10px;
   border: 1px solid var(--field-border);
   border-radius: 3px;
   background-color: var(--field-bg);
   color: var(--field-text);
-  font: 400 13px/1.5 Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+  font: 400 13px/1.4 Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
   transition: border-color .18s, background-color .18s, box-shadow .18s;
 }
 :is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select) {
-  height: 40px;
+  height: var(--control-h);
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: calc(var(--control-h) - 2px);
 }
 :is(.panel, .xa-shell) :is(input, textarea)::placeholder { color: var(--field-hint); opacity: 1; }
+:is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select, textarea):hover:not(:disabled):not(:focus) {
+  border-color: color-mix(in srgb, var(--field-ring) 42%, var(--field-border));
+}
 :is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select, textarea):focus {
   outline: none;
   background-color: var(--field-focus);
@@ -54,9 +62,15 @@ html[data-theme="dark"] {
 :is(.panel, .xa-shell) :is(input,select,textarea).font-mono,
 .panel :is(textarea.code, input.mono) { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 :is(.panel, .xa-shell) select:not([multiple]) {
+  -webkit-appearance: none;
   appearance: none;
-  padding-right: 34px;
-  background: var(--field-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237d90a6' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center / 14px;
+  cursor: pointer;
+  padding-right: 30px;
+  background-color: var(--field-bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237d90a6' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 14px 14px;
 }
 :is(.panel, .xa-shell) input:is([type=checkbox],[type=radio]) {
   width: 16px;
@@ -75,16 +89,26 @@ input[type=range] { accent-color: #057feb; }
 }
 .panel button, .xa-action {
   box-sizing: border-box;
-  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-h);
   max-width: 100%;
-  padding: 0 13px;
+  padding: 0 12px;
   border-radius: 3px;
   border: 1px solid transparent;
   background: #057feb;
   color: #fff;
-  font: 400 13px/20px Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+  font: 400 13px/1 Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color .18s, border-color .18s;
+}
+:is(.panel button, .xa-action).sm {
+  height: var(--control-h-sm);
+  padding: 0 10px;
+  font-size: 12px;
 }
 label.xa-action { display: inline-flex; align-items: center; }
 label.xa-action:has(:disabled) { opacity: .5; cursor: not-allowed; }
@@ -126,12 +150,16 @@ label.xa-action:not(:has(:disabled)):hover,
   border-color: var(--field-ring);
 }
 .xa-shell button.xa-option {
-  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
   border-radius: 3px;
-  min-height: 28px;
+  height: var(--control-h-sm);
   font-size: 13px;
-  line-height: 20px;
+  line-height: 1;
   font-weight: 400;
+  white-space: nowrap;
   cursor: pointer;
   color: var(--field-label);
 }

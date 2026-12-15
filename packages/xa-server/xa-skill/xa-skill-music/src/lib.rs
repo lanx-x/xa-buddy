@@ -72,6 +72,9 @@ struct DeviceQueueState {
     /// Accumulated playback duration for the current track prior to pause/interrupt.
     #[serde(skip)]
     accumulated_played: Duration,
+    /// Monotonic counter incremented on explicit stop/pause or track change to cancel stale auto-resumes.
+    #[serde(skip)]
+    generation: u64,
 }
 
 impl DeviceQueueState {
@@ -83,6 +86,7 @@ impl DeviceQueueState {
         self.paused_or_stopped = false;
         self.accumulated_played = Duration::ZERO;
         self.playing_since = Some(now);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn mark_resumed(&mut self, now: Instant) {
@@ -100,6 +104,7 @@ impl DeviceQueueState {
         }
         if explicit_pause {
             self.paused_or_stopped = true;
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -168,6 +173,7 @@ struct StreamTokenEntry {
     expires_at: Instant,
 }
 
+#[derive(Clone)]
 struct MusicSkill {
     config: Arc<RwLock<MusicConfig>>,
     queues: Arc<RwLock<HashMap<String, DeviceQueueState>>>,
@@ -193,6 +199,45 @@ impl MusicSkill {
             )
             .expect("valid play regex"),
         })
+    }
+
+    /// Resolves `""` or `"default"` to the actual online speaker `device_id` via Core API
+    /// so Web UI playback queues share the exact same key as `playback_finished` events
+    /// and voice commands.
+    async fn resolve_target_device_id(
+        &self,
+        ctx: &SkillContext,
+        requested: Option<String>,
+    ) -> String {
+        let configured = requested
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .default_device_id
+                    .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(id) = configured {
+            if !id.eq_ignore_ascii_case("default") {
+                return id;
+            }
+        }
+        if let Ok(devices) = ctx.core.list_devices().await {
+            if let Some(online) = devices.iter().find(|d| d.online && !d.hidden) {
+                return online.device_id.clone();
+            }
+            if let Some(online) = devices.iter().find(|d| d.online) {
+                return online.device_id.clone();
+            }
+            if let Some(first) = devices.first() {
+                return first.device_id.clone();
+            }
+        }
+        "default".to_string()
     }
 
     async fn list_all_playlists(
@@ -354,14 +399,103 @@ impl MusicSkill {
                 outcome.skipped_reason
             );
         }
-        {
+        let started_gen = {
             let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = q.get_mut(device_id) {
                 st.mark_track_started(Instant::now());
+                Some(st.generation)
+            } else {
+                None
+            }
+        };
+        if let Some(generation) = started_gen {
+            if track.duration_sec > 0 {
+                self.spawn_duration_watchdog(
+                    ctx.clone(),
+                    device_id.to_string(),
+                    generation,
+                    track.duration_sec,
+                    track.title.clone(),
+                );
             }
         }
-        info!(%device_id, title = %track.title, artist = %track.artist, url = %safe_url, "started music track playback");
+        info!(%device_id, title = %track.title, artist = %track.artist, duration_sec = track.duration_sec, url = %safe_url, "started music track playback");
         Ok(())
+    }
+
+    /// Spawns a duration-based fallback watchdog for the currently playing track.
+    ///
+    /// Some XiaoAi models (e.g. LX06 via MiNA `player_play_url`) keep reporting
+    /// `status: 1` for several minutes after a single URL finishes playing. This watchdog
+    /// waits until `elapsed_played >= duration_sec + 2` (accounting for pauses/interrupts)
+    /// and automatically advances the queue if `playback_finished` hasn't already done so.
+    fn spawn_duration_watchdog(
+        &self,
+        ctx: SkillContext,
+        device_id: String,
+        generation: u64,
+        duration_sec: u64,
+        current_title: String,
+    ) {
+        let skill = self.clone();
+        let target = Duration::from_secs(duration_sec.saturating_add(2));
+        tokio::spawn(async move {
+            loop {
+                let sleep_dur = {
+                    let q = skill.queues.read().unwrap_or_else(|e| e.into_inner());
+                    let Some(st) = q.get(&device_id) else {
+                        return;
+                    };
+                    if st.generation != generation || st.paused_or_stopped {
+                        return;
+                    }
+                    let elapsed = st.elapsed_played(Instant::now());
+                    if st.playing_since.is_none() {
+                        // Temporarily interrupted without explicit pause/stop; wait briefly
+                        Duration::from_secs(3)
+                    } else if elapsed >= target {
+                        break;
+                    } else {
+                        target.saturating_sub(elapsed).min(Duration::from_secs(30))
+                    }
+                };
+                tokio::time::sleep(sleep_dur).await;
+            }
+
+            let next_track = {
+                let mut q = skill.queues.write().unwrap_or_else(|e| e.into_inner());
+                let Some(st) = q.get_mut(&device_id) else {
+                    return;
+                };
+                if st.generation != generation
+                    || st.paused_or_stopped
+                    || st.playing_since.is_none()
+                {
+                    return;
+                }
+                st.advance_next().cloned()
+            };
+
+            if let Some(track) = next_track {
+                info!(
+                    device_id = %device_id,
+                    prev_title = %current_title,
+                    next_title = %track.title,
+                    duration_sec,
+                    "auto-advancing music queue on track duration watchdog"
+                );
+                if let Err(err) = skill
+                    .play_track_on_device(&ctx, &device_id, &track, None)
+                    .await
+                {
+                    warn!(
+                        device_id = %device_id,
+                        error = %err,
+                        "duration watchdog auto-advance playback failed"
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -422,7 +556,9 @@ impl SkillHandler for MusicSkill {
         {
             {
                 let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
-                q.entry(req.device_id.clone()).or_default().paused_or_stopped = true;
+                q.entry(req.device_id.clone())
+                    .or_default()
+                    .mark_paused(Instant::now(), true);
             }
             ctx.core
                 .control(
@@ -439,10 +575,15 @@ impl SkillHandler for MusicSkill {
             });
         }
         if text.contains("本地继续") || text.contains("继续本地") {
-            {
+            let resume_watchdog = {
                 let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
-                q.entry(req.device_id.clone()).or_default().paused_or_stopped = false;
-            }
+                let entry = q.entry(req.device_id.clone()).or_default();
+                entry.mark_resumed(Instant::now());
+                entry
+                    .current()
+                    .filter(|t| t.duration_sec > 0)
+                    .map(|t| (entry.generation, t.duration_sec, t.title.clone()))
+            };
             ctx.core
                 .control(
                     &req.device_id,
@@ -452,6 +593,9 @@ impl SkillHandler for MusicSkill {
                     },
                 )
                 .await?;
+            if let Some((gen, dur, title)) = resume_watchdog {
+                self.spawn_duration_watchdog(ctx.clone(), req.device_id.clone(), gen, dur, title);
+            }
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: None,
@@ -616,6 +760,11 @@ impl SkillHandler for MusicSkill {
         match req.event {
             PlaybackEvent::StateChanged => {
                 let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
+                if !q.contains_key(&req.device_id) {
+                    if let Some(fallback) = q.remove("default") {
+                        q.insert(req.device_id.clone(), fallback);
+                    }
+                }
                 if let Some(st) = q.get_mut(&req.device_id) {
                     match req.status {
                         PlaybackStatus::Playing => st.mark_resumed(now),
@@ -628,39 +777,127 @@ impl SkillHandler for MusicSkill {
             PlaybackEvent::Finished => {}
         }
 
-        let next = {
+        enum FinishAction {
+            None,
+            Advance(TrackItem),
+            DelayedResume { generation: u64, title: String },
+        }
+
+        let action = {
             let mut q = self.queues.write().unwrap_or_else(|e| e.into_inner());
-            q.get_mut(&req.device_id).and_then(|st| {
-                let natural = st.is_likely_natural_finish(now);
-                let elapsed = st.elapsed_played(now).as_secs();
-                let dur = st.current().map(|t| t.duration_sec).unwrap_or(0);
-                st.mark_paused(now, false);
-                if st.paused_or_stopped {
-                    None
-                } else if !natural {
+            if !q.contains_key(&req.device_id) {
+                if let Some(fallback) = q.remove("default") {
+                    q.insert(req.device_id.clone(), fallback);
+                }
+            }
+            match q.get_mut(&req.device_id) {
+                None => {
                     info!(
                         device_id = %req.device_id,
-                        elapsed_sec = elapsed,
-                        duration_sec = dur,
-                        "ignoring premature playback_finished (likely interrupted by wake-up or TTS)"
+                        "ignoring playback_finished: no active music queue for device"
                     );
-                    None
-                } else {
-                    st.advance_next().cloned()
+                    FinishAction::None
                 }
-            })
+                Some(st) => {
+                    let natural = st.is_likely_natural_finish(now);
+                    let elapsed = st.elapsed_played(now).as_secs();
+                    let dur = st.current().map(|t| t.duration_sec).unwrap_or(0);
+                    let cur_title = st.current().map(|t| t.title.clone()).unwrap_or_default();
+                    st.mark_paused(now, false);
+                    if st.paused_or_stopped {
+                        info!(
+                            device_id = %req.device_id,
+                            title = %cur_title,
+                            "ignoring playback_finished: queue is paused or stopped"
+                        );
+                        FinishAction::None
+                    } else if !natural {
+                        info!(
+                            device_id = %req.device_id,
+                            elapsed_sec = elapsed,
+                            duration_sec = dur,
+                            "premature playback_finished (likely interrupted by voice/TTS); scheduling delayed resume"
+                        );
+                        if st.current().is_some() {
+                            FinishAction::DelayedResume {
+                                generation: st.generation,
+                                title: cur_title,
+                            }
+                        } else {
+                            FinishAction::None
+                        }
+                    } else if let Some(next_track) = st.advance_next().cloned() {
+                        FinishAction::Advance(next_track)
+                    } else {
+                        info!(
+                            device_id = %req.device_id,
+                            "playback_finished: music queue is empty"
+                        );
+                        FinishAction::None
+                    }
+                }
+            }
         };
-        if let Some(track) = next {
-            info!(
-                device_id = %req.device_id,
-                next_title = %track.title,
-                "auto-advancing music queue on playback_finished"
-            );
-            if let Err(err) = self
-                .play_track_on_device(ctx, &req.device_id, &track, None)
-                .await
-            {
-                warn!(device_id = %req.device_id, error = %err, "auto-advance playback failed");
+
+        match action {
+            FinishAction::None => {}
+            FinishAction::Advance(track) => {
+                info!(
+                    device_id = %req.device_id,
+                    next_title = %track.title,
+                    "auto-advancing music queue on playback_finished"
+                );
+                if let Err(err) = self
+                    .play_track_on_device(ctx, &req.device_id, &track, None)
+                    .await
+                {
+                    warn!(device_id = %req.device_id, error = %err, "auto-advance playback failed");
+                }
+            }
+            FinishAction::DelayedResume { generation, title } => {
+                let queues = self.queues.clone();
+                let ctx_clone = ctx.clone();
+                let device_id = req.device_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let should_resume = {
+                        let q = queues.read().unwrap_or_else(|e| e.into_inner());
+                        q.get(&device_id)
+                            .map(|st| !st.paused_or_stopped && st.generation == generation && st.playing_since.is_none())
+                            .unwrap_or(false)
+                    };
+                    if !should_resume {
+                        return;
+                    }
+                    info!(
+                        device_id = %device_id,
+                        title = %title,
+                        "resuming music playback after interruption"
+                    );
+                    match ctx_clone
+                        .core
+                        .control(
+                            &device_id,
+                            &CoreControlRequest {
+                                action: CoreControlAction::Play,
+                                value: None,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            let mut q = queues.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(st) = q.get_mut(&device_id) {
+                                if !st.paused_or_stopped && st.generation == generation {
+                                    st.mark_resumed(Instant::now());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(device_id = %device_id, error = %err, "delayed music resume failed");
+                        }
+                    }
+                });
             }
         }
         Ok(())
@@ -1055,18 +1292,10 @@ async fn api_play_playlist(
             .into_response();
     }
 
-    let dev = req
-        .device_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            st.skill
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .default_device_id
-                .clone()
-        })
-        .unwrap_or_else(|| "default".to_string());
+    let dev = st
+        .skill
+        .resolve_target_device_id(&st.ctx, req.device_id)
+        .await;
 
     let idx = if req.shuffle {
         (Uuid::new_v4().as_u128() as usize) % tracks.len()
@@ -1116,18 +1345,10 @@ async fn api_get_queue(
     State(st): State<ApiState>,
     Query(params): Query<DeviceQuery>,
 ) -> impl IntoResponse {
-    let dev = params
-        .device_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            st.skill
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .default_device_id
-                .clone()
-        })
-        .unwrap_or_else(|| "default".to_string());
+    let dev = st
+        .skill
+        .resolve_target_device_id(&st.ctx, params.device_id)
+        .await;
     let state = st
         .skill
         .queues
@@ -1162,18 +1383,10 @@ async fn api_play(State(st): State<ApiState>, Json(req): Json<PlayReq>) -> impl 
         )
             .into_response();
     }
-    let dev = req
-        .device_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            st.skill
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .default_device_id
-                .clone()
-        })
-        .unwrap_or_else(|| "default".to_string());
+    let dev = st
+        .skill
+        .resolve_target_device_id(&st.ctx, req.device_id)
+        .await;
     let idx = req.start_index.min(req.tracks.len() - 1);
     let target = req.tracks[idx].clone();
 
@@ -1214,18 +1427,10 @@ async fn api_queue_control(
     State(st): State<ApiState>,
     Json(req): Json<QueueCtrlReq>,
 ) -> impl IntoResponse {
-    let dev = req
-        .device_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            st.skill
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .default_device_id
-                .clone()
-        })
-        .unwrap_or_else(|| "default".to_string());
+    let dev = st
+        .skill
+        .resolve_target_device_id(&st.ctx, req.device_id)
+        .await;
 
     match req.action.as_str() {
         "next" => {
@@ -1326,14 +1531,27 @@ async fn api_queue_control(
         }
         "pause" | "stop" | "play" => {
             let is_pause_or_stop = matches!(req.action.as_str(), "pause" | "stop");
-            {
+            let resume_watchdog = {
                 let mut q = st.skill.queues.write().unwrap_or_else(|e| e.into_inner());
                 let entry = q.entry(dev.clone()).or_default();
-                entry.paused_or_stopped = is_pause_or_stop;
-                if req.action == "stop" {
-                    entry.tracks.clear();
-                    entry.current_index = 0;
+                if is_pause_or_stop {
+                    entry.mark_paused(Instant::now(), true);
+                    if req.action == "stop" {
+                        entry.tracks.clear();
+                        entry.current_index = 0;
+                    }
+                    None
+                } else {
+                    entry.mark_resumed(Instant::now());
+                    entry
+                        .current()
+                        .filter(|t| t.duration_sec > 0)
+                        .map(|t| (entry.generation, t.duration_sec, t.title.clone()))
                 }
+            };
+            if let Some((gen, dur, title)) = resume_watchdog {
+                st.skill
+                    .spawn_duration_watchdog(st.ctx.clone(), dev.clone(), gen, dur, title);
             }
             let action = if is_pause_or_stop {
                 CoreControlAction::Pause
@@ -1536,6 +1754,7 @@ mod tests {
             paused_or_stopped: false,
             playing_since: None,
             accumulated_played: Duration::ZERO,
+            generation: 0,
         };
         assert_eq!(q.advance_next().unwrap().item_id, "2");
         assert_eq!(q.advance_next().unwrap().item_id, "1");
@@ -1560,6 +1779,7 @@ mod tests {
             paused_or_stopped: false,
             playing_since: None,
             accumulated_played: Duration::ZERO,
+            generation: 0,
         };
         let t0 = Instant::now();
         q.mark_track_started(t0);

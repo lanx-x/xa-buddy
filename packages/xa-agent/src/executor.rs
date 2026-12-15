@@ -195,6 +195,18 @@ impl SpeakerExecutor {
         check_optional_json_ok("ubus player_play_operation seek", &out)
     }
 
+    pub async fn set_volume_pct(&self, volume: u8) -> Result<()> {
+        let vol = volume.min(100);
+        let payload = serde_json::to_string(&json!({ "volume": vol, "media": "app_ios" }))?;
+        let out = run_capture(
+            "ubus",
+            &["-t2", "call", "mediaplayer", "player_set_volume", &payload],
+            Duration::from_secs(3),
+        )
+        .await?;
+        check_optional_json_ok("ubus player_set_volume", &out)
+    }
+
     pub async fn play(&self) -> Result<()> {
         let out = run_capture("mphelper", &["play"], CMD_TIMEOUT_DEFAULT).await?;
         check_mphelper_ok("mphelper play", &out)

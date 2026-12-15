@@ -786,6 +786,7 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
         online: entry.driver.is_online(),
         mode: entry.driver.mode(),
         playback_status: entry.driver.playback_status(),
+        volume: entry.driver.volume(),
         capabilities,
         host: entry.record.host.clone(),
         ws_port,
