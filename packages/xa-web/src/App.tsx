@@ -4028,24 +4028,14 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
               <div className="xa-dialog-body space-y-5">
                 {/* Section 1: 简单介绍 */}
                 <section className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-accent-600 text-white text-[11px] font-semibold flex items-center justify-center">
-                        1
-                      </span>
-                      <h4 className="text-xs font-semibold text-slate-900">简单介绍</h4>
-                    </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    每个自定义技能是一个独立子进程（支持 Rust / Go / C / C++ 等编译为原生二进制），包含 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">skill.toml</code> 与可执行入口，监听 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">XA_SKILL_LISTEN_ADDR</code> 并提供 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">/health</code> 与 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">/invoke/voice</code> 即可接入。本地直接运行按当前系统编译即可，仅使用官方 Alpine Docker 镜像时需编译为 Linux musl 二进制。
                     <a
                       href={localGuideUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="xa-action inline-flex items-center"
-                    >
-                      查看完整开发指南 ↗
-                    </a>
-                  </div>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    每个自定义技能是一个独立子进程（支持 Rust / Go / C / C++ 等编译为原生二进制），包含 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">skill.toml</code> 与可执行入口，监听 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">XA_SKILL_LISTEN_ADDR</code> 并提供 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">/health</code> 与 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">/invoke/voice</code> 即可接入。本地直接运行按当前系统编译即可，仅使用官方 Alpine Docker 镜像时需编译为 Linux musl 二进制。
+                      className="text-accent-600 inline-flex items-center">查看完整开发指南 ↗ </a>
+
                   </p>
                 </section>
 
@@ -4053,9 +4043,6 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                 <section className="rounded-lg border border-slate-200/80 bg-white p-4 space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-semibold flex items-center justify-center">
-                        2
-                      </span>
                       <h4 className="text-xs font-semibold text-slate-900">上传部署</h4>
                     </div>
                     <button
@@ -4122,32 +4109,6 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                       支持包含 skill.toml 与可执行文件的 .zip 压缩包，上传后自动解压并热启动
                     </span>
                   </label>
-                </section>
-
-                {/* Section 3: 接口部署 */}
-                <section className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-sky-600 text-white text-[11px] font-semibold flex items-center justify-center">
-                        3
-                      </span>
-                      <h4 className="text-xs font-semibold text-slate-900">接口部署</h4>
-                    </div>
-                    <button
-                      onClick={() => copyCommand(deployCurlSnippet, 'HTTP 部署命令')}
-                      className="xa-action secondary"
-                    >
-                      复制部署命令
-                    </button>
-                  </div>
-
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    适合本地脚本、CI 或 AI Agent 自动化发布：先查询服务端目标平台（自动识别当前系统及是否为 Alpine/musl），再直接上传 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">.zip</code> 或替换单个可执行二进制并热重启。
-                  </p>
-
-                  <pre className="p-3.5 rounded-md bg-slate-900 text-slate-100 text-[11px] font-mono whitespace-pre-wrap leading-relaxed select-all">
-                    {deployCurlSnippet}
-                  </pre>
                 </section>
               </div>
 
