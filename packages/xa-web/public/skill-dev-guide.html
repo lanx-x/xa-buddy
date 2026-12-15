@@ -3,138 +3,269 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <title>xa-buddy 自定义技能开发指南</title>
+    <script>
+      (function () {
+        var saved = localStorage.getItem('xa-theme') || 'system';
+        var dark = saved === 'dark' || (saved === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      })();
+    </script>
     <style>
       :root {
-        --bg: #f8fafc;
+        --bg: #f5f6f7;
         --card: #ffffff;
-        --border: #e2e8f0;
-        --text: #0f172a;
-        --muted: #475569;
-        --accent: #4f46e5;
-        --accent-soft: #eef2ff;
-        --code-bg: #0f172a;
+        --card-subtle: #f8fafc;
+        --border: #d9e3ec;
+        --text: #30343b;
+        --text-strong: #252f39;
+        --muted: #657381;
+        --accent: #057feb;
+        --accent-soft: #edf5ff;
+        --accent-border: #b8d7ff;
+        --accent-text: #0b426f;
+        --inline-code-bg: #eceef0;
+        --inline-code-text: #252f39;
+        --code-bg: #171c21;
         --code-text: #e2e8f0;
+        --code-border: #262e36;
+        --badge-bg: #edf5ff;
+        --badge-text: #0075db;
+        --badge-border: #b8d7ff;
       }
+
+      html[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #111519;
+        --card: #1b2127;
+        --card-subtle: #20272e;
+        --border: #2b343d;
+        --text: #e2e8f0;
+        --text-strong: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #3686e6;
+        --accent-soft: rgba(5, 127, 235, 0.14);
+        --accent-border: rgba(54, 134, 230, 0.35);
+        --accent-text: #b8d7ff;
+        --inline-code-bg: #262e36;
+        --inline-code-text: #e2e8f0;
+        --code-bg: #0d1115;
+        --code-text: #e2e8f0;
+        --code-border: #262e36;
+        --badge-bg: rgba(5, 127, 235, 0.16);
+        --badge-text: #8dbfff;
+        --badge-border: rgba(54, 134, 230, 0.35);
+      }
+
       * { box-sizing: border-box; }
+
       body {
         margin: 0;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+        font-size: 13px;
         background: var(--bg);
         color: var(--text);
         line-height: 1.7;
+        -webkit-font-smoothing: antialiased;
       }
+
       .wrap {
-        max-width: 920px;
+        max-width: 900px;
         margin: 0 auto;
-        padding: 36px 20px 80px;
+        padding: 32px 20px 72px;
       }
+
       header {
-        background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
-        color: #fff;
-        border-radius: 24px;
-        padding: 32px 36px;
-        margin-bottom: 28px;
-        box-shadow: 0 14px 32px rgba(79, 70, 229, 0.18);
+        background: transparent;
+        padding: 0 0 20px;
+        margin-bottom: 20px;
+        border-bottom: 1px solid var(--border);
       }
-      header h1 { margin: 0 0 8px; font-size: 26px; }
-      header p { margin: 0; opacity: 0.92; font-size: 14px; }
-      nav.toc {
+
+      .header-row {
         display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
-        margin-bottom: 24px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 8px;
       }
-      nav.toc a {
-        text-decoration: none;
-        font-size: 13px;
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .brand img {
+        width: 24px;
+        height: 24px;
+        display: block;
+      }
+
+      header h1 {
+        margin: 0;
+        font-size: 20px;
         font-weight: 600;
-        color: var(--accent);
-        background: var(--accent-soft);
-        padding: 6px 12px;
-        border-radius: 999px;
+        color: var(--text-strong);
+        line-height: 1.3;
       }
-      nav.toc a:hover { background: #e0e7ff; }
+
+      header p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .theme-btn {
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .theme-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
       section {
         background: var(--card);
         border: 1px solid var(--border);
-        border-radius: 20px;
-        padding: 24px 28px;
-        margin-bottom: 20px;
+        border-radius: 8px;
+        padding: 20px 24px;
+        margin-bottom: 16px;
       }
-      h2 { margin: 0 0 12px; font-size: 19px; color: var(--text); }
-      h3 { margin: 18px 0 8px; font-size: 15px; color: var(--text); }
-      p, li { font-size: 14px; color: var(--muted); }
+
+      h2 {
+        margin: 0 0 12px;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text-strong);
+      }
+
+      h3 {
+        margin: 16px 0 8px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-strong);
+      }
+
+      p, li {
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      ul {
+        padding-left: 20px;
+        margin: 8px 0;
+      }
+
+      li {
+        margin-bottom: 6px;
+      }
+
+      strong {
+        color: var(--text-strong);
+      }
+
       code {
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 12.5px;
-        background: #f1f5f9;
-        color: #0f172a;
-        padding: 2px 6px;
-        border-radius: 6px;
+        font-size: 12px;
+        background: var(--inline-code-bg);
+        color: var(--inline-code-text);
+        padding: 1px 5px;
+        border-radius: 4px;
       }
+
       pre {
         background: var(--code-bg);
         color: var(--code-text);
-        padding: 16px 18px;
-        border-radius: 14px;
+        border: 1px solid var(--code-border);
+        padding: 14px 16px;
+        border-radius: 6px;
         overflow-x: auto;
-        font-size: 12.5px;
+        font-size: 12px;
         line-height: 1.6;
-        margin: 10px 0 14px;
+        margin: 8px 0 12px;
       }
-      pre code { background: transparent; color: inherit; padding: 0; }
+
+      pre code {
+        background: transparent;
+        color: inherit;
+        padding: 0;
+      }
+
       table {
         width: 100%;
         border-collapse: collapse;
-        font-size: 13px;
-        margin: 10px 0;
+        font-size: 12.5px;
+        margin: 8px 0;
       }
+
       th, td {
         text-align: left;
-        padding: 10px 12px;
+        padding: 9px 12px;
         border-bottom: 1px solid var(--border);
       }
-      th { background: #f8fafc; color: var(--text); font-weight: 700; }
+
+      th {
+        background: var(--card-subtle);
+        color: var(--text-strong);
+        font-weight: 600;
+      }
+
+      td {
+        color: var(--muted);
+      }
+
       .badge {
         display: inline-block;
         font-size: 11px;
-        font-weight: 700;
-        padding: 2px 8px;
+        font-weight: 600;
+        padding: 1px 8px;
         border-radius: 999px;
-        background: #dcfce7;
-        color: #166534;
+        background: var(--badge-bg);
+        color: var(--badge-text);
+        border: 1px solid var(--badge-border);
         margin-left: 8px;
         vertical-align: middle;
       }
+
       .tip {
-        background: #eef2ff;
-        border-left: 4px solid var(--accent);
-        padding: 12px 16px;
-        border-radius: 10px;
-        font-size: 13px;
-        color: #312e81;
-        margin: 12px 0;
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-border);
+        border-left: 3px solid var(--accent);
+        padding: 10px 14px;
+        border-radius: 6px;
+        font-size: 12.5px;
+        color: var(--accent-text);
+        margin: 12px 0 4px;
+      }
+
+      .tip strong {
+        color: var(--accent-text);
       }
     </style>
   </head>
   <body>
     <div class="wrap">
       <header>
-        <h1>xa-buddy 自定义技能开发指南</h1>
-        <p>基于微内核 HTTP 回调协议，推荐使用 Go / Rust 编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
+        <div class="header-row">
+          <div class="brand">
+            <img src="./favicon.svg" alt="" />
+            <h1>xa-buddy 自定义技能开发指南</h1>
+          </div>
+          <button type="button" class="theme-btn" id="themeToggle">切换主题</button>
+        </div>
+        <p>基于微内核 HTTP 回调协议，使用 Rust 编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
       </header>
-
-      <nav class="toc">
-        <a href="#overview">1. 目录结构</a>
-        <a href="#manifest">2. skill.toml 规范</a>
-        <a href="#env">3. 环境变量</a>
-        <a href="#callbacks">4. HTTP 回调协议</a>
-        <a href="#core-api">5. 调用 Core 能力</a>
-        <a href="#go-example">6. Go 零依赖示例</a>
-        <a href="#mount">7. 挂载与部署</a>
-        <a href="#debug">8. 调试与日志</a>
-      </nav>
 
       <section id="overview">
         <h2>1. 目录结构</h2>
@@ -142,12 +273,12 @@
         <pre><code>my-skill/
 ├── skill.toml          # 必填：技能元信息、入口路径与语音触发规则
 ├── bin/
-│   └── my-skill        # 必填：编译后的独立可执行文件（chmod +x）
+│   └── my-skill        # 必填：Rust 编译后的独立可执行文件（chmod +x）
 ├── icon.svg            # 可选：自定义图标（也可在 skill.toml 直接填 Emoji）
 └── ui/                 # 可选：独立 Web 面板静态目录（嵌入到侧边栏面板展示）
     └── index.html</code></pre>
         <div class="tip">
-          <strong>关于运行时与优先级</strong>：服务端镜像<strong>不打包</strong> Python / Node.js 等脚本运行时，因此强烈推荐使用 Go / Rust 等编译为静态或独立单文件二进制（本地宿主机若已装解释器也可直接运行脚本）。<code>data/custom-skills</code> 优先级高于内置 <code>skills/</code> 目录，同 ID 技能会覆盖内置版本。
+          <strong>关于构建与优先级</strong>：服务端与 Docker（Alpine）镜像仅运行独立原生二进制，使用 Rust 编译即可做到零运行时依赖；面向 Docker 容器部署时建议使用 <code>musl</code> 目标静态编译。<code>data/custom-skills</code> 优先级高于内置 <code>skills/</code> 目录，同 ID 技能会覆盖内置版本。
         </div>
       </section>
 
@@ -212,59 +343,105 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
           <li><code>GET /devices</code>：获取所有已接入音箱列表与在线状态。</li>
           <li><code>POST /speaker/{device_id}/speak</code>：主动播报文本 <code>{"text":"你好","priority":50,"force":false}</code>。</li>
           <li><code>POST /speaker/{device_id}/play_url</code>：播放音频 URL <code>{"url":"http://...","priority":25}</code>。</li>
-          <li><code>POST /speaker/{device_id}/control</code>：播放控制 <code>{"action":"play"|"pause"}</code>。</li>
+          <li><code>POST /speaker/{device_id}/control</code>：播放与音量控制 <code>{"action":"play"|"pause"|"volume","value":50}</code>。</li>
           <li><code>PUT /triggers</code>：动态上报技能的关键词与正则 <code>{"keywords":[...],"regex":[...]}</code>，实时同步至音箱劫持规则。</li>
         </ul>
       </section>
 
-      <section id="go-example">
-        <h2>6. Go 最小可运行示例 <span class="badge">单文件零依赖</span></h2>
-        <p>保存为 <code>main.go</code>，执行 <code>CGO_ENABLED=0 go build -o my-skill/bin/my-skill main.go</code> 即可得到跨发行版可直接运行的静态二进制（Rust 技能可直接复用本仓库的 <code>xa-skill-sdk</code>）：</p>
-        <pre><code>package main
+      <section id="rust-example">
+        <h2>6. Rust 最小可运行示例 <span class="badge">单文件独立二进制</span></h2>
+        <p>新建独立 Cargo 工程（若在本仓库内开发也可直接复用 <code>xa-skill-sdk</code>）：</p>
+        <h3>Cargo.toml</h3>
+        <pre><code>[package]
+name = "my-skill"
+version = "0.1.0"
+edition = "2021"
 
-import (
-	"encoding/json"
-	"log"
-	"net/http"
-	"os"
-)
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
 
-type voiceReq struct {
-	DeviceID string `json:"device_id"`
-	DialogID string `json:"dialog_id"`
-	Text     string `json:"text"`
+        <h3>src/main.rs</h3>
+        <pre><code>use std::env;
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+struct VoiceRequest {
+    device_id: String,
+    dialog_id: String,
+    text: String,
 }
 
-func main() {
-	addr := os.Getenv("XA_SKILL_LISTEN_ADDR")
-	secret := os.Getenv("XA_SKILL_SECRET")
+#[derive(Serialize)]
+struct VoiceResponse {
+    handled: bool,
+    reply: Option&lt;String&gt;,
+}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("/invoke/voice", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+secret {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
-		var req voiceReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
-			return
-		}
-		log.Printf("[my-skill] received voice: %s", req.Text)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"handled": true,
-			"reply":   "已收到自定义技能指令：" + req.Text,
-		})
-	})
+async fn health() -&gt; Json&lt;serde_json::Value&gt; {
+    Json(serde_json::json!({ "status": "ok" }))
+}
 
-	log.Printf("[my-skill] listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+async fn invoke_voice(
+    State(secret): State&lt;Arc&lt;String&gt;&gt;,
+    headers: HeaderMap,
+    Json(req): Json&lt;VoiceRequest&gt;,
+) -&gt; Result&lt;Json&lt;VoiceResponse&gt;, StatusCode&gt; {
+    let expected = format!("Bearer {}", secret);
+    let authed = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == expected)
+        .unwrap_or(false);
+    if !authed {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    eprintln!(
+        "[my-skill] device={} dialog={} text={}",
+        req.device_id, req.dialog_id, req.text
+    );
+    Ok(Json(VoiceResponse {
+        handled: true,
+        reply: Some(format!("已收到自定义技能指令：{}", req.text)),
+    }))
+}
+
+#[tokio::main]
+async fn main() {
+    let addr = env::var("XA_SKILL_LISTEN_ADDR").expect("XA_SKILL_LISTEN_ADDR is required");
+    let secret = Arc::new(env::var("XA_SKILL_SECRET").unwrap_or_default());
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/invoke/voice", post(invoke_voice))
+        .with_state(secret);
+
+    let listener = tokio::net::TcpListener::bind(&amp;addr)
+        .await
+        .expect("failed to bind listen address");
+    eprintln!("[my-skill] listening on {addr}");
+    axum::serve(listener, app).await.expect("server error");
 }</code></pre>
+
+        <h3>编译为独立二进制</h3>
+        <pre><code># 本机运行
+cargo build --release
+cp target/release/my-skill my-skill/bin/my-skill
+
+# 面向 Alpine Docker 容器静态编译（x86_64 / aarch64）
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl</code></pre>
       </section>
 
       <section id="mount">
@@ -281,12 +458,12 @@ XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
         <h3>方式 B：Docker 部署挂载</h3>
         <pre><code>docker run -d --name xa-server \
   -p 37890:37890 \
-  -v ./data:./data \
-  -v ./my-skills:./data/custom-skills \
-  xa-server:latest</code></pre>
+  -v ./data:/app/data \
+  -v ./my-skills:/app/data/custom-skills \
+  ghcr.io/lanx-x/xa-buddy:latest</code></pre>
 
         <h3>方式 C：打包 .zip 上传热安装</h3>
-        <pre><code>cd my-skill && zip -r ../my-skill.zip .</code></pre>
+        <pre><code>cd my-skill &amp;&amp; zip -r ../my-skill.zip .</code></pre>
         <p>然后在 Web 控制台「技能中心 → + 添加技能」点击上传 <code>my-skill.zip</code>，服务端自动解压至 <code>data/custom-skills/</code> 并热启动。</p>
       </section>
 
@@ -299,5 +476,22 @@ XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
         </ul>
       </section>
     </div>
+
+    <script>
+      (function () {
+        var btn = document.getElementById('themeToggle');
+        function syncLabel() {
+          var isDark = document.documentElement.dataset.theme === 'dark';
+          btn.textContent = isDark ? '☀ 浅色模式' : '🌙 暗色模式';
+        }
+        syncLabel();
+        btn.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          document.documentElement.dataset.theme = next;
+          localStorage.setItem('xa-theme', next);
+          syncLabel();
+        });
+      })();
+    </script>
   </body>
 </html>

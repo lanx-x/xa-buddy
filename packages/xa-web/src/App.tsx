@@ -29,8 +29,15 @@ import type {
 type NavTab = 'devices' | 'skills' | 'system' | 'activity' | `panel:${string}`
 type ThemeMode = 'light' | 'dark' | 'system'
 
+const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true'
+const ROUTE_BASE = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '')
+
 function parseRoute(pathname: string): NavTab {
-  const clean = pathname.replace(/\/+$/, '') || '/'
+  let clean = pathname
+  if (ROUTE_BASE && clean.startsWith(ROUTE_BASE)) {
+    clean = clean.slice(ROUTE_BASE.length) || '/'
+  }
+  clean = clean.replace(/\/+$/, '') || '/'
   if (clean === '/skills') return 'skills'
   if (clean === '/system') return 'system'
   if (clean === '/activity') return 'activity'
@@ -39,6 +46,14 @@ function parseRoute(pathname: string): NavTab {
     if (id) return `panel:${id}`
   }
   return 'devices'
+}
+
+function readCurrentRoute(): NavTab {
+  if (IS_DEMO_MODE) {
+    const hashPath = window.location.hash.replace(/^#/, '') || '/'
+    return parseRoute(hashPath)
+  }
+  return parseRoute(window.location.pathname)
 }
 
 function routeToPath(tab: NavTab): string {
@@ -148,7 +163,7 @@ function SkillIcon({
 const ENABLE_SKILL_SOURCES = false
 
 export default function App() {
-  const [tab, setTab] = useState<NavTab>(() => parseRoute(window.location.pathname))
+  const [tab, setTab] = useState<NavTab>(() => readCurrentRoute())
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('xa-theme')
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
@@ -161,15 +176,24 @@ export default function App() {
   const navigate = useCallback((next: NavTab) => {
     setTab(next)
     const targetPath = routeToPath(next)
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath)
+    if (IS_DEMO_MODE) {
+      const targetHash = `#${targetPath}`
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash
+      }
+      return
+    }
+    const fullPath = ROUTE_BASE ? `${ROUTE_BASE}${targetPath}` : targetPath
+    if (window.location.pathname !== fullPath) {
+      window.history.pushState({}, '', fullPath)
     }
   }, [])
 
   useEffect(() => {
-    const onPopState = () => setTab(parseRoute(window.location.pathname))
-    window.addEventListener('popstate', onPopState)
-    return () => window.removeEventListener('popstate', onPopState)
+    const onRouteChange = () => setTab(readCurrentRoute())
+    const evt = IS_DEMO_MODE ? 'hashchange' : 'popstate'
+    window.addEventListener(evt, onRouteChange)
+    return () => window.removeEventListener(evt, onRouteChange)
   }, [])
   const [skills, setSkills] = useState<SkillSummary[]>([])
   const [dnd, setDnd] = useState<DndPolicy>({
@@ -3991,7 +4015,7 @@ export default function App() {
       {/* Add Custom Skill Modal (Single-page 3-section layout) */}
       {showAddSkillModal && (() => {
         const customDir = skillPathsMeta?.custom_skills_dir || 'data/custom-skills'
-        const guideUrl = `${window.location.origin}${import.meta.env.BASE_URL}skill-dev-guide.html`
+        const guideUrl = 'https://lanx-x.github.io/xa-buddy/skill-dev-guide.html'
         const aiPrompt = `请使用rust语言开发一个 xa-buddy 自定义技能，目录名为 gua-skill:
 1. 开发规范请严格参考：${guideUrl}
 2. 触发关键词：["这瓜保熟吗"]，优先级 50
@@ -4019,7 +4043,7 @@ export default function App() {
                     <h4 className="text-xs font-semibold text-slate-900">技能开发简介</h4>
                   </div>
                   <a
-                    href={`${import.meta.env.BASE_URL}skill-dev-guide.html`}
+                    href={guideUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="xa-action inline-flex items-center"

@@ -74,9 +74,9 @@ make build
 
 ## 自定义技能开发
 
-服务端与 Docker 镜像**不打包** Python/Node 等额外运行时，必须是单文件独立二进制（零运行时依赖）：
+服务端与 Docker 镜像**不打包**额外脚本运行时，自定义技能需使用 Rust 编译为独立单文件二进制（零运行时依赖）：
 
-- 启动 `xa-server` 后，在 Web 控制台点击 **「技能中心 → + 添加技能 → 查看完整开发指南」**（`/skill-dev-guide.html`）即可查看完整目录规范、`skill.toml` 配置、HTTP 回调协议、Go 零依赖示例与 AI Prompt 模板。
+- 启动 `xa-server` 后，在 Web 控制台点击 **「技能中心 → + 添加技能 → 查看完整开发指南」**（[在线文档](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)）即可查看完整目录规范、`skill.toml` 配置、HTTP 回调协议、Rust 最小示例与 AI Prompt 模板。
 - 开发调试期间，在技能卡片点击 **「日志」** 可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击 **「重启」** 即可热重载代码。
 
 ---
