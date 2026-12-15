@@ -6,7 +6,7 @@ members = [
     "packages/xa-server/xa-protocol",
     "packages/xa-server/xa-driver",
     "packages/xa-server/xa-skill-sdk",
-    "packages/xa-server/xa-skill/xa-skill-wol",
+    "packages/xa-server/xa-skill/xa-skill-echo",
     "packages/xa-server/xa-skill/xa-skill-webhook",
     "packages/xa-server/xa-skill/xa-skill-music",
     "packages/xa-server/xa-skill/xa-skill-radio",

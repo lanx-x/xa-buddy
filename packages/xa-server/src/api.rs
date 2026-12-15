@@ -884,9 +884,9 @@ async fn api_reset_skill_triggers(
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct UninstallQuery {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     purge_data: bool,
 }
 
@@ -902,7 +902,7 @@ async fn api_uninstall_skill(
     match state.skills.uninstall_skill(&id, q.purge_data).await {
         Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
         Ok(false) => json_error(StatusCode::NOT_FOUND, format!("skill `{id}` not found")),
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
 
@@ -1691,17 +1691,22 @@ async fn handle_internal_pcm_ws(
 // ============================================================================
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct UpsertSkillSourceReq {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
     url: String,
+    #[serde(default)]
+    download_proxy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct InstallRemoteSkillReq {
     download_url: String,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 async fn api_list_skill_sources(
@@ -1720,30 +1725,29 @@ async fn api_list_skill_sources(
 async fn api_upsert_skill_source(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<UpsertSkillSourceReq>,
+    Json(_req): Json<UpsertSkillSourceReq>,
 ) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    match state.skills.upsert_source(req.id, req.name, req.url) {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
+    json_error(
+        StatusCode::FORBIDDEN,
+        "当前版本仅支持内置官方技能仓库，暂不支持新增或修改技能源",
+    )
 }
 
 async fn api_delete_skill_source(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    Path(_id): Path<String>,
 ) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    match state.skills.delete_source(&id) {
-        Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
-        Ok(false) => json_error(StatusCode::NOT_FOUND, format!("source `{id}` not found")),
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
+    json_error(
+        StatusCode::FORBIDDEN,
+        "当前版本仅支持内置官方技能仓库，暂不支持删除或禁用技能源",
+    )
 }
 
 async fn api_skill_sources_catalog(
@@ -1753,8 +1757,13 @@ async fn api_skill_sources_catalog(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
+    let host_platform = state.skills.host_platform_key();
     match state.skills.fetch_remote_catalog().await {
-        Ok(catalog) => Json(serde_json::json!({ "sources": catalog })).into_response(),
+        Ok(catalog) => Json(serde_json::json!({
+            "host_platform": host_platform,
+            "sources": catalog,
+        }))
+        .into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -1767,7 +1776,11 @@ async fn api_install_remote_skill(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    match state.skills.install_from_url(&req.download_url).await {
+    match state
+        .skills
+        .install_from_url(&req.download_url, req.sha256.as_deref())
+        .await
+    {
         Ok(skills) => (StatusCode::CREATED, Json(serde_json::json!({ "skills": skills }))).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }

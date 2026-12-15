@@ -160,7 +160,12 @@ function SkillIcon({
   )
 }
 
-const ENABLE_SKILL_SOURCES = false
+function formatBytes(bytes?: number | null): string | null {
+  if (bytes == null || bytes <= 0) return null
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>(() => readCurrentRoute())
@@ -287,8 +292,9 @@ export default function App() {
     }
   }, [agentServerUrl])
 
-  // Skill catalog collapse state (persisted)
-  const [catalogOpen, setCatalogOpen] = useState<boolean>(() => {
+  const [skillView, setSkillView] = useState<'installed' | 'registry'>('installed')
+  // Keep the previous collapse preference for locally disabled skills.
+  const [disabledOpen, setDisabledOpen] = useState<boolean>(() => {
     const saved = localStorage.getItem('xa-skill-catalog-open')
     return saved === null ? true : saved === '1'
   })
@@ -314,17 +320,17 @@ export default function App() {
   const [serverLogsAutoRefresh, setServerLogsAutoRefresh] = useState(true)
   const [loadingServerLogs, setLoadingServerLogs] = useState(false)
 
-  // Third-party skill sources (store)
+  // Official skill registry catalog
   const [remoteSources, setRemoteSources] = useState<RemoteSourceCatalog[]>([])
+  const [registryHostPlatform, setRegistryHostPlatform] = useState<string>('')
   const [loadingCatalog, setLoadingCatalog] = useState(false)
-  const [showAddSource, setShowAddSource] = useState(false)
-  const [sourceName, setSourceName] = useState('')
-  const [sourceUrl, setSourceUrl] = useState('')
   const [installingUrl, setInstallingUrl] = useState<string | null>(null)
+  const [deletingSkill, setDeletingSkill] = useState<SkillSummary | null>(null)
+  const [deletingSkillBusy, setDeletingSkillBusy] = useState(false)
 
   useEffect(() => {
-    localStorage.setItem('xa-skill-catalog-open', catalogOpen ? '1' : '0')
-  }, [catalogOpen])
+    localStorage.setItem('xa-skill-catalog-open', disabledOpen ? '1' : '0')
+  }, [disabledOpen])
 
   // Skill config & trigger editor modal state
   const [editingSkill, setEditingSkill] = useState<SkillSummary | null>(null)
@@ -341,7 +347,7 @@ export default function App() {
   const [voiceEngineSnap, setVoiceEngineSnap] = useState<VoiceEngineSnapshot | null>(null)
   const [voiceEngineForm, setVoiceEngineForm] = useState<VoiceEngineSettings>({
     enabled: false,
-    url: 'ws://127.0.0.1:37900/ws',
+    url: 'ws://xa-voice:37900/ws',
     token: '',
     wake_mode: 'pretrained',
     global_wake_words: ['贾维斯'],
@@ -425,6 +431,9 @@ export default function App() {
       if (res.ok) {
         const data = await res.json()
         setRemoteSources(data.sources ?? [])
+        if (typeof data.host_platform === 'string') {
+          setRegistryHostPlatform(data.host_platform)
+        }
       }
     } finally {
       setLoadingCatalog(false)
@@ -445,7 +454,7 @@ export default function App() {
     loadDevices()
     loadSkills()
     loadSystem()
-    if (ENABLE_SKILL_SOURCES) loadRemoteCatalog()
+    loadRemoteCatalog()
     loadAgentInfo()
     loadXiaomiCloud()
   }, [loadDevices, loadSkills, loadSystem, loadRemoteCatalog, loadAgentInfo, loadXiaomiCloud])
@@ -870,7 +879,7 @@ export default function App() {
     const res = await fetch(`/api/v1/skills/${encodeURIComponent(s.id)}/${op}`, { method: 'POST' })
     if (res.ok) {
       if (s.enabled && drawerSkill?.id === s.id) setDrawerSkill(null)
-      showToast('success', `${s.name} 已${s.enabled ? '热禁用' : '热启用'}`)
+      showToast('success', `${s.name} 已${s.enabled ? '停用' : '启用'}`)
       loadSkills()
     } else {
       const err = await res.json().catch(() => ({}))
@@ -1027,48 +1036,46 @@ export default function App() {
     }
   }
 
-  const addSkillSource = async () => {
-    const url = sourceUrl.trim()
-    if (!url) {
-      showToast('error', '请填写第三方技能源地址')
-      return
-    }
-    const res = await fetch('/api/v1/skill-sources', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: sourceName.trim() || undefined, url }),
-    })
-    if (res.ok) {
-      showToast('success', '已添加第三方技能源')
-      setSourceName('')
-      setSourceUrl('')
-      setShowAddSource(false)
-      loadRemoteCatalog()
-    } else {
-      const err = await res.json().catch(() => ({}))
-      showToast('error', err.error ?? '添加技能源失败')
-    }
-  }
-
-  const deleteSkillSource = async (id: string) => {
-    const res = await fetch(`/api/v1/skill-sources/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    })
-    if (res.ok) {
-      showToast('success', '已移除技能源')
-      loadRemoteCatalog()
-    } else {
-      showToast('error', '移除技能源失败')
+  const confirmDeleteCustomSkill = async () => {
+    if (!deletingSkill) return
+    setDeletingSkillBusy(true)
+    try {
+      const target = deletingSkill
+      const res = await fetch(
+        `/api/v1/skills/${encodeURIComponent(target.id)}?purge_data=true`,
+        { method: 'DELETE' },
+      )
+      if (res.ok) {
+        showToast('success', `已删除自定义技能「${target.name}」及其配置`)
+        if (drawerSkill?.id === target.id) setDrawerSkill(null)
+        if (editingSkill?.id === target.id) setEditingSkill(null)
+        if (logModalSkill?.id === target.id) setLogModalSkill(null)
+        setDeletingSkill(null)
+        await loadSkills()
+        await loadRemoteCatalog()
+      } else {
+        const err = await res.json().catch(() => ({}))
+        showToast('error', `删除失败: ${err.error ?? res.status}`)
+      }
+    } finally {
+      setDeletingSkillBusy(false)
     }
   }
 
   const installRemoteSkill = async (item: RemoteCatalogSkill) => {
+    if (!item.compatible || !item.download_url) {
+      showToast('error', `该技能暂不支持当前服务端架构（${registryHostPlatform || 'unknown'}）`)
+      return
+    }
     setInstallingUrl(item.download_url)
     try {
       const res = await fetch('/api/v1/skill-sources/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ download_url: item.download_url }),
+        body: JSON.stringify({
+          download_url: item.download_url,
+          sha256: item.sha256 ?? undefined,
+        }),
       })
       if (res.ok) {
         showToast('success', `已安装技能：${item.name} (v${item.version})`)
@@ -1323,8 +1330,8 @@ export default function App() {
   }
 
   const onlineCount = devices.filter((d) => d.online).length
-  const activeSkills = useMemo(() => skills.filter((s) => s.enabled), [skills])
-  const catalogSkills = useMemo(() => skills.filter((s) => !s.enabled), [skills])
+  const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills])
+  const disabledSkills = useMemo(() => skills.filter((s) => !s.enabled), [skills])
   const runningSkillsCount = skills.filter((s) => s.status === 'running').length
   const activePanelSkillId = tab.startsWith('panel:') ? tab.slice('panel:'.length) : null
   const activePanelSkill = activePanelSkillId
@@ -2063,203 +2070,63 @@ export default function App() {
                 {/* Skills Hub Tab */}
                 {tab === 'skills' && (
                   <div className="space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-4">
-                      <div>
-                        <p className="text-sm text-slate-500 mt-1">
-                          管理当前启用的技能，或从下方技能库挑选并热启用新能力
-                        </p>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="inline-flex rounded-md bg-slate-100 p-1" role="group" aria-label="技能视图">
+                        <button
+                          className="xa-option"
+                          aria-pressed={skillView === 'installed'}
+                          onClick={() => setSkillView('installed')}
+                        >
+                          已安装 ({skills.length})
+                        </button>
+                        <button
+                          className="xa-option"
+                          aria-pressed={skillView === 'registry'}
+                          onClick={() => setSkillView('registry')}
+                        >
+                          技能仓库
+                        </button>
                       </div>
-                      <button
-                        onClick={() => {
-                          loadSkillPathsMeta()
-                          setShowAddSkillModal(true)
-                        }}
-                        className="xa-action"
-                      >
-                        + 添加技能
-                      </button>
+                      {skillView === 'installed' ? (
+                        <button
+                          onClick={() => {
+                            loadSkillPathsMeta()
+                            setShowAddSkillModal(true)
+                          }}
+                          className="xa-action"
+                        >
+                          + 添加本地技能
+                        </button>
+                      ) : (
+                        <button onClick={loadRemoteCatalog} disabled={loadingCatalog} className="xa-action secondary">
+                          {loadingCatalog ? '刷新中...' : '刷新仓库'}
+                        </button>
+                      )}
                     </div>
 
-                    {/* Section 1: 我的技能（使用中） */}
-                    <section className="space-y-4">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-2.5">
-                          <h3 className="text-base font-semibold text-slate-900">我的技能</h3>
-                          <span className="text-xs px-2.5 py-0.5 rounded-full bg-accent-100 text-accent-700 font-semibold">
-                            {activeSkills.length} 个使用中
-                          </span>
-                        </div>
-                        <span className="text-xs text-slate-400 hidden sm:inline">
-                          正在响应语音指令与定时任务
-                        </span>
-                      </div>
-
-                      {activeSkills.length === 0 ? (
-                        <div className="xa-card rounded-lg border border-dashed border-slate-300 bg-white/70 p-8 text-center space-y-3">
-                          <div className="text-sm font-semibold text-slate-700">
-                            当前还没有启用任何技能
+                    {skillView === 'installed' ? (
+                      <div className="space-y-6">
+                        <section className="space-y-3">
+                          <div className="flex items-center gap-2">
+                            <h3>已启用</h3>
+                            <span className="text-xs text-slate-500">{enabledSkills.length}</span>
                           </div>
-                          <p className="text-xs text-slate-500">
-                            从下方「技能库」中点击启用，即可让小爱音箱获得音乐、日程、大模型等扩展能力。
-                          </p>
-                          {!catalogOpen && (
-                            <button
-                              onClick={() => setCatalogOpen(true)}
-                              className="xa-action secondary"
-                            >
-                              展开技能库 ↓
-                            </button>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="xa-skill-list">
-                          {activeSkills.map((s) => (
-                            <div
-                              key={s.id}
-                              className="xa-skill-card"
-                            >
-                              <div>
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="flex items-center gap-3">
-                                    <SkillIcon id={s.id} name={s.name} icon={s.icon} />
-                                    <div>
-                                      <div className="font-semibold text-slate-900 flex items-center gap-2">
-                                        <span>{s.name}</span>
-                                        <span className="text-xs font-normal text-slate-400">
-                                          v{s.version}
-                                        </span>
-                                      </div>
-                                      <div className="flex items-center gap-1.5 mt-0.5">
-                                        <span
-                                          className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${s.status === 'running'
-                                            ? 'bg-emerald-100 text-emerald-700'
-                                            : s.status === 'error'
-                                              ? 'bg-rose-100 text-rose-700'
-                                              : 'bg-slate-100 text-slate-500'
-                                            }`}
-                                        >
-                                          {s.status === 'running'
-                                            ? '运行中'
-                                            : s.status === 'error'
-                                              ? '异常'
-                                              : '启动中'}
-                                        </span>
-                                        {s.source === 'custom' && (
-                                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-medium">
-                                            自定义
-                                          </span>
-                                        )}
-                                        {s.triggers_customized && (
-                                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-medium">
-                                            已自定义关键词
-                                          </span>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                </div>
-
-                                <p className="text-xs text-slate-500 mt-3 leading-relaxed">
-                                  {s.description}
-                                </p>
-
-                                {s.triggers.keywords.length > 0 && (
-                                  <div className="flex flex-wrap gap-1.5 mt-3">
-                                    {s.triggers.keywords.slice(0, 6).map((kw) => (
-                                      <span
-                                        key={kw}
-                                        className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium"
-                                      >
-                                        {kw}
-                                      </span>
-                                    ))}
-                                    {s.triggers.keywords.length > 6 && (
-                                      <span className="text-[11px] px-2 py-0.5 text-slate-400">
-                                        +{s.triggers.keywords.length - 6}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                                {s.error && (
-                                  <p className="text-xs text-rose-600 bg-rose-50 rounded-lg p-2 mt-2">
-                                    {s.error}
-                                  </p>
-                                )}
-                              </div>
-
-                              <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
-                                <button
-                                  onClick={() => toggleSkill(s)}
-                                  className="xa-action danger"
-                                >
-                                  停用
-                                </button>
-                                <button
-                                  onClick={() => openSkillConfig(s)}
-                                  className="xa-action secondary"
-                                >
-                                  配置与关键词
-                                </button>
-                                <button
-                                  onClick={() => {
-                                    setSkillLogsAutoRefresh(true)
-                                    setLogModalSkill(s)
-                                  }}
-                                  className="xa-action secondary"
-                                >
-                                  日志
-                                </button>
-                                {s.ui_mount && s.status === 'running' && (
-                                  <button
-                                    onClick={() => {
-                                      setDrawerSkill(s)
-                                      setDrawerKey((k) => k + 1)
-                                    }}
-                                    className="xa-action ml-auto"
-                                  >
-                                    打开面板 ↗
+                          {enabledSkills.length === 0 ? (
+                            <div className="py-5 text-center text-sm text-slate-500 space-y-3">
+                              {disabledSkills.length ? (
+                                <p>暂无已启用的技能，可从下方「已停用」中选择启用。</p>
+                              ) : (
+                                <>
+                                  <p>尚未安装技能，可从仓库安装或添加本地技能。</p>
+                                  <button className="xa-action secondary" onClick={() => setSkillView('registry')}>
+                                    浏览技能仓库
                                   </button>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </section>
-
-                    {/* Section 2: 技能库（可使用，可折叠/展开） */}
-                    <section className="pt-6 border-t border-slate-200/80 space-y-4">
-                      <button
-                        type="button"
-                        onClick={() => setCatalogOpen((prev) => !prev)}
-                        className="w-full flex items-center justify-between gap-3 text-left group cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="w-6 h-6 rounded-lg bg-slate-100 group-hover:bg-slate-200 text-slate-600 flex items-center justify-center text-xs font-semibold transition shrink-0">
-                            {catalogOpen ? '▾' : '▸'}
-                          </span>
-                          <h3 className="text-base font-semibold text-slate-900">技能库</h3>
-                          <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
-                            {catalogSkills.length} 个可用
-                          </span>
-                          <span className="text-xs text-slate-400 hidden sm:inline truncate">
-                            已安装但未启用的技能，点击启用即可加入「我的技能」
-                          </span>
-                        </div>
-                        <span className="text-xs font-semibold text-slate-500 group-hover:text-accent-600 shrink-0 transition">
-                          {catalogOpen ? '收起' : '展开'}
-                        </span>
-                      </button>
-
-                      {catalogOpen && (
-                        <div className="space-y-6">
-                          {catalogSkills.length === 0 ? (
-                            <div className="rounded-lg border border-slate-200/70 bg-slate-50/70 px-5 py-6 text-center text-xs text-slate-500">
-                              当前已安装的技能均已启用，也可以点击右上角「+ 添加技能」挂载或上传自定义技能。
+                                </>
+                              )}
                             </div>
                           ) : (
                             <div className="xa-skill-list">
-                              {catalogSkills.map((s) => (
+                              {enabledSkills.map((s) => (
                                 <div
                                   key={s.id}
                                   className="xa-skill-card"
@@ -2267,20 +2134,36 @@ export default function App() {
                                   <div>
                                     <div className="flex items-start justify-between gap-3">
                                       <div className="flex items-center gap-3">
-                                        <SkillIcon id={s.id} name={s.name} icon={s.icon} muted />
+                                        <SkillIcon id={s.id} name={s.name} icon={s.icon} />
                                         <div>
-                                          <div className="font-semibold text-slate-800 flex items-center gap-2">
+                                          <div className="font-semibold text-slate-900 flex items-center gap-2">
                                             <span>{s.name}</span>
                                             <span className="text-xs font-normal text-slate-400">
                                               v{s.version}
                                             </span>
                                           </div>
                                           <div className="flex items-center gap-1.5 mt-0.5">
-                                            <span className="text-[11px] px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-500">
-                                              可使用
+                                            <span
+                                              className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${s.status === 'running'
+                                                ? 'bg-emerald-100 text-emerald-700'
+                                                : s.status === 'error'
+                                                  ? 'bg-rose-100 text-rose-700'
+                                                  : 'bg-slate-100 text-slate-500'
+                                                }`}
+                                            >
+                                              {s.status === 'running'
+                                                ? '运行中'
+                                                : s.status === 'error'
+                                                  ? '异常'
+                                                  : '启动中'}
                                             </span>
+                                            {s.source === 'custom' && (
+                                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-medium">
+                                                自定义
+                                              </span>
+                                            )}
                                             {s.triggers_customized && (
-                                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-600 font-medium">
+                                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-medium">
                                                 已自定义关键词
                                               </span>
                                             )}
@@ -2298,7 +2181,7 @@ export default function App() {
                                         {s.triggers.keywords.slice(0, 6).map((kw) => (
                                           <span
                                             key={kw}
-                                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-100/90 text-slate-500 font-medium"
+                                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium"
                                           >
                                             {kw}
                                           </span>
@@ -2310,237 +2193,329 @@ export default function App() {
                                         )}
                                       </div>
                                     )}
+                                    {s.error && (
+                                      <p className="text-xs text-rose-600 bg-rose-50 rounded-lg p-2 mt-2">
+                                        {s.error}
+                                      </p>
+                                    )}
                                   </div>
 
                                   <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
                                     <button
                                       onClick={() => toggleSkill(s)}
-                                      className="xa-action"
+                                      className="xa-action danger"
                                     >
-                                      + 启用
+                                      停用
                                     </button>
                                     <button
                                       onClick={() => openSkillConfig(s)}
                                       className="xa-action secondary"
                                     >
-                                      预先配置
+                                      配置与关键词
                                     </button>
+                                    <button
+                                      onClick={() => {
+                                        setSkillLogsAutoRefresh(true)
+                                        setLogModalSkill(s)
+                                      }}
+                                      className="xa-action secondary"
+                                    >
+                                      日志
+                                    </button>
+                                    {s.ui_mount && s.status === 'running' && (
+                                      <button
+                                        onClick={() => {
+                                          setDrawerSkill(s)
+                                          setDrawerKey((k) => k + 1)
+                                        }}
+                                        className="xa-action ml-auto"
+                                      >
+                                        打开面板 ↗
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
                               ))}
                             </div>
                           )}
+                        </section>
 
-                          {/* Third-Party Skill Sources (hidden for now via ENABLE_SKILL_SOURCES) */}
-                          {ENABLE_SKILL_SOURCES && (
-                            <div className="rounded-lg border border-slate-200/80 bg-white/75 p-5 space-y-4">
-                              <div className="flex flex-wrap items-center justify-between gap-3">
-                                <div>
-                                  <div className="flex items-center gap-2">
-                                    <h4 className="text-sm font-semibold text-slate-900">第三方技能源</h4>
-                                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-semibold">
-                                      {remoteSources.length} 个源
-                                    </span>
-                                  </div>
-                                  <p className="text-xs text-slate-500 mt-0.5">
-                                    添加社区或自建的技能源索引 URL（JSON），浏览并一键安装远程技能包
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    onClick={() => loadRemoteCatalog()}
-                                    disabled={loadingCatalog}
-                                    className="xa-action secondary"
+                        {disabledSkills.length > 0 && (
+                          <section className="space-y-3">
+                            <h3>
+                              <button
+                                type="button"
+                                className="flex items-center gap-2 w-full text-left cursor-pointer"
+                                onClick={() => setDisabledOpen((prev) => !prev)}
+                                aria-expanded={disabledOpen}
+                              >
+                                已停用
+                                <span className="text-xs font-normal text-slate-500">{disabledSkills.length}</span>
+                                <span className="ml-auto text-xs font-normal text-slate-500">
+                                  {disabledOpen ? '收起 ▴' : '展开 ▾'}
+                                </span>
+                              </button>
+                            </h3>
+                            {disabledOpen && (
+                              <div className="xa-skill-list">
+                                {disabledSkills.map((s) => (
+                                  <div
+                                    key={s.id}
+                                    className="xa-skill-card"
                                   >
-                                    {loadingCatalog ? '刷新中...' : '刷新源'}
-                                  </button>
-                                  <button
-                                    onClick={() => setShowAddSource((v) => !v)}
-                                    className="xa-action"
-                                  >
-                                    {showAddSource ? '取消' : '+ 添加源地址'}
-                                  </button>
-                                </div>
-                              </div>
-
-                              {showAddSource && (
-                                <div className="rounded-md border border-accent-200/80 bg-accent-50/40 p-4 space-y-3">
-                                  <div className="grid sm:grid-cols-3 gap-2.5">
-                                    <input
-                                      type="text"
-                                      value={sourceName}
-                                      onChange={(e) => setSourceName(e.target.value)}
-                                      placeholder="源名称（可选，如：社区技能源）"
-                                      className="min-w-0"
-                                    />
-                                    <input
-                                      type="url"
-                                      value={sourceUrl}
-                                      onChange={(e) => setSourceUrl(e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') addSkillSource()
-                                      }}
-                                      placeholder="源索引地址，如 https://example.com/xa-skills/index.json"
-                                      className="sm:col-span-2"
-                                    />
-                                  </div>
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="text-[11px] text-slate-500">
-                                      索引需返回包含 <code className="font-mono">skills[]</code> 的 JSON 清单
-                                    </span>
-                                    <button
-                                      onClick={addSkillSource}
-                                      className="xa-action"
-                                    >
-                                      保存并拉取
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-
-                              {remoteSources.length === 0 ? (
-                                <div className="rounded-md border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-500">
-                                  暂未添加第三方技能源，点击右上角「+ 添加源地址」即可接入远程技能列表。
-                                </div>
-                              ) : (
-                                <div className="space-y-4">
-                                  {/* Configured source chips */}
-                                  <div className="flex flex-wrap gap-2">
-                                    {remoteSources.map((src) => (
-                                      <div
-                                        key={src.id}
-                                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md border text-xs ${src.ok
-                                          ? 'bg-slate-50 border-slate-200 text-slate-700'
-                                          : 'bg-rose-50 border-rose-200 text-rose-700'
-                                          }`}
-                                        title={src.error ? `${src.url} (${src.error})` : src.url}
-                                      >
-                                        <span
-                                          className={`w-2 h-2 rounded-full ${src.ok ? 'bg-emerald-500' : 'bg-rose-500'
-                                            }`}
-                                        />
-                                        <span className="font-semibold">{src.name}</span>
-                                        <span className="text-[11px] opacity-70 max-w-[200px] truncate">
-                                          {src.ok ? `${src.skills.length} 项` : src.error}
-                                        </span>
-                                        <button
-                                          onClick={() => deleteSkillSource(src.id)}
-                                          aria-label={`移除技能源 ${src.name}`}
-                                          className="xa-action danger"
-                                          title="移除此技能源"
-                                        >
-                                          ✕
-                                        </button>
-                                      </div>
-                                    ))}
-                                  </div>
-
-                                  {/* Aggregated remote skills grid */}
-                                  {remoteSources.some((s) => s.skills.length > 0) ? (
-                                    <div className="xa-skill-list">
-                                      {remoteSources.flatMap((src) =>
-                                        src.skills.map((item) => {
-                                          const busy = installingUrl === item.download_url
-                                          return (
-                                            <div
-                                              key={`${src.id}:${item.id}:${item.version}`}
-                                              className="xa-skill-card"
-                                            >
-                                              <div>
-                                                <div className="flex items-start justify-between gap-3">
-                                                  <div className="flex items-center gap-3 min-w-0">
-                                                    <SkillIcon
-                                                      id={item.id}
-                                                      name={item.name}
-                                                      icon={item.icon}
-                                                    />
-                                                    <div className="min-w-0">
-                                                      <div className="font-semibold text-slate-900 flex items-center gap-2">
-                                                        <span className="truncate">{item.name}</span>
-                                                        <span className="text-xs font-normal text-slate-400 shrink-0">
-                                                          v{item.version}
-                                                        </span>
-                                                      </div>
-                                                      <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                                                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 font-medium">
-                                                          {item.source_name}
-                                                        </span>
-                                                        {item.author && (
-                                                          <span className="text-[11px] text-slate-400">
-                                                            by {item.author}
-                                                          </span>
-                                                        )}
-                                                      </div>
-                                                    </div>
-                                                  </div>
-                                                </div>
-
-                                                {item.description && (
-                                                  <p className="text-xs text-slate-500 mt-2.5 leading-relaxed">
-                                                    {item.description}
-                                                  </p>
-                                                )}
-
-                                                {item.keywords.length > 0 && (
-                                                  <div className="flex flex-wrap gap-1.5 mt-2.5">
-                                                    {item.keywords.slice(0, 5).map((kw) => (
-                                                      <span
-                                                        key={kw}
-                                                        className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium"
-                                                      >
-                                                        {kw}
-                                                      </span>
-                                                    ))}
-                                                  </div>
-                                                )}
-                                              </div>
-
-                                              <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
-                                                {item.homepage ? (
-                                                  <a
-                                                    href={item.homepage}
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    className="text-xs text-slate-500 hover:text-accent-600 font-medium"
-                                                  >
-                                                    详情 ↗
-                                                  </a>
-                                                ) : (
-                                                  <span className="text-[11px] text-slate-400 font-mono">
-                                                    {item.id}
-                                                  </span>
-                                                )}
-                                                <button
-                                                  onClick={() => installRemoteSkill(item)}
-                                                  disabled={busy}
-                                                  className={item.installed && !item.has_update ? 'xa-action secondary' : 'xa-action'}
-                                                >
-                                                  {busy
-                                                    ? '安装中...'
-                                                    : item.has_update
-                                                      ? `更新至 v${item.version}`
-                                                      : item.installed
-                                                        ? `已安装 (v${item.installed_version}) · 重装`
-                                                        : '安装'}
-                                                </button>
-                                              </div>
+                                    <div>
+                                      <div className="flex items-start justify-between gap-3">
+                                        <div className="flex items-center gap-3">
+                                          <SkillIcon id={s.id} name={s.name} icon={s.icon} muted />
+                                          <div>
+                                            <div className="font-semibold text-slate-800 flex items-center gap-2">
+                                              <span>{s.name}</span>
+                                              <span className="text-xs font-normal text-slate-400">
+                                                v{s.version}
+                                              </span>
                                             </div>
-                                          )
-                                        }),
+                                            <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                              <span className="text-[11px] px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-500">
+                                                已停用
+                                              </span>
+                                              {s.source !== 'builtin' && (
+                                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
+                                                  自定义
+                                                </span>
+                                              )}
+                                              {s.triggers_customized && (
+                                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-600 font-medium">
+                                                  已自定义关键词
+                                                </span>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      <p className="text-xs text-slate-500 mt-3 leading-relaxed">
+                                        {s.description}
+                                      </p>
+
+                                      {s.triggers.keywords.length > 0 && (
+                                        <div className="flex flex-wrap gap-1.5 mt-3">
+                                          {s.triggers.keywords.slice(0, 6).map((kw) => (
+                                            <span
+                                              key={kw}
+                                              className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-100/90 text-slate-500 font-medium"
+                                            >
+                                              {kw}
+                                            </span>
+                                          ))}
+                                          {s.triggers.keywords.length > 6 && (
+                                            <span className="text-[11px] px-2 py-0.5 text-slate-400">
+                                              +{s.triggers.keywords.length - 6}
+                                            </span>
+                                          )}
+                                        </div>
                                       )}
                                     </div>
-                                  ) : (
-                                    <div className="text-xs text-slate-400 text-center py-3">
-                                      当前已配置的技能源中暂无可展示的技能条目。
+
+                                    <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
+                                      <button
+                                        onClick={() => toggleSkill(s)}
+                                        className="xa-action"
+                                      >
+                                        启用
+                                      </button>
+                                      <button
+                                        onClick={() => openSkillConfig(s)}
+                                        className="xa-action secondary"
+                                      >
+                                        配置
+                                      </button>
+                                      {s.source !== 'builtin' && (
+                                        <button
+                                          onClick={() => setDeletingSkill(s)}
+                                          className="xa-action danger"
+                                        >
+                                          删除
+                                        </button>
+                                      )}
                                     </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </section>
+                        )}
+                      </div>
+                    ) : (
+                      <section className="space-y-4" aria-label="技能仓库">
+                        {remoteSources.length === 0 ? (
+                          <div className="px-4 py-5 text-center text-xs text-slate-500">
+                            {loadingCatalog ? '正在拉取官方技能仓库...' : '暂未获取到技能仓库数据，请点击「刷新仓库」重试。'}
+                          </div>
+                        ) : (
+                          <div className="space-y-4">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {remoteSources.map((src) => (
+                                <div
+                                  key={src.id}
+                                  className={`inline-flex items-center gap-2 min-w-0 text-xs ${src.ok
+                                    ? 'text-slate-700'
+                                    : 'text-rose-700'
+                                    }`}
+                                  title={src.error ? `${src.url} (${src.error})` : src.url}
+                                >
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 ${src.ok ? 'bg-emerald-500' : 'bg-rose-500'
+                                      }`}
+                                  />
+                                  <span className="font-semibold">{src.name}</span>
+                                  {src.builtin && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-medium">
+                                      官方
+                                    </span>
                                   )}
+                                  <span className="text-[11px] opacity-75 max-w-[240px] truncate">
+                                    {src.ok ? `${src.skills.length} 项` : src.error}
+                                  </span>
                                 </div>
+                              ))}
+                              {registryHostPlatform && (
+                                <span className="text-xs font-mono text-slate-500 ml-auto">
+                                  {registryHostPlatform}
+                                </span>
                               )}
                             </div>
-                          )}
-                        </div>
-                      )}
-                    </section>
+
+                            {/* Aggregated remote skills grid */}
+                            {remoteSources.some((s) => s.skills.length > 0) ? (
+                              <div className="xa-skill-list">
+                                {remoteSources.flatMap((src) =>
+                                  src.skills.map((item) => {
+                                    const busy = Boolean(item.download_url && installingUrl === item.download_url)
+                                    const sizeText = formatBytes(item.size)
+                                    return (
+                                      <div
+                                        key={`${src.id}:${item.id}:${item.version}`}
+                                        className="xa-skill-card"
+                                      >
+                                        <div>
+                                          <div className="flex items-start justify-between gap-3">
+                                            <div className="flex items-center gap-3 min-w-0">
+                                              <SkillIcon
+                                                id={item.id}
+                                                name={item.name}
+                                                icon={item.icon}
+                                              />
+                                              <div className="min-w-0">
+                                                <div className="font-semibold text-slate-900 flex items-center gap-2">
+                                                  <span className="truncate">{item.name}</span>
+                                                  <span className="text-xs font-normal text-slate-400 shrink-0">
+                                                    v{item.version}
+                                                  </span>
+                                                </div>
+                                                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                                  {item.installed && (
+                                                    <span className="text-xs text-slate-500">
+                                                      已安装{item.installed_version && ` v${item.installed_version}`}
+                                                      {item.has_update && item.compatible && ' · 可更新'}
+                                                    </span>
+                                                  )}
+                                                  {item.compatible ? (
+                                                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
+                                                      {item.matched_platform === 'any'
+                                                        ? '跨平台'
+                                                        : item.matched_platform || '兼容'}
+                                                    </span>
+                                                  ) : (
+                                                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
+                                                      不支持当前架构
+                                                    </span>
+                                                  )}
+                                                  {sizeText && (
+                                                    <span className="text-[11px] text-slate-400 font-mono">
+                                                      {sizeText}
+                                                    </span>
+                                                  )}
+                                                  {item.author && (
+                                                    <span className="text-[11px] text-slate-400">
+                                                      by {item.author}
+                                                    </span>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            </div>
+                                          </div>
+
+                                          {item.description && (
+                                            <p className="text-xs text-slate-500 mt-2.5 leading-relaxed">
+                                              {item.description}
+                                            </p>
+                                          )}
+
+                                          {item.keywords.length > 0 && (
+                                            <div className="flex flex-wrap gap-1.5 mt-2.5">
+                                              {item.keywords.slice(0, 5).map((kw) => (
+                                                <span
+                                                  key={kw}
+                                                  className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium"
+                                                >
+                                                  {kw}
+                                                </span>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                                          {item.homepage ? (
+                                            <a
+                                              href={item.homepage}
+                                              target="_blank"
+                                              rel="noreferrer"
+                                              className="text-xs text-slate-500 hover:text-accent-600 font-medium"
+                                            >
+                                              详情 ↗
+                                            </a>
+                                          ) : (
+                                            <span className="text-[11px] text-slate-400 font-mono">
+                                              {item.id}
+                                            </span>
+                                          )}
+                                          <button
+                                            onClick={() => installRemoteSkill(item)}
+                                            disabled={busy || !item.compatible || !item.download_url}
+                                            className={
+                                              !item.compatible || (item.installed && !item.has_update)
+                                                ? 'xa-action secondary'
+                                                : 'xa-action'
+                                            }
+                                          >
+                                            {busy
+                                              ? '安装中...'
+                                              : !item.compatible
+                                                ? '暂不支持'
+                                                : item.has_update
+                                                  ? `更新至 v${item.version}`
+                                                  : item.installed
+                                                    ? '重装'
+                                                    : '安装'}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )
+                                  }),
+                                )}
+                              </div>
+                            ) : (
+                              <div className="px-4 py-5 text-center text-xs text-slate-500">
+                                {remoteSources.some((src) => src.ok)
+                                  ? '仓库暂无可用技能。'
+                                  : '无法连接技能仓库，请稍后刷新重试。'}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </section>
+                    )}
                   </div>
                 )}
 
@@ -2611,7 +2586,7 @@ export default function App() {
                             onChange={(e) =>
                               setVoiceEngineForm({ ...voiceEngineForm, url: e.target.value })
                             }
-                            placeholder="ws://127.0.0.1:37900/ws"
+                            placeholder="ws://xa-voice:37900/ws"
                             className="w-full font-mono"
                           />
                         </div>
@@ -4249,6 +4224,56 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
             </div>
             <div className="xa-dialog-footer">
               <button className="xa-action secondary" onClick={() => setLogModalSkill(null)}>关闭</button>
+            </div>
+          </Modal>
+        )}
+
+        {deletingSkill && (
+          <Modal
+            size="config"
+            onDismiss={() => {
+              if (!deletingSkillBusy) setDeletingSkill(null)
+            }}
+            onHostChange={setDialogHost}
+          >
+            <div className="xa-dialog-header">
+              <h3 className="text-base font-bold text-slate-900">删除自定义技能</h3>
+              <button
+                className="xa-action secondary"
+                disabled={deletingSkillBusy}
+                onClick={() => setDeletingSkill(null)}
+              >
+                关闭
+              </button>
+            </div>
+            <div className="p-5 space-y-2.5 text-sm text-slate-600">
+              <p>
+                确定要彻底删除自定义技能{' '}
+                <span className="font-semibold text-slate-900">{deletingSkill.name}</span>{' '}
+                <code className="text-xs font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">
+                  {deletingSkill.id}
+                </code>{' '}
+                吗？
+              </p>
+              <p className="text-xs text-rose-600">
+                该操作将同时删除磁盘上的技能程序文件以及对应的所有配置与数据，且无法恢复。
+              </p>
+            </div>
+            <div className="xa-dialog-footer">
+              <button
+                className="xa-action secondary"
+                disabled={deletingSkillBusy}
+                onClick={() => setDeletingSkill(null)}
+              >
+                取消
+              </button>
+              <button
+                className="xa-action danger"
+                disabled={deletingSkillBusy}
+                onClick={confirmDeleteCustomSkill}
+              >
+                {deletingSkillBusy ? '删除中...' : '确认删除'}
+              </button>
             </div>
           </Modal>
         )}

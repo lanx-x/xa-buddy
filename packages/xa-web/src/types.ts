@@ -160,7 +160,13 @@ export interface RemoteCatalogSkill {
   description: string
   author?: string | null
   icon?: string | null
-  download_url: string
+  download_url?: string | null
+  sha256?: string | null
+  size?: number | null
+  compatible: boolean
+  matched_platform?: string | null
+  supported_platforms?: string[]
+  min_server_version?: string | null
   homepage?: string | null
   keywords: string[]
   source_id: string
@@ -175,9 +181,11 @@ export interface RemoteSourceCatalog {
   name: string
   url: string
   enabled: boolean
+  builtin?: boolean
   ok: boolean
   error?: string | null
   description?: string | null
+  updated_at?: string | null
   skills: RemoteCatalogSkill[]
 }
 

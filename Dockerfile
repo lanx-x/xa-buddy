@@ -6,24 +6,9 @@ RUN npm ci
 COPY packages/xa-web/ ./
 RUN npm run build
 
-# Stage 2: Native Rust + Zig cross-compilation toolchain (zero QEMU emulation)
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS zigbuild-base
-ARG BUILDARCH
-ARG ZIG_VERSION=0.13.0
-RUN set -eux; \
-    apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/*; \
-    case "${BUILDARCH}" in \
-      amd64) ZIG_ARCH="x86_64" ;; \
-      arm64) ZIG_ARCH="aarch64" ;; \
-      *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
-    esac; \
-    mkdir -p /opt/zig; \
-    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-${ZIG_ARCH}-${ZIG_VERSION}.tar.xz" \
-      | tar -xJ -C /opt/zig --strip-components=1; \
-    ln -sf /opt/zig/zig /usr/local/bin/zig; \
-    zig version; \
-    cargo install --locked cargo-zigbuild; \
-    rustup target add \
+# Stage 2: Native Rust + Zig cross-compilation toolchain (zero QEMU emulation, prebuilt Zig & cargo-zigbuild)
+FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:latest AS zigbuild-base
+RUN rustup target add \
       x86_64-unknown-linux-musl \
       aarch64-unknown-linux-musl \
       armv7-unknown-linux-musleabihf
@@ -76,6 +61,8 @@ RUN ln -s /app/xa-agent-aarch64 /app/xa-agent
 COPY --from=rust-builder /out/xa-skills-builtin /app/xa-skills-builtin
 
 # Copy built-in skill manifests and UI assets, symlinking entrypoints to /app/xa-skills-builtin
+COPY packages/xa-server/xa-skill/xa-skill-echo/skill.toml /app/skills/xa-skill-echo/skill.toml
+COPY packages/xa-server/xa-skill/xa-skill-echo/ui /app/skills/xa-skill-echo/ui
 COPY packages/xa-server/xa-skill/xa-skill-llm/skill.toml /app/skills/xa-skill-llm/skill.toml
 COPY packages/xa-server/xa-skill/xa-skill-llm/ui /app/skills/xa-skill-llm/ui
 COPY packages/xa-server/xa-skill/xa-skill-music/skill.toml /app/skills/xa-skill-music/skill.toml
@@ -86,9 +73,7 @@ COPY packages/xa-server/xa-skill/xa-skill-schedule/skill.toml /app/skills/xa-ski
 COPY packages/xa-server/xa-skill/xa-skill-schedule/ui /app/skills/xa-skill-schedule/ui
 COPY packages/xa-server/xa-skill/xa-skill-webhook/skill.toml /app/skills/xa-skill-webhook/skill.toml
 COPY packages/xa-server/xa-skill/xa-skill-webhook/ui /app/skills/xa-skill-webhook/ui
-COPY packages/xa-server/xa-skill/xa-skill-wol/skill.toml /app/skills/xa-skill-wol/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-wol/ui /app/skills/xa-skill-wol/ui
-RUN for sk in llm music radio schedule webhook wol; do \
+RUN for sk in echo llm music radio schedule webhook; do \
       mkdir -p "/app/skills/xa-skill-${sk}/bin"; \
       ln -s /app/xa-skills-builtin "/app/skills/xa-skill-${sk}/bin/xa-skill-${sk}"; \
     done

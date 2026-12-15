@@ -172,14 +172,16 @@ expr = "0 0 4 * * *"
   - `GET / POST /api/v1/skill-sources`：列出或新增第三方技能源地址
   - `DELETE /api/v1/skill-sources/{id}`：移除指定第三方技能源
   - `GET /api/v1/skill-sources/catalog`：拉取并聚合所有已配置源的远程技能清单（含已安装状态与版本更新标记）
-  - `POST /api/v1/skill-sources/install`：`{ "download_url": "https://..." }` 下载远程 `.zip` 技能包并热安装
+  - `POST /api/v1/skill-sources/install`：`{ "download_url": "https://...", "sha256": "<optional-64-hex>" }` 下载远程 `.zip` 技能包、校验 SHA-256 并热安装
 
-#### 第三方技能源索引 JSON 规范
-添加源地址时，目标 URL 需返回如下结构的 JSON 文档（`download_url` 与图片 `icon` 支持相对路径，自动基于索引 URL 解析）：
+#### Skill Registry 索引 JSON 规范（v1）
+技能仓库索引（默认官方源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url`、旧版 `download_url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
 ```json
 {
-  "name": "示例社区技能源",
-  "description": "社区维护的 xa-buddy 技能集合",
+  "schema_version": 1,
+  "name": "xa-buddy 官方技能仓库",
+  "description": "面向 xa-buddy 的社区与扩展技能集合",
+  "updated_at": "2026-12-15T14:00:00Z",
   "skills": [
     {
       "id": "weather",
@@ -188,13 +190,32 @@ expr = "0 0 4 * * *"
       "description": "查询实时天气与未来预报",
       "author": "community",
       "icon": "🌤️",
-      "download_url": "https://example.com/skills/xa-skill-weather-1.0.0.zip",
       "homepage": "https://github.com/example/xa-skill-weather",
-      "keywords": ["天气", "下雨吗"]
+      "keywords": ["天气", "下雨吗"],
+      "min_server_version": "0.1.4",
+      "assets": {
+        "linux-x86_64-musl": {
+          "url": "https://github.com/example/xa-skill-weather/releases/download/v1.0.0/weather-linux-x86_64-musl.zip",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 4194304
+        },
+        "linux-aarch64-musl": {
+          "url": "https://github.com/example/xa-skill-weather/releases/download/v1.0.0/weather-linux-aarch64-musl.zip",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 4012032
+        }
+      }
     }
   ]
 }
 ```
+- **标准平台键（`assets` key）**：`linux-x86_64-musl`、`linux-aarch64-musl`（推荐静态构建，Alpine/Debian 通用）、`linux-x86_64-gnu`、`linux-aarch64-gnu`、`darwin-aarch64`、`darwin-x86_64`、`windows-x86_64`、`any`（跨平台脚本技能）。
+- **宿主机自动匹配优先级**：
+  1. 精确匹配 `{os}-{arch}-{libc}`（Linux）或 `{os}-{arch}`（macOS / Windows）；
+  2. Linux `glibc` 宿主回退匹配 `{os}-{arch}-musl`；
+  3. 通用回退匹配 `any`；
+  4. 向后兼容旧版单字段 `download_url`（等价于 `any`）。
+- **完整性校验**：当匹配资产提供 `sha256`（64 位十六进制）时，`xa-server` 下载后强制校验哈希，不匹配将拒绝安装。
 - **全局策略**
   - `GET / PUT /api/v1/system/dnd`：读取/更新全局静音时段与插播恢复策略
   - `GET /api/v1/system/queue`：查看当前播报队列状态

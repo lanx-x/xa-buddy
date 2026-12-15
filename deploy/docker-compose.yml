@@ -27,8 +27,6 @@ services:
     image: ghcr.io/lanx-x/xa-buddy-voice:${XA_VERSION:-latest}
     container_name: xa-voice
     restart: unless-stopped
-    ports:
-      - "37900:37900"
     volumes:
       - ./voice-models:/models
     environment:

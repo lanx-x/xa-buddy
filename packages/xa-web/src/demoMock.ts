@@ -344,19 +344,19 @@ export function installDemoMock() {
       },
     },
     {
-      id: 'wol',
-      name: '局域网唤醒',
+      id: 'echo',
+      name: '固定回复 (Echo)',
       version: '0.1.0',
-      description: '通过语音或面板发送 Wake-on-LAN 魔术包一键唤醒局域网电脑',
-      icon: '⚡',
+      description: '添加多条自定义关键词规则，命中任意一条即回复预设的固定语音内容',
+      icon: '💬',
       source: 'builtin',
       enabled: true,
       status: 'running',
-      ui_mount: `${base}skills/wol/ui/index.html`,
-      api_mount: '/skills/wol/api',
+      ui_mount: `${base}skills/echo/ui/index.html`,
+      api_mount: '/skills/echo/api',
       triggers: {
-        priority: 55,
-        keywords: ['打开电脑', '唤醒主机', '打开台式机'],
+        priority: 95,
+        keywords: ['这瓜保熟吗', '家里WiFi密码是多少'],
         regex: [],
         events: [],
       },
@@ -387,7 +387,7 @@ export function installDemoMock() {
   let voiceEngineSnap: VoiceEngineSnapshot = {
     settings: {
       enabled: false,
-      url: 'ws://127.0.0.1:37900/ws/audio',
+      url: 'ws://xa-voice:37900/ws',
       token: null,
       wake_mode: 'pretrained',
       global_wake_words: ['你好小伴'],
@@ -826,6 +826,25 @@ export function installDemoMock() {
     ],
   }
 
+  let echoConfig = {
+    items: [
+      {
+        id: 'echo-gua',
+        name: '买瓜梗',
+        keywords: ['这瓜保熟吗', '保熟吗'],
+        reply: '我开水果摊的，能卖给你生瓜蛋子',
+        enabled: true,
+      },
+      {
+        id: 'echo-wifi',
+        name: '访客 Wi-Fi 提示',
+        keywords: ['家里WiFi密码是多少', '无线网密码'],
+        reply: '访客无线网名称是 Guest，密码是 8 个 8',
+        enabled: true,
+      },
+    ],
+  }
+
   let wolConfig = {
     hosts: [
       {
@@ -898,6 +917,21 @@ export function installDemoMock() {
     }
     if (path === '/api/v1/skills/rescan' && method === 'POST') {
       return jsonResp({ ok: true, count: skills.length })
+    }
+    const skillDeleteMatch = path.match(/^\/api\/v1\/skills\/([^/]+)$/)
+    if (skillDeleteMatch && method === 'DELETE') {
+      const sid = decodeURIComponent(skillDeleteMatch[1])
+      const idx = skills.findIndex((s) => s.id === sid)
+      if (idx === -1) return jsonResp({ error: `skill \`${sid}\` not found` }, 404)
+      if (skills[idx].source === 'builtin') {
+        return jsonResp({ error: '内置技能不支持删除' }, 400)
+      }
+      if (skills[idx].enabled) {
+        return jsonResp({ error: '请先停用该技能后再删除' }, 400)
+      }
+      skills.splice(idx, 1)
+      pushLog('skill', 'xa_server::skills', `deleted custom skill and config skill=${sid} (Demo)`)
+      return jsonResp({ deleted: true })
     }
     if (path === '/api/v1/skills/install' && method === 'POST') {
       if (!skills.some((s) => s.id === 'gua-skill')) {
@@ -1006,7 +1040,93 @@ export function installDemoMock() {
       return jsonResp({ logs: filtered })
     }
     if (path === '/api/v1/skill-sources/catalog' && method === 'GET') {
-      return jsonResp({ sources: [], items: [] })
+      return jsonResp({
+        host_platform: 'linux-x86_64-musl',
+        sources: [
+          {
+            id: 'official',
+            name: 'xa-buddy 官方技能仓库',
+            url: 'https://lanx-x.github.io/xa-buddy-registry/index.json',
+            enabled: true,
+            builtin: true,
+            ok: true,
+            error: null,
+            description: '面向 xa-buddy 的扩展与社区技能集合',
+            updated_at: '2026-12-15T14:00:00Z',
+            skills: [
+              {
+                id: 'wol',
+                name: '局域网唤醒 (WoL)',
+                version: '0.1.0',
+                description: '语音或接口触发 Wake-on-LAN 魔术包唤醒局域网主机，支持服务端直发与音箱代发',
+                author: 'lanx-x',
+                icon: '⚡',
+                download_url: 'https://github.com/lanx-x/xa-skill-wol/releases/download/v0.1.0/xa-skill-wol-linux-x86_64-musl.zip',
+                sha256: '0000000000000000000000000000000000000000000000000000000000000000',
+                size: 2457600,
+                compatible: true,
+                matched_platform: 'linux-x86_64-musl',
+                supported_platforms: ['linux-x86_64-musl', 'linux-aarch64-musl'],
+                min_server_version: '0.1.3',
+                homepage: 'https://github.com/lanx-x/xa-skill-wol',
+                keywords: ['唤醒', '开机', '打开电脑', '打开台式机'],
+                source_id: 'official',
+                source_name: 'xa-buddy 官方技能仓库',
+                installed: false,
+                installed_version: null,
+                has_update: false,
+              },
+              {
+                id: 'demo-podcast',
+                name: '播客订阅播放',
+                version: '0.2.0',
+                description: '订阅 RSS 播客并按语音指令播放最新一期节目（Demo 演示条目）',
+                author: 'xa-buddy',
+                icon: '🎙️',
+                download_url: 'https://example.local/registry/demo-podcast-linux-x86_64-musl.zip',
+                sha256: '0000000000000000000000000000000000000000000000000000000000000000',
+                size: 4404019,
+                compatible: true,
+                matched_platform: 'linux-x86_64-musl',
+                supported_platforms: ['linux-x86_64-musl', 'linux-aarch64-musl'],
+                min_server_version: '0.1.3',
+                homepage: 'https://github.com/lanx-x/xa-buddy-registry',
+                keywords: ['播放播客', '最新一期'],
+                source_id: 'official',
+                source_name: 'xa-buddy 官方技能仓库',
+                installed: false,
+                installed_version: null,
+                has_update: false,
+              },
+              {
+                id: 'demo-arm-only',
+                name: 'ARM 专用音频工具',
+                version: '0.1.0',
+                description: '仅提供 ARM64 构建的示例扩展技能，用于展示架构不兼容提示',
+                author: 'xa-buddy',
+                icon: '🔧',
+                download_url: null,
+                sha256: null,
+                size: null,
+                compatible: false,
+                matched_platform: null,
+                supported_platforms: ['linux-aarch64-musl'],
+                min_server_version: '0.1.3',
+                homepage: 'https://github.com/lanx-x/xa-buddy-registry',
+                keywords: ['音频工具'],
+                source_id: 'official',
+                source_name: 'xa-buddy 官方技能仓库',
+                installed: false,
+                installed_version: null,
+                has_update: false,
+              },
+            ],
+          },
+        ],
+      })
+    }
+    if (path === '/api/v1/skill-sources/install' && method === 'POST') {
+      return jsonResp({ skills: [] }, 201)
     }
 
     // Device actions
@@ -1408,6 +1528,19 @@ export function installDemoMock() {
       }
       if (sub === '/test' && method === 'POST') {
         return jsonResp({ ok: true, status: 200, action: 'speak', reply: '（Demo）Webhook 测试请求已模拟触发成功' })
+      }
+      return jsonResp({ ok: true })
+    }
+
+    if (path.startsWith('/skills/echo/api')) {
+      const sub = path.slice('/skills/echo/api'.length)
+      if (sub === '/config') {
+        if (method === 'PUT') {
+          const b = await readJsonBody(init)
+          echoConfig = { ...echoConfig, ...(b as typeof echoConfig) }
+          pushLog('skill', 'xa_skill_echo', 'updated Echo reply rules (Demo)')
+        }
+        return jsonResp(echoConfig)
       }
       return jsonResp({ ok: true })
     }

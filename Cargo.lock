@@ -2327,6 +2327,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "xa-skill-echo"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "xa-protocol",
+ "xa-skill-sdk",
+]
+
+[[package]]
 name = "xa-skill-llm"
 version = "0.1.3"
 dependencies = [
@@ -2438,32 +2454,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "xa-skill-wol"
-version = "0.1.3"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "xa-protocol",
- "xa-skill-sdk",
-]
-
-[[package]]
 name = "xa-skills-builtin"
 version = "0.1.3"
 dependencies = [
  "anyhow",
  "tokio",
+ "xa-skill-echo",
  "xa-skill-llm",
  "xa-skill-music",
  "xa-skill-radio",
  "xa-skill-schedule",
  "xa-skill-webhook",
- "xa-skill-wol",
 ]
 
 [[package]]

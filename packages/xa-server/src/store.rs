@@ -165,7 +165,7 @@ impl Default for VoiceEngineSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            url: "ws://127.0.0.1:37900/ws".to_string(),
+            url: "ws://xa-voice:37900/ws".to_string(),
             token: None,
             wake_mode: "pretrained".to_string(),
             global_wake_words: vec!["贾维斯".to_string()],
@@ -182,6 +182,10 @@ impl Default for VoiceEngineSettings {
     }
 }
 
+pub const OFFICIAL_REGISTRY_ID: &str = "official";
+pub const OFFICIAL_REGISTRY_NAME: &str = "xa-buddy 官方技能仓库";
+pub const OFFICIAL_REGISTRY_URL: &str = "https://lanx-x.github.io/xa-buddy-registry/index.json";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkillSourceRecord {
     pub id: String,
@@ -189,6 +193,30 @@ pub struct SkillSourceRecord {
     pub url: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Built-in official registry source (currently locked from user modification).
+    #[serde(default)]
+    pub builtin: bool,
+    /// Reserved for future download proxy / mirror prefix support.
+    #[serde(default)]
+    pub download_proxy: Option<String>,
+}
+
+impl SkillSourceRecord {
+    pub fn official_default() -> Self {
+        let url = std::env::var("XA_DEFAULT_REGISTRY_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| OFFICIAL_REGISTRY_URL.to_string());
+        Self {
+            id: OFFICIAL_REGISTRY_ID.to_string(),
+            name: OFFICIAL_REGISTRY_NAME.to_string(),
+            url,
+            enabled: true,
+            builtin: true,
+            download_proxy: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -314,7 +342,18 @@ impl PersistentStore {
     }
 
     pub fn load_skill_sources(&self) -> Result<Vec<SkillSourceRecord>> {
-        self.load_json_or_default(&self.root.join("skill_sources.json"))
+        let mut sources: Vec<SkillSourceRecord> =
+            self.load_json_or_default(&self.root.join("skill_sources.json"))?;
+        let official = SkillSourceRecord::official_default();
+        if let Some(existing) = sources.iter_mut().find(|s| s.id == OFFICIAL_REGISTRY_ID) {
+            existing.name = official.name;
+            existing.url = official.url;
+            existing.enabled = true;
+            existing.builtin = true;
+        } else {
+            sources.insert(0, official);
+        }
+        Ok(sources)
     }
 
     pub fn save_skill_sources(&self, sources: &[SkillSourceRecord]) -> Result<()> {

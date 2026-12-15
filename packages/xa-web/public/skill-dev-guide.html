@@ -404,8 +404,7 @@
         <pre><code id="aiPromptCode">请使用 Rust（或 Go / C）开发一个 xa-buddy 自定义技能，目录名为 gua-skill：
 1. 开发规范请严格参考：https://lanx-x.github.io/xa-buddy/skill-dev-guide.html
 2. 触发关键词：["这瓜保熟吗"]，优先级 50, 语音命中后回复："我开水果摊的，能卖给你生瓜蛋子"
-3. 查询服务器的部署接口, 编写恰当的脚本和方便的make命令执行构建、打包和部署
-4. 未指定服务器时使用localhost </code></pre>
+3. 编写脚本和makefile, 调用服务器接口(未指定则使用localhost)完成构建、打包和部署</code></pre>
       </section>
 
       <section id="overview">
@@ -916,6 +915,69 @@ XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
   &lt;/script&gt;
 &lt;/body&gt;
 &lt;/html&gt;</code></pre>
+      </section>
+
+      <section id="registry-publish">
+        <h2>10. 提交技能到官方仓库（Skill Registry）</h2>
+        <p>如果你开发的技能希望分享给其他用户，或依赖较大的外部二进制文件不便内置在主镜像中，可以将其提交到官方技能仓库 <a href="https://github.com/lanx-x/xa-buddy-registry" target="_blank" rel="noopener noreferrer">lanx-x/xa-buddy-registry</a>。合并后，GitHub Actions 会自动生成并发布索引至 <code>https://lanx-x.github.io/xa-buddy-registry/index.json</code>，所有用户的 <code>xa-server</code> 控制台「技能中心 → 技能仓库」即可按宿主机架构自动匹配、校验 SHA-256 并一键安装。</p>
+
+        <h3>1) 需要构建哪些平台的产物</h3>
+        <p>由于 <code>xa-buddy</code> 官方 Docker 镜像基于 Alpine（<code>musl</code>），同时部分用户也会在 Debian/Ubuntu（<code>glibc</code>）或 macOS 上运行，建议优先提供静态链接的 Linux <code>musl</code> 产物（静态 <code>musl</code> 二进制可同时直接运行在 Alpine 与 Debian/Ubuntu 上）：</p>
+        <table>
+          <thead>
+            <tr><th>平台键（<code>platform key</code>）</th><th>推荐度</th><th>适用环境</th><th>典型编译目标</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>linux-x86_64-musl</code></td><td><strong>强烈推荐</strong></td><td>Linux x86_64 Docker（Alpine / Debian / Ubuntu）</td><td>Rust <code>x86_64-unknown-linux-musl</code> / Go <code>CGO_ENABLED=0 GOOS=linux GOARCH=amd64</code></td></tr>
+            <tr><td><code>linux-aarch64-musl</code></td><td><strong>强烈推荐</strong></td><td>Linux ARM64 Docker（NAS / 树莓派 / Apple Silicon Linux VM）</td><td>Rust <code>aarch64-unknown-linux-musl</code> / Go <code>CGO_ENABLED=0 GOOS=linux GOARCH=arm64</code></td></tr>
+            <tr><td><code>linux-x86_64-gnu</code> / <code>linux-aarch64-gnu</code></td><td>可选</td><td>依赖 <code>glibc</code> 动态库（无法静态链接）的 Linux 技能</td><td>仅在无法构建 <code>musl</code> 静态产物时提供</td></tr>
+            <tr><td><code>darwin-aarch64</code> / <code>darwin-x86_64</code></td><td>可选</td><td>macOS 宿主机直接运行 <code>xa-server</code></td><td>Apple Silicon / Intel Mac</td></tr>
+            <tr><td><code>windows-x86_64</code></td><td>可选</td><td>Windows 宿主机直接运行 <code>xa-server</code></td><td><code>x86_64-pc-windows-msvc</code></td></tr>
+            <tr><td><code>any</code></td><td>脚本专用</td><td>平台无关的纯脚本技能（无需编译）</td><td>任意平台通用</td></tr>
+          </tbody>
+        </table>
+        <div class="callout">
+          <strong>宿主机自动匹配顺序</strong>：<code>xa-server</code> 会按 <code>精确匹配 {os}-{arch}-{libc}</code> → <code>Linux glibc 回退 {os}-{arch}-musl</code> → <code>any</code> 的顺序选择产物；若没有任何匹配项，控制台会自动提示「不支持当前架构」并禁用安装按钮。
+        </div>
+
+        <h3>2) 产物 <code>.zip</code> 打包与 Release 规范</h3>
+        <ul>
+          <li><strong>目录结构</strong>：每个平台的 <code>.zip</code> 解压后根目录（或一级子目录）需包含 <code>skill.toml</code>、对应平台的可执行文件（与 <code>entrypoint</code> 一致，且保留可执行权限）及可选的 <code>ui/</code> 静态目录。</li>
+          <li><strong>体积限制</strong>：单个 <code>.zip</code> 不超过 <code>64 MiB</code>（解压后不超过 <code>128 MiB</code>）。</li>
+          <li><strong>推荐附带 <code>checksums.txt</code></strong>：在技能仓库自己的 GitHub Release 中上传各平台 <code>.zip</code> 与一份 <code>checksums.txt</code>，官方 Registry 构建脚本会自动读取校验和，省去重复下载计算。</li>
+        </ul>
+        <pre><code class="lang-bash"># 示例：打包两个 Linux 静态 musl 产物并生成 checksums.txt
+zip -r gua-skill-linux-x86_64-musl.zip  gua-skill-x86_64/
+zip -r gua-skill-linux-aarch64-musl.zip gua-skill-aarch64/
+sha256sum gua-skill-*.zip > checksums.txt</code></pre>
+
+        <h3>3) 提交清单到 <code>xa-buddy-registry</code></h3>
+        <p>Fork 并克隆 <a href="https://github.com/lanx-x/xa-buddy-registry" target="_blank" rel="noopener noreferrer">lanx-x/xa-buddy-registry</a>，在 <code>skills/</code> 目录下新建 <code>&lt;skill-id&gt;.json</code>（文件名必须与 <code>id</code> 字段一致）。推荐使用 <code>release</code> 模式自动关联 GitHub Releases：</p>
+        <pre><code class="lang-json">{
+  "id": "gua-skill",
+  "name": "买瓜技能",
+  "version": "0.1.0",
+  "description": "测试自定义语音回复技能",
+  "author": "your-github-name",
+  "icon": "🍉",
+  "homepage": "https://github.com/your-name/xa-skill-gua",
+  "keywords": ["这瓜保熟吗"],
+  "min_server_version": "0.1.4",
+  "release": {
+    "repo": "your-name/xa-skill-gua",
+    "tag": "v0.1.0",
+    "asset_map": {
+      "linux-x86_64-musl": "gua-skill-linux-x86_64-musl.zip",
+      "linux-aarch64-musl": "gua-skill-linux-aarch64-musl.zip"
+    }
+  }
+}</code></pre>
+        <p>如果产物托管在其他 HTTPS 地址，也可以直接用 <code>assets</code> 字段替代 <code>release</code>，为每个平台提供 <code>url</code>、<code>sha256</code>（64 位十六进制）与 <code>size</code>（字节数）。</p>
+
+        <h3>4) 本地校验与发起 PR</h3>
+        <pre><code class="lang-bash"># 在 xa-buddy-registry 仓库根目录运行离线 Schema 校验
+python3 scripts/build_index.py --check --out dist/index.json</code></pre>
+        <p>校验通过后提交 Pull Request，CI 会自动检查清单格式；PR 合并到 <code>main</code> 后，GitHub Actions 会在约 1 分钟内自动抓取 Release 产物、校验/补全 <code>sha256</code> 并部署到 GitHub Pages。</p>
       </section>
     </div>
 

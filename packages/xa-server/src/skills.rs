@@ -101,6 +101,15 @@ pub struct SkillDeployInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSkillAsset {
+    pub url: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSkillEntry {
     pub id: String,
     pub name: String,
@@ -111,19 +120,31 @@ pub struct RemoteSkillEntry {
     pub author: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
-    pub download_url: String,
+    /// Legacy single-URL format (equivalent to `assets["any"]`).
+    #[serde(default)]
+    pub download_url: Option<String>,
+    /// v1 multi-platform asset map keyed by platform (`linux-x86_64-musl`, `any`, etc.).
+    #[serde(default)]
+    pub assets: HashMap<String, RemoteSkillAsset>,
     #[serde(default)]
     pub homepage: Option<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub min_server_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct RemoteSourceIndex {
     #[serde(default)]
+    #[allow(dead_code)]
+    schema_version: Option<u32>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
     #[serde(default)]
     skills: Vec<RemoteSkillEntry>,
 }
@@ -136,7 +157,13 @@ pub struct RemoteCatalogSkill {
     pub description: String,
     pub author: Option<String>,
     pub icon: Option<String>,
-    pub download_url: String,
+    pub download_url: Option<String>,
+    pub sha256: Option<String>,
+    pub size: Option<u64>,
+    pub compatible: bool,
+    pub matched_platform: Option<String>,
+    pub supported_platforms: Vec<String>,
+    pub min_server_version: Option<String>,
     pub homepage: Option<String>,
     pub keywords: Vec<String>,
     pub source_id: String,
@@ -152,9 +179,11 @@ pub struct RemoteSourceCatalog {
     pub name: String,
     pub url: String,
     pub enabled: bool,
+    pub builtin: bool,
     pub ok: bool,
     pub error: Option<String>,
     pub description: Option<String>,
+    pub updated_at: Option<String>,
     pub skills: Vec<RemoteCatalogSkill>,
 }
 
@@ -288,6 +317,12 @@ impl SkillManager {
             deploy_endpoint: "/api/v1/skills/deploy".to_string(),
             binary_deploy_endpoint: "/api/v1/skills/{id}/binary".to_string(),
         }
+    }
+
+    /// Canonical Skill Registry v1 platform key for the current host (e.g. `linux-aarch64-musl`, `darwin-aarch64`).
+    pub fn host_platform_key(&self) -> String {
+        let info = self.deploy_info();
+        format_platform_key(&info.os, &info.arch, &info.libc)
     }
 
     pub fn get_logs(&self, skill_id: &str, tail: usize) -> Vec<SkillLogEntry> {
@@ -748,6 +783,19 @@ impl SkillManager {
 
     pub async fn uninstall_skill(&self, skill_id: &str, purge_data: bool) -> Result<bool> {
         let _guard = self.lifecycle_lock.lock().await;
+        {
+            let map = self.skills.read().await;
+            let Some(skill) = map.get(skill_id) else {
+                return Ok(false);
+            };
+            if skill.source != "custom" {
+                bail!("内置技能不支持删除");
+            }
+            if skill.enabled {
+                bail!("请先停用该技能后再删除");
+            }
+        }
+
         let removed = {
             let mut map = self.skills.write().await;
             map.remove(skill_id)
@@ -758,15 +806,51 @@ impl SkillManager {
         if let Some(proc_handle) = skill.running.take() {
             stop_child_gracefully(skill_id, proc_handle).await;
         }
+
+        // Remove custom skill package directory strictly inside `custom_skills_dir`
+        if skill.dir.exists() {
+            if let (Ok(base_canon), Ok(skill_canon)) = (
+                std::fs::canonicalize(&self.custom_skills_dir),
+                std::fs::canonicalize(&skill.dir),
+            ) {
+                if skill_canon.starts_with(&base_canon) && skill_canon != base_canon {
+                    std::fs::remove_dir_all(&skill_canon).with_context(|| {
+                        format!(
+                            "failed to remove custom skill directory {}",
+                            skill_canon.display()
+                        )
+                    })?;
+                    info!(skill_id, dir = %skill_canon.display(), "removed custom skill package directory");
+                } else {
+                    warn!(
+                        skill_id,
+                        dir = %skill_canon.display(),
+                        base = %base_canon.display(),
+                        "refused to delete skill directory outside custom_skills_dir"
+                    );
+                }
+            }
+        }
+
         if purge_data {
             let data_dir = self.store.skill_data_dir(skill_id);
             if data_dir.exists() {
-                let _ = std::fs::remove_dir_all(&data_dir);
+                std::fs::remove_dir_all(&data_dir).with_context(|| {
+                    format!("failed to remove skill config/data directory {}", data_dir.display())
+                })?;
+                info!(skill_id, dir = %data_dir.display(), "removed skill config and data directory");
             }
+            let mut overrides = self.trigger_overrides.write().await;
+            overrides.remove(skill_id);
         }
+
         {
             let mut tombstones = self.uninstalled.write().await;
-            tombstones.insert(skill_id.to_string());
+            tombstones.remove(skill_id);
+        }
+        {
+            let mut logs = self.logs.write().unwrap_or_else(|e| e.into_inner());
+            logs.remove(skill_id);
         }
         self.persist_state().await?;
         let _ = self.sse_tx.send(SseEvent::SkillStatus {
@@ -1365,6 +1449,7 @@ impl SkillManager {
         self.store.load_skill_sources()
     }
 
+    #[allow(dead_code)]
     pub fn upsert_source(
         &self,
         id: Option<String>,
@@ -1394,6 +1479,8 @@ impl SkillManager {
             name: derived_name,
             url: clean_url,
             enabled: true,
+            builtin: false,
+            download_proxy: None,
         };
         if let Some(existing) = sources.iter_mut().find(|s| s.id == target_id) {
             *existing = record.clone();
@@ -1404,6 +1491,7 @@ impl SkillManager {
         Ok(record)
     }
 
+    #[allow(dead_code)]
     pub fn delete_source(&self, id: &str) -> Result<bool> {
         let mut sources = self.store.load_skill_sources()?;
         let before = sources.len();
@@ -1417,6 +1505,7 @@ impl SkillManager {
 
     pub async fn fetch_remote_catalog(&self) -> Result<Vec<RemoteSourceCatalog>> {
         let sources = self.store.load_skill_sources()?;
+        let deploy_info = self.deploy_info();
         let installed_versions: HashMap<String, String> = {
             let map = self.skills.read().await;
             map.iter()
@@ -1432,9 +1521,11 @@ impl SkillManager {
                     name: src.name,
                     url: src.url,
                     enabled: false,
+                    builtin: src.builtin,
                     ok: true,
                     error: None,
                     description: None,
+                    updated_at: None,
                     skills: Vec::new(),
                 });
                 continue;
@@ -1454,9 +1545,11 @@ impl SkillManager {
                         name: src.name,
                         url: src.url,
                         enabled: true,
+                        builtin: src.builtin,
                         ok: false,
                         error: Some(format!("请求失败: {err}")),
                         description: None,
+                        updated_at: None,
                         skills: Vec::new(),
                     });
                 }
@@ -1467,9 +1560,11 @@ impl SkillManager {
                         name: src.name,
                         url: src.url,
                         enabled: true,
+                        builtin: src.builtin,
                         ok: false,
                         error: Some(format!("HTTP {status}")),
                         description: None,
+                        updated_at: None,
                         skills: Vec::new(),
                     });
                 }
@@ -1480,9 +1575,11 @@ impl SkillManager {
                             name: src.name,
                             url: src.url,
                             enabled: true,
+                            builtin: src.builtin,
                             ok: false,
                             error: Some(format!("索引 JSON 解析失败: {err}")),
                             description: None,
+                            updated_at: None,
                             skills: Vec::new(),
                         });
                     }
@@ -1497,8 +1594,13 @@ impl SkillManager {
                             .skills
                             .into_iter()
                             .map(|entry| {
-                                let download_url =
-                                    resolve_maybe_relative_url(base_url.as_ref(), &entry.download_url);
+                                let matched = select_compatible_asset(
+                                    &deploy_info.os,
+                                    &deploy_info.arch,
+                                    &deploy_info.libc,
+                                    &entry,
+                                    base_url.as_ref(),
+                                );
                                 let icon = entry.icon.map(|ic| {
                                     if is_relative_icon_path(&ic) {
                                         resolve_maybe_relative_url(base_url.as_ref(), &ic)
@@ -1519,7 +1621,13 @@ impl SkillManager {
                                     description: entry.description,
                                     author: entry.author,
                                     icon,
-                                    download_url,
+                                    download_url: matched.download_url,
+                                    sha256: matched.sha256,
+                                    size: matched.size,
+                                    compatible: matched.compatible,
+                                    matched_platform: matched.matched_platform,
+                                    supported_platforms: matched.supported_platforms,
+                                    min_server_version: entry.min_server_version,
                                     homepage: entry.homepage,
                                     keywords: entry.keywords,
                                     source_id: src.id.clone(),
@@ -1535,9 +1643,11 @@ impl SkillManager {
                             name: display_name,
                             url: src.url,
                             enabled: true,
+                            builtin: src.builtin,
                             ok: true,
                             error: None,
                             description: index.description,
+                            updated_at: index.updated_at,
                             skills,
                         });
                     }
@@ -1550,6 +1660,7 @@ impl SkillManager {
     pub async fn install_from_url(
         self: &Arc<Self>,
         download_url: &str,
+        expected_sha256: Option<&str>,
     ) -> Result<Vec<SkillSummary>> {
         let url = download_url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -1576,6 +1687,9 @@ impl SkillManager {
             .context("failed to read downloaded skill archive")?;
         if bytes.len() > 64 * 1024 * 1024 {
             bail!("skill archive exceeds 64 MiB limit");
+        }
+        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            verify_sha256_hex(&bytes, expected)?;
         }
         self.install_zip_package(&bytes).await
     }
@@ -2072,6 +2186,102 @@ fn resolve_maybe_relative_url(base: Option<&reqwest::Url>, raw: &str) -> String 
     trimmed.to_string()
 }
 
+struct MatchedRemoteAsset {
+    compatible: bool,
+    matched_platform: Option<String>,
+    supported_platforms: Vec<String>,
+    download_url: Option<String>,
+    sha256: Option<String>,
+    size: Option<u64>,
+}
+
+fn format_platform_key(os: &str, arch: &str, libc: &str) -> String {
+    match os {
+        "linux" => format!("linux-{arch}-{libc}"),
+        "macos" => format!("darwin-{arch}"),
+        other => format!("{other}-{arch}"),
+    }
+}
+
+fn select_compatible_asset(
+    os: &str,
+    arch: &str,
+    libc: &str,
+    entry: &RemoteSkillEntry,
+    base_url: Option<&reqwest::Url>,
+) -> MatchedRemoteAsset {
+    let mut supported: Vec<String> = entry.assets.keys().cloned().collect();
+    supported.sort();
+
+    let mut candidates = Vec::with_capacity(3);
+    candidates.push(format_platform_key(os, arch, libc));
+    if os == "linux" && libc == "gnu" {
+        // Static musl binaries run seamlessly on glibc Linux hosts.
+        candidates.push(format!("linux-{arch}-musl"));
+    }
+    candidates.push("any".to_string());
+
+    for key in candidates {
+        if let Some(asset) = entry.assets.get(&key) {
+            if !asset.url.trim().is_empty() {
+                return MatchedRemoteAsset {
+                    compatible: true,
+                    matched_platform: Some(key),
+                    supported_platforms: supported,
+                    download_url: Some(resolve_maybe_relative_url(base_url, &asset.url)),
+                    sha256: asset
+                        .sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase()),
+                    size: asset.size,
+                };
+            }
+        }
+    }
+
+    if let Some(legacy_url) = entry
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if supported.is_empty() {
+            supported.push("any".to_string());
+        }
+        return MatchedRemoteAsset {
+            compatible: true,
+            matched_platform: Some("any".to_string()),
+            supported_platforms: supported,
+            download_url: Some(resolve_maybe_relative_url(base_url, legacy_url)),
+            sha256: None,
+            size: None,
+        };
+    }
+
+    MatchedRemoteAsset {
+        compatible: false,
+        matched_platform: None,
+        supported_platforms: supported,
+        download_url: None,
+        sha256: None,
+        size: None,
+    }
+}
+
+fn verify_sha256_hex(bytes: &[u8], expected: &str) -> Result<()> {
+    let clean = expected.trim().to_ascii_lowercase();
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid expected sha256 digest: must be 64 hex characters");
+    }
+    let actual = xa_protocol::sha256_hex(bytes);
+    if actual != clean {
+        bail!("SHA-256 校验失败: 期望 {clean}, 实际 {actual}");
+    }
+    Ok(())
+}
+
 fn to_summary(skill: &ManagedSkill) -> SkillSummary {
     let ui_mount = skill
         .manifest
@@ -2257,6 +2467,71 @@ mod tests {
             strip_ansi_codes(raw),
             "2026-12-09T00:41:53Z  INFO xa_skill_schedule: loaded subs=1"
         );
+    }
+
+    #[test]
+    fn selects_compatible_registry_asset_with_musl_and_any_fallbacks() {
+        let mut assets = HashMap::new();
+        assets.insert(
+            "linux-aarch64-musl".to_string(),
+            RemoteSkillAsset {
+                url: "https://example.com/skill-arm64.zip".to_string(),
+                sha256: Some("A".repeat(64)),
+                size: Some(1024),
+            },
+        );
+        let entry = RemoteSkillEntry {
+            id: "demo".to_string(),
+            name: "Demo".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            author: None,
+            icon: None,
+            download_url: None,
+            assets,
+            homepage: None,
+            keywords: Vec::new(),
+            min_server_version: None,
+        };
+
+        // Exact musl match
+        let m1 = select_compatible_asset("linux", "aarch64", "musl", &entry, None);
+        assert!(m1.compatible);
+        assert_eq!(m1.matched_platform.as_deref(), Some("linux-aarch64-musl"));
+        assert_eq!(m1.sha256.as_deref(), Some("a".repeat(64).as_str()));
+
+        // Linux glibc falls back to static musl
+        let m2 = select_compatible_asset("linux", "aarch64", "gnu", &entry, None);
+        assert!(m2.compatible);
+        assert_eq!(m2.matched_platform.as_deref(), Some("linux-aarch64-musl"));
+
+        // Different arch is incompatible
+        let m3 = select_compatible_asset("linux", "x86_64", "musl", &entry, None);
+        assert!(!m3.compatible);
+        assert!(m3.download_url.is_none());
+
+        // Legacy download_url falls back to `any`
+        let mut legacy = entry.clone();
+        legacy.assets.clear();
+        legacy.download_url = Some("skills/demo.zip".to_string());
+        let base = reqwest::Url::parse("https://lanx-x.github.io/xa-buddy-registry/index.json").ok();
+        let m4 = select_compatible_asset("macos", "aarch64", "darwin", &legacy, base.as_ref());
+        assert!(m4.compatible);
+        assert_eq!(m4.matched_platform.as_deref(), Some("any"));
+        assert_eq!(
+            m4.download_url.as_deref(),
+            Some("https://lanx-x.github.io/xa-buddy-registry/skills/demo.zip")
+        );
+    }
+
+    #[test]
+    fn verifies_sha256_hex_strictly() {
+        let data = b"hello xa-buddy registry";
+        let digest = xa_protocol::sha256_hex(data);
+        assert!(verify_sha256_hex(data, &digest).is_ok());
+        assert!(verify_sha256_hex(data, &digest.to_ascii_uppercase()).is_ok());
+        assert!(verify_sha256_hex(data, &"0".repeat(64)).is_err());
+        assert!(verify_sha256_hex(data, "not-a-valid-hash").is_err());
     }
 
     #[test]

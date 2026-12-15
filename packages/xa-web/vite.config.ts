@@ -6,7 +6,7 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const BUILTIN_SKILL_UIS = ['music', 'radio', 'schedule', 'llm', 'webhook', 'wol']
+const BUILTIN_SKILL_UIS = ['music', 'radio', 'schedule', 'llm', 'webhook', 'echo']
 
 function demoSkillsBundlePlugin(): Plugin {
   const fetchBridgeTag =
