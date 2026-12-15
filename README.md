@@ -78,7 +78,9 @@ make build
 
 ## 自定义技能开发
 
-服务端与 Docker 镜像不打包额外脚本运行时，自定义技能需使用 Rust 编译为独立单文件二进制（零运行时依赖）：
+内置了webhook技能, 一般的需求可以通过http请求来完成. 但是如果需要更多定制化, 也可以开发自定义的技能.
+
+服务端与 Docker 镜像不打包额外脚本运行时，自定义技能需编译为独立单文件二进制（零运行时依赖）：
 
 - 启动 `xa-server` 后，在 Web 控制台点击「技能中心 → + 添加技能 → 查看完整开发指南」（[在线文档](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)）即可查看完整目录规范、`skill.toml` 配置、HTTP 回调协议、Rust 最小示例与 AI Prompt 模板。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
@@ -95,12 +97,6 @@ make build
 | `make test` | 运行前端类型检查构建与 Rust 工作区单元测试 |
 
 ---
-
-## 文档索引
-
-- [系统架构设计（docs/ARCHITECTURE.md）](docs/ARCHITECTURE.md)
-- [通信协议与 API 规范（docs/PROTOCOL.md）](docs/PROTOCOL.md)
-- [xa-voice 独立语音引擎说明（packages/xa-voice/README.md）](packages/xa-voice/README.md)
 
 ## 致谢与参考
 
