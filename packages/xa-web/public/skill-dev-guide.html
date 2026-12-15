@@ -354,6 +354,47 @@
         <p>基于微内核 HTTP 回调协议，支持使用 Rust / Go / C / C++ 等语言编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
       </header>
 
+      <section id="webhook-first">
+        <h2>开发前提示：大部分场景可直接使用内置 Webhook 完成</h2>
+        <div class="tip" style="margin-top: 0;">
+          <strong>无需写代码也能接入</strong>：绝大多数语音控制、查询播报、智能家居联动（Home Assistant / n8n / 自动化脚本）或外部音频流播放需求，直接启用控制台内置的 <strong>「出站 Webhook」</strong> 技能即可满足，无需编写和编译独立二进制。仅当你需要<strong>常驻后台定时任务、复杂状态机或独立 Web 管理面板</strong>时，再按本文开发自定义技能。
+        </div>
+
+        <h3>Webhook 快速使用说明</h3>
+        <ul>
+          <li><strong>配置规则</strong>：在控制台左侧打开「技能面板 → 出站 Webhook」，填写规则名称、触发<strong>关键词</strong>或<strong>正则表达式</strong>（动态规则会自动同步到音箱劫持层，实现零漏音抢答）、目标 URL 与请求方法（<code>GET</code> / <code>POST</code>）。</li>
+          <li><strong>模板变量</strong>：URL 与 Body 模板均支持 <code>{{text}}</code>（完整语音文本）、<code>{{device_id}}</code>、<code>{{dialog_id}}</code>、<code>{{voiceprint_name}}</code> 以及正则捕获组 <code>{{match.1}}</code>、<code>{{match.2}}</code>…（URL 内自动编码，JSON Body 内自动转义）。</li>
+          <li><strong>兼容第三方接口</strong>：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选<strong>「忽略响应 / 仅触发」</strong>并填写「兜底播报」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。</li>
+        </ul>
+
+        <h3>远端响应格式（按 <code>Content-Type</code> 自动分发）</h3>
+        <table>
+          <thead>
+            <tr><th>响应 <code>Content-Type</code></th><th>行为说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>text/plain</code></td><td>直接将响应纯文本交给音箱 TTS 播报</td></tr>
+            <tr><td><code>audio/*</code></td><td>直接将音频流推送给音箱播放（支持直连、实时流代理与 Range 缓存）</td></tr>
+            <tr><td><code>application/json</code></td><td>按下方动作协议执行单条或多条组合指令（播报 / 播放 URL / 播放与音量控制）</td></tr>
+            <tr><td><code>204 No Content</code></td><td>视为触发成功；若配置了兜底播报则播报兜底文本</td></tr>
+          </tbody>
+        </table>
+        <pre><code class="lang-json">// 1) 单动作：语音播报
+{"type": "speak", "text": "当前客厅温度 24 度"}
+
+// 2) 单动作：播放音频（proxy=true 时由服务端代为拉流并转发给音箱）
+{"type": "play", "url": "http://192.168.1.50:8080/news.mp3", "proxy": false}
+
+// 3) 组合动作：先调音量，再播报并播放音频
+{
+  "actions": [
+    {"type": "control", "action": "volume", "value": 45},
+    {"type": "speak", "text": "为你播放早间新闻"},
+    {"type": "play", "url": "http://192.168.1.50:8080/morning.mp3"}
+  ]
+}</code></pre>
+      </section>
+
       <section id="ai-prompt">
         <div class="section-head">
           <h2>快速开始：AI Prompt 模板 <span class="badge">Cursor / Claude Code / Codex</span></h2>
