@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
                 sn: None,
                 cloud_device: None,
                 cloud_account_id: None,
+                has_reverse: false,
                 hidden: false,
             };
             if let Err(err) = devices_for_bind.bind_device(record) {

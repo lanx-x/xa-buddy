@@ -682,7 +682,10 @@ export default function App() {
     }
   }
 
-  const switchDeviceMode = async (dev: DeviceSummary, targetMode: 'enhanced_lan' | 'cloud') => {
+  const switchDeviceMode = async (
+    dev: DeviceSummary,
+    targetMode: 'enhanced_lan' | 'enhanced_reverse' | 'cloud',
+  ) => {
     if (dev.mode === targetMode) return
     setSwitchingModeDeviceId(dev.device_id)
     try {
@@ -1702,11 +1705,16 @@ export default function App() {
                                           </span>
                                           <span>·</span>
                                           <span>{modeLabel}</span>
-                                          {dev.has_lan && dev.has_cloud && (
+                                          {(dev.has_lan || dev.has_reverse) && dev.has_cloud && (
                                             <span className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 ml-1">
                                               <button
                                                 disabled={switchingModeDeviceId === dev.device_id}
-                                                onClick={() => switchDeviceMode(dev, 'enhanced_lan')}
+                                                onClick={() =>
+                                                  switchDeviceMode(
+                                                    dev,
+                                                    dev.has_reverse ? 'enhanced_reverse' : 'enhanced_lan',
+                                                  )
+                                                }
                                                 aria-pressed={dev.mode !== 'cloud'}
                                                 className="xa-option"
                                               >

@@ -31,6 +31,8 @@ pub struct DeviceRecord {
     #[serde(default)]
     pub cloud_account_id: Option<String>,
     #[serde(default)]
+    pub has_reverse: bool,
+    #[serde(default)]
     pub hidden: bool,
 }
 

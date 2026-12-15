@@ -140,6 +140,8 @@ pub struct CoreDeviceSummary {
     #[serde(default)]
     pub has_lan: bool,
     #[serde(default)]
+    pub has_reverse: bool,
+    #[serde(default)]
     pub has_cloud: bool,
     #[serde(default)]
     pub hidden: bool,

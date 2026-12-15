@@ -37,6 +37,7 @@ export interface DeviceSummary {
   input_provider_active?: string | null
   input_provider_detail?: string | null
   has_lan?: boolean
+  has_reverse?: boolean
   has_cloud?: boolean
   hidden?: boolean
 }

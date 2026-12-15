@@ -9,7 +9,7 @@
 
 - 双通道接入，兼容原厂与折腾玩家
   - 云端添加（免 SSH）：扫码绑定一个或多个小米账号，自动同步账号下的原厂小爱音箱，零刷机门槛。
-  - 本地添加（需 SSH）：一行命令在音箱上部署轻量 Rust 程序 `xa-agent`，通过反向 WebSocket 自动回连服务端（天然兼容 Docker 与跨网段/域名部署）；切回云端模式时自动进入 Standby 待机并清理挂载。
+  - 本地添加（需 SSH）：一行命令在音箱上部署轻量程序 `xa-agent`，通过反向 WebSocket 自动回连服务端（天然兼容 Docker 与跨网段/域名部署）；切回云端模式时自动进入 Standby 待机并清理挂载。
 - 三种指令识别方案（音箱端热切换）
   - 小米进程劫持（`xiaomi_aivs_hook`）：内嵌 `LD_PRELOAD` Hook 在 JSON 解析层同步匹配技能触发词并丢弃官方响应，零漏音抢答。
   - 小米日志监听（`xiaomi_log_poll`）：轮询原厂识别日志 + ALSA 静音抑制，作为通用兜底方案。
@@ -43,7 +43,7 @@ wget https://raw.githubusercontent.com/lanx-x/xa-buddy/main/deploy/docker-compos
 docker compose up -d
 
 # 如需同时启用可选的独立语音引擎 xa-voice
-docker compose --all voice up -d
+docker compose --profile all up -d
 ```
 
 升级到最新版本：
@@ -86,17 +86,6 @@ make build
 - 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
 - 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / C 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
-
----
-
-## 常用命令（Makefile）
-
-| 命令 | 说明 |
-| :--- | :--- |
-| `make dev` / `make dev-stop` | 启动(重启) / 停止本地开发服务 |
-| `make build` | Release 构建前端 + `xa-server` 与全部内置 Skill |
-| `make build-agent` | 交叉编译 LX06 静态 `xa-agent` |
-| `make test` | 运行前端类型检查构建与 Rust 工作区单元测试 |
 
 ---
 

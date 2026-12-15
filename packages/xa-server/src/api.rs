@@ -286,6 +286,7 @@ async fn api_bind_device(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
+    let has_reverse = req.mode == DriverMode::EnhancedReverse;
     let record = DeviceRecord {
         name: req.name.unwrap_or_else(|| req.device_id.clone()),
         device_id: req.device_id,
@@ -299,6 +300,7 @@ async fn api_bind_device(
         sn: None,
         cloud_device: None,
         cloud_account_id: None,
+        has_reverse,
         hidden: false,
     };
     match state.devices.bind_device(record) {

@@ -210,12 +210,13 @@ export function installDemoMock() {
       host: '192.168.1.88',
       ws_port: 9090,
       hostname: 'mico-lx06-living',
-      agent_version: '0.1.2',
+      agent_version: '0.1.3',
       firmware_version: '1.94.13',
       mic_muted: false,
       sn: 'DEMO/00001',
       vendor: 'xiaomi',
       has_lan: true,
+      has_reverse: true,
       has_cloud: true,
       hidden: false,
       input_provider_id: 'xiaomi_aivs_hook',
@@ -241,6 +242,7 @@ export function installDemoMock() {
       sn: 'DEMO/00002',
       vendor: 'xiaomi',
       has_lan: false,
+      has_reverse: false,
       has_cloud: true,
       hidden: false,
       input_provider_id: 'xiaomi_cloud_poll',
@@ -868,7 +870,7 @@ export function installDemoMock() {
     }
     if (path === '/api/v1/skills/deploy/info' && method === 'GET') {
       return jsonResp({
-        server_version: '0.1.2',
+        server_version: '0.1.3',
         os: 'linux',
         arch: 'x86_64',
         libc: 'musl',
@@ -925,7 +927,7 @@ export function installDemoMock() {
       const info: HostedAgentInfo = {
         available: true,
         arch: 'aarch64',
-        version: '0.1.2',
+        version: '0.1.3',
         sha256: null,
         size_bytes: 2_841_600,
         source: 'bundled',
@@ -1036,7 +1038,12 @@ export function installDemoMock() {
       const id = decodeURIComponent(devModeMatch[1])
       const body = await readJsonBody(init)
       const dev = devices.find((d) => d.device_id === id)
-      if (dev && (body.mode === 'cloud' || body.mode === 'enhanced_lan')) {
+      if (
+        dev &&
+        (body.mode === 'cloud' ||
+          body.mode === 'enhanced_lan' ||
+          body.mode === 'enhanced_reverse')
+      ) {
         dev.mode = body.mode
         if (body.mode === 'cloud') {
           dev.speaker_caps = cloudCaps

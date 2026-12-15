@@ -362,15 +362,33 @@ impl DeviceManager {
             }
 
             if existing.record.mode == DriverMode::EnhancedReverse {
-                return existing.enhanced.clone().ok_or((
+                let drv = existing.enhanced.clone().ok_or((
                     axum::http::StatusCode::FORBIDDEN,
                     "reverse driver unavailable",
+                ))?;
+                if !existing.record.has_reverse {
+                    if let Some(entry) = guard.get_mut(device_id) {
+                        entry.record.has_reverse = true;
+                    }
+                    drop(guard);
+                    let _ = self.persist();
+                }
+                return Ok(drv);
+            }
+
+            if existing.record.mode == DriverMode::Cloud && existing.record.has_reverse {
+                // User explicitly switched this reverse-connected speaker to Cloud mode;
+                // keep it in Cloud mode and let xa-agent remain in zero-footprint standby.
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    "device is in cloud mode; reverse agent kept in standby",
                 ));
             }
 
-            // Gracefully upgrade an existing Cloud or LAN device to EnhancedReverse while preserving metadata
+            // Gracefully upgrade a first-time Cloud device or a LAN device to EnhancedReverse while preserving metadata
             let mut upgraded = existing.record.clone();
             upgraded.mode = DriverMode::EnhancedReverse;
+            upgraded.has_reverse = true;
             let (driver, enhanced) = self.build_driver(&upgraded);
             if let Some(old) = guard.insert(
                 device_id.to_string(),
@@ -408,6 +426,7 @@ impl DeviceManager {
             sn: None,
             cloud_device: None,
             cloud_account_id: None,
+            has_reverse: true,
             hidden: false,
         };
         let drv = EnhancedDriver::new_reverse(
@@ -598,6 +617,7 @@ impl DeviceManager {
                         },
                         cloud_device: Some(cdev),
                         cloud_account_id: Some(user_id.to_string()),
+                        has_reverse: false,
                         hidden: false,
                     };
                     to_restart.push(record);
@@ -625,6 +645,7 @@ impl DeviceManager {
             entry.record.clone()
         };
 
+        let mut final_mode = target_mode.clone();
         match target_mode {
             DriverMode::Cloud => {
                 if updated_record.cloud_device.is_none() {
@@ -636,6 +657,9 @@ impl DeviceManager {
                 {
                     bail!("Xiaomi cloud account is not bound");
                 }
+                if updated_record.mode == DriverMode::EnhancedReverse {
+                    updated_record.has_reverse = true;
+                }
             }
             DriverMode::EnhancedLan => {
                 if updated_record
@@ -644,13 +668,23 @@ impl DeviceManager {
                     .map(|s| s.trim().is_empty())
                     .unwrap_or(true)
                 {
-                    bail!("device `{device_id}` has no LAN host configured for enhanced mode");
+                    if updated_record.has_reverse {
+                        final_mode = DriverMode::EnhancedReverse;
+                    } else {
+                        bail!("device `{device_id}` has no LAN host configured for enhanced mode");
+                    }
                 }
             }
-            DriverMode::EnhancedReverse => {}
+            DriverMode::EnhancedReverse => {
+                if !updated_record.has_reverse && updated_record.mode != DriverMode::EnhancedReverse
+                {
+                    bail!("device `{device_id}` is not linked to a reverse xa-agent");
+                }
+                updated_record.has_reverse = true;
+            }
         }
 
-        updated_record.mode = target_mode;
+        updated_record.mode = final_mode;
         self.insert_and_start(updated_record);
         self.persist()?;
         self.get_summary(device_id)
@@ -694,6 +728,8 @@ impl DeviceManager {
                 }
                 entry.record.cloud_device = None;
                 entry.record.cloud_account_id = None;
+                let has_reverse =
+                    entry.record.has_reverse || entry.record.mode == DriverMode::EnhancedReverse;
                 let has_lan = entry
                     .record
                     .host
@@ -701,7 +737,10 @@ impl DeviceManager {
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
                 if entry.record.mode == DriverMode::Cloud {
-                    if has_lan {
+                    if has_reverse {
+                        entry.record.mode = DriverMode::EnhancedReverse;
+                        to_restart.push(entry.record.clone());
+                    } else if has_lan {
                         entry.record.mode = DriverMode::EnhancedLan;
                         to_restart.push(entry.record.clone());
                     } else {
@@ -810,6 +849,7 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false),
+        has_reverse: entry.record.has_reverse || entry.record.mode == DriverMode::EnhancedReverse,
         has_cloud: entry.record.cloud_device.is_some(),
         hidden: entry.record.hidden,
     }
