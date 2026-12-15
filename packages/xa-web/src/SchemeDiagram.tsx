@@ -23,12 +23,12 @@ function isSafeSvg(svg: string | undefined): svg is string {
  */
 export const SchemeDiagram: React.FC<SchemeDiagramProps> = ({ provider, selected }) => {
   const themeVars = {
-    '--sd-stroke': selected ? '#e0e7ff' : '#6366f1',
-    '--sd-muted': selected ? 'rgba(224,231,255,0.5)' : '#94a3b8',
+    '--sd-stroke': selected ? '#dcefee' : '#358987',
+    '--sd-muted': selected ? 'rgba(220,239,238,0.5)' : '#94a3b8',
     '--sd-box-fill': selected ? 'rgba(255,255,255,0.14)' : '#f8fafc',
     '--sd-box-stroke': selected ? 'rgba(255,255,255,0.35)' : '#cbd5e1',
     '--sd-text': selected ? '#ffffff' : '#334155',
-    '--sd-sub': selected ? 'rgba(224,231,255,0.85)' : '#64748b',
+    '--sd-sub': selected ? 'rgba(220,239,238,0.85)' : '#64748b',
     '--sd-accent': selected ? '#fde047' : '#10b981',
     '--sd-warn': selected ? '#fca5a5' : '#f43f5e',
     '--sd-amber': selected ? '#fdba74' : '#f59e0b',

@@ -1,4 +1,8 @@
+import { createPortal } from 'react-dom'
+import Modal from './Modal'
+import NavIcon, { hasArtwork } from './PanelIcon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import SkillFrame from './SkillFrame'
 import SchemaForm, { type JsonSchemaProperty } from './SchemaForm'
 import { SchemeDiagram } from './SchemeDiagram'
 import SpeakerArt, { getSpeakerProductName } from './SpeakerArt'
@@ -77,8 +81,8 @@ const EVENT_STYLES: Record<string, { border: string; badge: string; label: strin
     label: '语音拦截',
   },
   input_provider_status: {
-    border: 'border-l-indigo-500',
-    badge: 'bg-indigo-100 text-indigo-700',
+    border: 'border-l-accent-500',
+    badge: 'bg-accent-100 text-accent-700',
     label: '输入方案',
   },
   audio_dispatch: {
@@ -86,16 +90,6 @@ const EVENT_STYLES: Record<string, { border: string; badge: string; label: strin
     badge: 'bg-cyan-100 text-cyan-700',
     label: '语音/播放',
   },
-}
-
-const SKILL_ACCENTS: Record<string, string> = {
-  music: 'from-violet-500 to-fuchsia-500',
-  jellyfin: 'from-violet-500 to-fuchsia-500',
-  schedule: 'from-sky-500 to-cyan-500',
-  llm: 'from-rose-500 to-indigo-600',
-  ddc: 'from-cyan-500 to-blue-600',
-  wol: 'from-emerald-500 to-teal-500',
-  webhook: 'from-amber-500 to-orange-500',
 }
 
 function isImageIcon(icon?: string | null): boolean {
@@ -122,8 +116,7 @@ function SkillIcon({
   size?: 'sm' | 'md'
   muted?: boolean
 }) {
-  const gradient = SKILL_ACCENTS[id] ?? 'from-indigo-500 to-sky-500'
-  const dim = size === 'sm' ? 'w-8 h-8 rounded-xl text-xs' : 'w-11 h-11 rounded-2xl text-sm'
+  const dim = size === 'sm' ? 'w-8 h-8 rounded-md text-xs' : 'w-11 h-11 rounded-lg text-sm'
   if (isImageIcon(icon)) {
     return (
       <div
@@ -133,10 +126,13 @@ function SkillIcon({
       </div>
     )
   }
+  if (hasArtwork(id)) {
+    return <span className={muted ? 'opacity-70' : undefined}><NavIcon name={id} size={size === 'sm' ? 28 : 40} /></span>
+  }
   const symbol = icon?.trim()
   return (
     <div
-      className={`${dim} bg-gradient-to-br ${gradient} ${muted ? 'opacity-80' : ''} flex items-center justify-center text-white font-bold shadow-sm shrink-0`}
+      className={`${dim} bg-slate-100 border border-slate-200 text-slate-600 ${muted ? 'opacity-80' : ''} flex items-center justify-center font-semibold shrink-0`}
     >
       {symbol ? (
         <span className={size === 'sm' ? 'text-base leading-none' : 'text-xl leading-none'}>
@@ -192,6 +188,7 @@ export default function App() {
   const [httpPushTesting, setHttpPushTesting] = useState(false)
   const [queue, setQueue] = useState<QueueSnapshot | null>(null)
   const [activities, setActivities] = useState<ActivityEntry[]>([])
+  const [dialogHost, setDialogHost] = useState<HTMLDialogElement | null>(null)
   const [toast, setToast] = useState<{ level: string; message: string } | null>(null)
 
   // Docked right-hand Skill Side Panel (defaults to 40% of non-sidebar width, draggable!)
@@ -326,8 +323,13 @@ export default function App() {
 
   const showToast = useCallback((level: string, message: string) => {
     setToast({ level, message })
-    window.setTimeout(() => setToast((prev) => (prev?.message === message ? null : prev)), 3500)
   }, [])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = window.setTimeout(() => setToast(null), 3500)
+    return () => window.clearTimeout(timer)
+  }, [toast])
 
   const loadDevices = useCallback(async () => {
     const res = await fetch('/api/v1/devices')
@@ -522,7 +524,8 @@ export default function App() {
   // Bridge postMessage toasts from embedded Skill drawer iframes
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
-      if (e.data?.type === 'xa:toast' && e.data?.message) {
+      if (e.source !== iframeRef.current?.contentWindow && e.source !== pageIframeRef.current?.contentWindow) return
+      if (e.data?.type === 'xa:toast' && typeof e.data.message === 'string' && e.data.message) {
         showToast(e.data.level ?? 'info', e.data.message)
       }
     }
@@ -800,7 +803,7 @@ export default function App() {
     try {
       if (navigator.clipboard && window.isSecureContext) {
         await navigator.clipboard.writeText(cmd)
-        showToast('success', `已复制${label}，请在音箱 SSH 终端中粘贴执行`)
+        showToast('success', `已复制${label}`)
         return
       }
       const ta = document.createElement('textarea')
@@ -809,15 +812,17 @@ export default function App() {
       ta.style.position = 'fixed'
       ta.style.top = '-9999px'
       ta.style.left = '-9999px'
-      document.body.appendChild(ta)
-      ta.focus()
-      ta.select()
-      const ok = document.execCommand('copy')
-      document.body.removeChild(ta)
-      if (ok) {
-        showToast('success', `已复制${label}，请在音箱 SSH 终端中粘贴执行`)
-      } else {
-        showToast('error', '复制失败，请手动选中命令复制')
+      const host = dialogHost ?? document.body
+      const previous = document.activeElement
+      host.appendChild(ta)
+      try {
+        ta.focus()
+        ta.select()
+        if (!document.execCommand('copy')) throw new Error('Copy failed')
+        showToast('success', `已复制${label}`)
+      } finally {
+        ta.remove()
+        if (previous instanceof HTMLElement) previous.focus({ preventScroll: true })
       }
     } catch {
       showToast('error', '复制失败，请手动选中命令复制')
@@ -1094,7 +1099,20 @@ export default function App() {
     }
   }
 
+  const [savingConfig, setSavingConfig] = useState(false)
   const saveSkillConfig = async () => {
+    if (savingConfig) return
+    setSavingConfig(true)
+    try {
+      await persistSkillConfig()
+    } catch {
+      showToast('error', '保存失败，请检查网络连接')
+    } finally {
+      setSavingConfig(false)
+    }
+  }
+
+  const persistSkillConfig = async () => {
     if (!editingSkill) return
     let payload: unknown = configObj
     if (configMode === 'json') {
@@ -1281,41 +1299,46 @@ export default function App() {
     .filter(Boolean)
 
   return (
-    <div className="xa-shell h-[100dvh] overflow-hidden flex flex-col md:flex-row bg-gradient-to-br from-[#f8faff] via-[#f3f5fc] to-[#eef6ff] text-slate-800">
+    <div className="xa-shell h-[100dvh] overflow-hidden flex flex-col md:flex-row bg-slate-50 text-slate-800">
+      {toast && createPortal(
+        <div className="xa-toast xa-toast-in" data-level={toast.level}
+          role={toast.level === 'error' ? 'alert' : 'status'}>
+          {toast.message}
+        </div>,
+        dialogHost ?? document.body,
+      )}
       {/* Mobile Top Header */}
       <header className="xa-sidebar md:hidden shrink-0 flex items-center justify-between px-4 py-3 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
         <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 via-violet-500 to-sky-400 flex items-center justify-center text-white font-bold text-xs shadow-sm">
+          <div className="xa-brand w-8 h-8 rounded-md bg-accent-600 flex items-center justify-center text-white font-semibold text-xs shadow-sm">
             XA
           </div>
-          <span className="font-bold text-sm text-slate-900">xa-companion</span>
+          <span className="font-semibold text-sm text-slate-900">xa-companion</span>
         </div>
-        <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl">
+        <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-md">
           {THEMES.map((t) => (
             <button
               key={t.id}
               onClick={() => setTheme(t.id)}
+              aria-pressed={theme === t.id}
+              aria-label={`${t.label}主题`}
+              title={`${t.label}主题`}
               className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${theme === t.id
-                ? 'xa-nav-active bg-white text-indigo-700 shadow-xs'
+                ? 'xa-theme-active'
                 : 'text-slate-500'
                 }`}
             >
-              {t.icon} {t.label}
+              {t.icon}<span className="sr-only sm:not-sr-only sm:ml-1">{t.label}</span>
             </button>
           ))}
         </div>
       </header>
 
       {/* Desktop Left Sidebar */}
-      <aside className="xa-sidebar hidden md:flex w-64 shrink-0 border-r border-slate-200/80 bg-white/85 backdrop-blur-md p-5 flex-col gap-1.5">
-        <div className="px-2 py-2 mb-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 via-violet-500 to-sky-400 flex items-center justify-center text-white font-bold shadow-md shadow-indigo-500/25">
-            XA
-          </div>
-          <div>
-            <h1 className="text-base font-bold tracking-tight text-slate-900">xa-companion</h1>
-            <p className="text-[11px] text-slate-500">小爱音箱扩展控制台</p>
-          </div>
+      <aside className="xa-sidebar hidden md:flex w-56 shrink-0 overflow-y-auto border-r border-slate-200/80 bg-white p-2 flex-col gap-0">
+        <div className="px-3 h-11 mb-2 flex items-center gap-2 border-b border-slate-200 shrink-0">
+          <img src="/favicon.svg" width="22" height="22" alt="" />
+          <h1 className="text-sm font-semibold">xa-companion</h1>
         </div>
 
         {[
@@ -1329,15 +1352,16 @@ export default function App() {
             <button
               key={item.key}
               onClick={() => navigate(item.key)}
-              className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${active
-                ? 'xa-nav-active bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-500/25'
+              aria-current={active ? 'page' : undefined}
+              className={`flex items-center justify-between px-3.5 py-2.5 rounded-md text-sm font-semibold transition cursor-pointer ${active
+                ? 'xa-nav-active'
                 : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
             >
-              <span>{item.label}</span>
+              <span className="flex items-center gap-1.5"><NavIcon name={item.key} />{item.label}</span>
               {item.badge && (
                 <span
-                  className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+                  className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${active ? 'text-accent-700' : 'text-slate-500'
                     }`}
                 >
                   {item.badge}
@@ -1349,8 +1373,8 @@ export default function App() {
 
         {/* Standalone Skill Display Panel Pages (/panel/:id) */}
         {skills.some((s) => s.enabled && s.status === 'running' && s.ui_mount) && (
-          <div className="mt-6 pt-4 border-t border-slate-200/80 space-y-1">
-            <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+          <div className="xa-panel-links mt-2 pt-2 border-t border-slate-200/80">
+            <div className="px-3 pb-1 text-xs leading-6 font-bold text-slate-500">
               技能面板
             </div>
             {skills
@@ -1360,16 +1384,18 @@ export default function App() {
                 return (
                   <button
                     key={s.id}
-                    onClick={() => navigate(`panel:${s.id}`)}
-                    className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl text-sm font-semibold transition cursor-pointer ${isPanelActive
-                      ? 'xa-nav-active bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-500/25'
+                    onClick={() => {
+                      setDrawerSkill(null)
+                      navigate(`panel:${s.id}`)
+                    }}
+                    aria-current={isPanelActive ? 'page' : undefined}
+                    className={`w-full flex items-center justify-between px-3.5 py-2 rounded-md text-sm font-semibold transition cursor-pointer ${isPanelActive
+                      ? 'xa-nav-active'
                       : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                       }`}
                   >
-                    <span>{s.name}</span>
-                    <span className={`text-xs ${isPanelActive ? 'text-white/80' : 'text-slate-400'}`}>
-                      →
-                    </span>
+                    <NavIcon name={s.id} />
+                    <span className="truncate">{s.name}</span>
                   </button>
                 )
               })}
@@ -1381,13 +1407,14 @@ export default function App() {
           <div className="px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             界面风格
           </div>
-          <div className="grid grid-cols-3 gap-1.5 bg-slate-100/80 p-1 rounded-xl">
+          <div className="grid grid-cols-3 gap-1.5 bg-slate-100/80 p-1 rounded-md">
             {THEMES.map((t) => (
               <button
                 key={t.id}
                 onClick={() => setTheme(t.id)}
+                aria-pressed={theme === t.id}
                 className={`py-1.5 px-1 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1 ${theme === t.id
-                  ? 'xa-nav-active bg-white text-indigo-700 shadow-xs'
+                  ? 'xa-theme-active'
                   : 'text-slate-500 hover:text-slate-800'
                   }`}
               >
@@ -1402,57 +1429,41 @@ export default function App() {
       {/* Workspace container (excludes left sidebar) so docked panel takes exact % of remaining width */}
       <div ref={workspaceRef} className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
         {/* Main Content */}
-        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto">
-          {toast && (
-            <div
-              className={`xa-toast-in fixed top-16 md:top-5 right-4 left-4 md:left-auto md:right-5 z-50 px-4 py-3 rounded-2xl text-sm font-semibold shadow-xl border backdrop-blur-md ${toast.level === 'error'
-                ? 'bg-rose-50/95 border-rose-200 text-rose-700'
-                : toast.level === 'success'
-                  ? 'bg-emerald-50/95 border-emerald-200 text-emerald-700'
-                  : 'bg-white/95 border-indigo-200 text-indigo-700'
-                }`}
-            >
-              {toast.message}
+        <main className="xa-workspace flex-1 min-w-0 min-h-0 overflow-y-auto">
+          {!activePanelSkillId && (
+            <div className="xa-toolbar">
+              <h2 className="xa-toolbar-title">
+                <NavIcon name={tab} />
+                <span>{tab === 'devices' ? '设备中心' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '日志与实时事件'}</span>
+              </h2>
+              <span className="xa-toolbar-status">在线设备 {onlineCount} / {devices.length}</span>
             </div>
           )}
-
           {activePanelSkillId ? (
             <div className="h-full flex flex-col pb-16 md:pb-0">
               {activePanelSkill && activePanelSkill.status === 'running' ? (
                 <>
-                  <div className="px-5 py-3.5 border-b border-slate-200/80 bg-white/85 backdrop-blur-sm flex items-center justify-between shrink-0">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <SkillIcon
-                        id={activePanelSkill.id}
-                        name={activePanelSkill.name}
-                        icon={activePanelSkill.icon}
-                        size="sm"
-                      />
-                      <div className="truncate">
-                        <h2 className="font-bold text-base text-slate-900 truncate">
-                          {activePanelSkill.name}
-                        </h2>
-                        <p className="text-xs text-slate-500 truncate">
-                          {activePanelSkill.description}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                  <div className="xa-toolbar xa-skill-toolbar">
+                    <h2 className="xa-toolbar-title min-w-0" title={activePanelSkill.description}>
+                      <SkillIcon id={activePanelSkill.id} name={activePanelSkill.name} icon={activePanelSkill.icon} size="sm" />
+                      <span className="truncate">{activePanelSkill.name}</span>
+                    </h2>
+                  <div className="flex items-center gap-2 shrink-0">
                       <button
                         onClick={() => openSkillConfig(activePanelSkill)}
-                        className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                        className="xa-action secondary"
                       >
                         配置与关键词
                       </button>
                       <button
                         onClick={() => setPagePanelKey((k) => k + 1)}
-                        className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                        className="xa-action secondary"
                       >
                         刷新
                       </button>
                     </div>
                   </div>
-                  <iframe
+                  <SkillFrame
                     ref={pageIframeRef}
                     key={`${activePanelSkill.id}-${pagePanelKey}`}
                     src={activePanelSkill.ui_mount!}
@@ -1469,7 +1480,7 @@ export default function App() {
                         '*',
                       )
                     }}
-                    className="flex-1 w-full border-0 bg-[#f6f8fc]"
+                    className="flex-1 w-full border-0 xa-skill-frame"
                   />
                 </>
               ) : (
@@ -1479,7 +1490,7 @@ export default function App() {
                   </div>
                   <button
                     onClick={() => navigate('skills')}
-                    className="xa-btn-primary px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold cursor-pointer"
+                    className="xa-action"
                   >
                     前往技能中心
                   </button>
@@ -1487,14 +1498,13 @@ export default function App() {
               )}
             </div>
           ) : (
-            <div className="p-4 pb-24 md:p-7 md:pb-7 max-w-6xl w-full mx-auto space-y-5 md:space-y-6">
+            <div className="xa-content px-4 pt-3 pb-24 md:px-5 md:pb-5 w-full space-y-4">
               {/* Devices Tab */}
               {tab === 'devices' && (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <h2 className="text-2xl font-bold text-slate-900">设备中心</h2>
-                      <p className="text-sm text-slate-500 mt-0.5">
+                      <p className="text-sm text-slate-500 mt-1">
                         管理已接入的小爱音箱，查看能力状态并随时下发语音播报
                       </p>
                     </div>
@@ -1506,11 +1516,30 @@ export default function App() {
                           setAddModalTab('cloud')
                           setShowAddModal(true)
                         }}
-                        className="xa-btn-primary px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-sky-500 hover:opacity-95 text-white font-semibold text-sm shadow-md shadow-indigo-500/20 transition cursor-pointer"
+                        className="xa-action"
                       >
                         + 添加音箱
                       </button>
                     </div>
+                  </div>
+
+                  <div className="xa-overview grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-white">
+                    {[
+                      { label: '在线设备', value: onlineCount, total: devices.length, icon: 'devices' },
+                      { label: '运行技能', value: runningSkillsCount, total: skills.length, icon: 'skills' },
+                      { label: '静音策略', value: dnd.enabled ? '已启用' : '未启用', icon: 'system' },
+                    ].map((item) => (
+                      <div key={item.label} className="px-3 py-2 sm:px-4">
+                        <div className="flex items-center gap-2 text-xs text-slate-500">
+                          <span className="hidden sm:inline-flex"><NavIcon name={item.icon} /></span>
+                          {item.label}
+                        </div>
+                        <div className="mt-1 text-sm sm:text-base font-semibold tracking-tight text-slate-900 tabular-nums">
+                          {item.value}
+                          {item.total !== undefined && <span className="ml-1.5 text-xs font-normal text-slate-400">/ {item.total}</span>}
+                        </div>
+                      </div>
+                    ))}
                   </div>
 
                   {/* Bound devices cards — always 1 per row to maximize vertical readability */}
@@ -1520,7 +1549,7 @@ export default function App() {
                     return (
                       <section className="grid grid-cols-1 gap-5">
                         {visibleDevices.length === 0 ? (
-                          <div className="rounded-2xl border-2 border-dashed border-slate-200 bg-white/75 p-12 text-center space-y-3">
+                          <div className="rounded-lg border-2 border-dashed border-slate-200 bg-white/75 p-12 text-center space-y-3">
                             <div className="text-base font-semibold text-slate-700">
                               {hiddenDevices.length > 0 ? '所有已绑定音箱均已隐藏' : '暂未接入小爱音箱'}
                             </div>
@@ -1560,16 +1589,16 @@ export default function App() {
                             return (
                               <div
                                 key={dev.device_id}
-                                className="xa-card xa-fade-in rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm hover:shadow-md transition-all duration-200 space-y-5"
+                                className="xa-card xa-fade-in rounded-lg border border-slate-200/80 bg-white p-4 sm:p-6 shadow-sm hover:border-slate-300 transition-all duration-200 space-y-5"
                               >
                                 {/* Card Header with Official Speaker Silhouette Illustration */}
                                 <div className="flex flex-wrap items-center justify-between gap-4">
                                   <div className="flex items-center gap-4">
-                                    <div className="w-20 h-20 rounded-2xl bg-gradient-to-b from-slate-50 to-indigo-50/70 border border-slate-200/70 flex items-center justify-center p-1.5 shrink-0">
+                                    <div className="w-20 h-20 rounded-lg bg-slate-50 border border-slate-200/70 flex items-center justify-center p-1.5 shrink-0">
                                       <SpeakerArt model={dev.model} online={dev.online} className="w-full h-full" />
                                     </div>
                                     <div>
-                                      <div className="text-lg font-bold text-slate-900 flex flex-wrap items-center gap-2">
+                                      <div className="text-lg font-semibold text-slate-900 flex flex-wrap items-center gap-2">
                                         <span>{dev.name}</span>
                                         <span
                                           className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-0.5 rounded-full font-semibold ${dev.online
@@ -1578,13 +1607,13 @@ export default function App() {
                                             }`}
                                         >
                                           <span
-                                            className={`w-2 h-2 rounded-full ${dev.online ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                            className={`w-2 h-2 rounded-full ${dev.online ? 'bg-emerald-500' : 'bg-slate-400'
                                               }`}
                                           />
                                           {dev.online ? '在线' : '离线'}
                                         </span>
                                       </div>
-                                      <div className="text-xs font-medium text-indigo-600 mt-0.5">
+                                      <div className="text-xs font-medium text-accent-600 mt-0.5">
                                         {getSpeakerProductName(dev.model)}
                                       </div>
                                       <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
@@ -1598,20 +1627,16 @@ export default function App() {
                                             <button
                                               disabled={switchingModeDeviceId === dev.device_id}
                                               onClick={() => switchDeviceMode(dev, 'enhanced_lan')}
-                                              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition cursor-pointer ${dev.mode !== 'cloud'
-                                                ? 'bg-white text-indigo-700 shadow-xs'
-                                                : 'text-slate-500 hover:text-slate-700'
-                                                }`}
+                                              aria-pressed={dev.mode !== 'cloud'}
+                                              className="xa-option"
                                             >
                                               固件增强
                                             </button>
                                             <button
                                               disabled={switchingModeDeviceId === dev.device_id}
                                               onClick={() => switchDeviceMode(dev, 'cloud')}
-                                              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition cursor-pointer ${dev.mode === 'cloud'
-                                                ? 'bg-white text-indigo-700 shadow-xs'
-                                                : 'text-slate-500 hover:text-slate-700'
-                                                }`}
+                                              aria-pressed={dev.mode === 'cloud'}
+                                              className="xa-option"
                                             >
                                               官方云端
                                             </button>
@@ -1624,13 +1649,13 @@ export default function App() {
                                   <div className="flex flex-wrap items-center gap-2">
                                     <button
                                       onClick={() => controlDevice(dev.device_id, 'play')}
-                                      className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                                      className="xa-action secondary"
                                     >
                                       ▶ 播放
                                     </button>
                                     <button
                                       onClick={() => controlDevice(dev.device_id, 'pause')}
-                                      className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                                      className="xa-action secondary"
                                     >
                                       ⏸ 暂停
                                     </button>
@@ -1643,7 +1668,7 @@ export default function App() {
                                             ? `推送服务端托管的 xa-agent (v${agentInfo.version}) 并自动重启`
                                             : '服务端尚未就绪 xa-agent 二进制（请先执行 ./scripts/xa.sh build agent）'
                                         }
-                                        className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 disabled:opacity-45 text-indigo-700 text-xs font-semibold transition cursor-pointer"
+                                        className="xa-action secondary"
                                       >
                                         {updatingDeviceId === dev.device_id ? '更新中...' : '↑ 更新 Agent'}
                                       </button>
@@ -1651,13 +1676,13 @@ export default function App() {
                                     <button
                                       onClick={() => toggleHideDevice(dev, true)}
                                       title="隐藏此音箱（云端模式下同时停止后台轮询）"
-                                      className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold transition cursor-pointer"
+                                      className="xa-action secondary"
                                     >
                                       隐藏
                                     </button>
                                     <button
                                       onClick={() => unbindDevice(dev.device_id)}
-                                      className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold transition cursor-pointer"
+                                      className="xa-action danger"
                                     >
                                       解绑
                                     </button>
@@ -1666,12 +1691,12 @@ export default function App() {
 
                                 {/* Command Recognition Scheme Switcher (1 per row, text left + animated diagram right) */}
                                 {dev.speaker_caps && dev.speaker_caps.inputs.length > 0 && (
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-2.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2.5">
                                     <div className="flex flex-wrap items-center justify-between gap-2">
-                                      <div className="text-xs font-bold text-slate-700 flex items-center gap-2">
+                                      <div className="text-xs font-semibold text-slate-700 flex items-center gap-2">
                                         <span>指令识别方案</span>
                                         {dev.input_provider_active && (
-                                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-700">
+                                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-accent-100 text-accent-700">
                                             当前生效：
                                             {dev.speaker_caps.inputs.find(
                                               (i) => i.id === dev.input_provider_active,
@@ -1701,17 +1726,17 @@ export default function App() {
                                             key={opt.id}
                                             disabled={busy}
                                             onClick={() => switchDeviceInputProvider(dev, opt)}
-                                            className={`w-full text-left px-4 py-3 rounded-xl border transition cursor-pointer disabled:opacity-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${selected
-                                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
-                                              : 'bg-white hover:bg-indigo-50/60 text-slate-700 border-slate-200'
+                                            className={`w-full text-left px-4 py-3 rounded-md border transition cursor-pointer disabled:opacity-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${selected
+                                              ? 'bg-accent-600 text-white border-accent-600 shadow-sm'
+                                              : 'bg-white hover:bg-accent-50/60 text-slate-700 border-slate-200'
                                               }`}
                                           >
                                             <div className="min-w-0 flex-1 space-y-1">
-                                              <div className="text-xs font-bold flex items-center gap-2">
+                                              <div className="text-xs font-semibold flex items-center gap-2">
                                                 <span>{opt.label}</span>
                                                 <span
                                                   className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${selected
-                                                    ? 'bg-indigo-500/70 text-indigo-100'
+                                                    ? 'bg-accent-500/70 text-accent-100'
                                                     : 'bg-slate-100 text-slate-500'
                                                     }`}
                                                 >
@@ -1719,7 +1744,7 @@ export default function App() {
                                                 </span>
                                               </div>
                                               <div
-                                                className={`text-[11px] leading-relaxed ${selected ? 'text-indigo-100' : 'text-slate-500'
+                                                className={`text-[11px] leading-relaxed ${selected ? 'text-accent-100' : 'text-slate-500'
                                                   }`}
                                               >
                                                 {opt.description}
@@ -1735,60 +1760,60 @@ export default function App() {
 
                                 {/* Rich Telemetry / Info Grid (8 cells: IP, SN, Hostname, Model, Firmware, Agent Version, Mic, Playback) */}
                                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       IP 与端口
                                     </div>
-                                    <div className="text-sm font-bold font-mono text-slate-800 mt-1 truncate">
+                                    <div className="text-sm font-semibold font-mono text-slate-800 mt-1 truncate">
                                       {dev.host ? `${dev.host}:${dev.ws_port ?? 9090}` : '反向回连'}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       序列号 / SN
                                     </div>
-                                    <div className="text-sm font-bold font-mono text-slate-800 mt-1 truncate">
+                                    <div className="text-sm font-semibold font-mono text-slate-800 mt-1 truncate">
                                       {dev.sn || dev.device_id}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       主机名
                                     </div>
-                                    <div className="text-sm font-bold text-slate-800 mt-1 truncate">
+                                    <div className="text-sm font-semibold text-slate-800 mt-1 truncate">
                                       {dev.hostname || dev.name}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       硬件型号
                                     </div>
-                                    <div className="text-sm font-bold text-slate-800 mt-1">
+                                    <div className="text-sm font-semibold text-slate-800 mt-1">
                                       {dev.model || '小爱音箱'}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       固件版本
                                     </div>
-                                    <div className="text-sm font-bold font-mono text-slate-800 mt-1 truncate">
+                                    <div className="text-sm font-semibold font-mono text-slate-800 mt-1 truncate">
                                       {dev.firmware_version || '待 Agent 上报'}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       Agent 版本
                                     </div>
-                                    <div className="text-sm font-bold font-mono text-slate-800 mt-1">
+                                    <div className="text-sm font-semibold font-mono text-slate-800 mt-1">
                                       {dev.agent_version ? `v${dev.agent_version}` : '未知'}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       麦克风状态
                                     </div>
                                     <div
-                                      className={`text-sm font-bold mt-1 ${dev.mic_muted === true
+                                      className={`text-sm font-semibold mt-1 ${dev.mic_muted === true
                                         ? 'text-amber-600'
                                         : dev.mic_muted === false
                                           ? 'text-emerald-600'
@@ -1802,11 +1827,11 @@ export default function App() {
                                           : '未上报'}
                                     </div>
                                   </div>
-                                  <div className="rounded-2xl bg-slate-50/90 border border-slate-100 p-3.5">
+                                  <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
                                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                       当前播放状态
                                     </div>
-                                    <div className="text-sm font-bold text-indigo-600 mt-1">{playLabel}</div>
+                                    <div className="text-sm font-semibold text-accent-600 mt-1">{playLabel}</div>
                                   </div>
                                 </div>
 
@@ -1819,7 +1844,7 @@ export default function App() {
                                   ).map((cap) => (
                                     <span
                                       key={cap}
-                                      className="text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-medium border border-indigo-100"
+                                      className="text-xs px-2.5 py-1 rounded-full bg-accent-50 text-accent-700 font-medium border border-accent-100"
                                     >
                                       {capNames[cap] ?? cap}
                                     </span>
@@ -1838,11 +1863,11 @@ export default function App() {
                                       if (e.key === 'Enter') testTts(dev.device_id, ttsVal)
                                     }}
                                     placeholder="输入任意文字，回车或点击右侧让小爱立即播报..."
-                                    className="flex-1 min-w-[200px] px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 transition"
+                                    className="flex-1 min-w-[200px]"
                                   />
                                   <button
                                     onClick={() => testTts(dev.device_id, ttsVal)}
-                                    className="xa-btn-primary px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:opacity-95 text-white text-sm font-semibold shadow-sm transition cursor-pointer"
+                                    className="xa-action"
                                   >
                                     发送播报
                                   </button>
@@ -1853,30 +1878,30 @@ export default function App() {
                         )}
 
                         {hiddenDevices.length > 0 && (
-                          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-4 space-y-3">
+                          <div className="rounded-lg border border-slate-200/80 bg-slate-50/80 p-4 space-y-3">
                             <button
                               type="button"
                               onClick={() => setShowHiddenDevices((v) => !v)}
                               className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 cursor-pointer"
                             >
                               <span>已隐藏 {hiddenDevices.length} 台音箱（不显示在主列表，云端模式停止轮询）</span>
-                              <span className="text-indigo-600">{showHiddenDevices ? '收起 ▴' : '展开管理 ▾'}</span>
+                              <span className="text-accent-600">{showHiddenDevices ? '收起 ▴' : '展开管理 ▾'}</span>
                             </button>
                             {showHiddenDevices && (
                               <div className="space-y-2 pt-1">
                                 {hiddenDevices.map((hd) => (
                                   <div
                                     key={hd.device_id}
-                                    className="flex items-center justify-between gap-3 rounded-xl bg-white border border-slate-200/70 px-3.5 py-2.5"
+                                    className="flex items-center justify-between gap-3 rounded-md bg-white border border-slate-200/70 px-3.5 py-2.5"
                                   >
                                     <div className="text-xs text-slate-700">
-                                      <span className="font-bold">{hd.name}</span>
+                                      <span className="font-semibold">{hd.name}</span>
                                       <span className="ml-2 font-mono text-slate-400">{hd.device_id}</span>
                                       <span className="ml-2 text-slate-400">({hd.model})</span>
                                     </div>
                                     <button
                                       onClick={() => toggleHideDevice(hd, false)}
-                                      className="px-3 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold cursor-pointer"
+                                      className="xa-action secondary"
                                     >
                                       恢复显示
                                     </button>
@@ -1894,11 +1919,10 @@ export default function App() {
 
               {/* Skills Hub Tab */}
               {tab === 'skills' && (
-                <div className="space-y-8">
+                <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <h2 className="text-2xl font-bold text-slate-900">技能中心</h2>
-                      <p className="text-sm text-slate-500 mt-0.5">
+                      <p className="text-sm text-slate-500 mt-1">
                         管理当前启用的技能，或从下方技能库挑选并热启用新能力
                       </p>
                     </div>
@@ -1907,7 +1931,7 @@ export default function App() {
                         loadSkillPathsMeta()
                         setShowAddSkillModal(true)
                       }}
-                      className="xa-btn-primary px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:opacity-95 text-white font-semibold text-sm shadow-md shadow-indigo-500/20 cursor-pointer transition"
+                      className="xa-action"
                     >
                       + 添加技能
                     </button>
@@ -1917,8 +1941,8 @@ export default function App() {
                   <section className="space-y-4">
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5">
-                        <h3 className="text-base font-bold text-slate-900">我的技能</h3>
-                        <span className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-semibold">
+                        <h3 className="text-base font-semibold text-slate-900">我的技能</h3>
+                        <span className="text-xs px-2.5 py-0.5 rounded-full bg-accent-100 text-accent-700 font-semibold">
                           {activeSkills.length} 个使用中
                         </span>
                       </div>
@@ -1928,7 +1952,7 @@ export default function App() {
                     </div>
 
                     {activeSkills.length === 0 ? (
-                      <div className="xa-card rounded-2xl border border-dashed border-slate-300 bg-white/70 p-8 text-center space-y-3">
+                      <div className="xa-card rounded-lg border border-dashed border-slate-300 bg-white/70 p-8 text-center space-y-3">
                         <div className="text-sm font-semibold text-slate-700">
                           当前还没有启用任何技能
                         </div>
@@ -1938,25 +1962,25 @@ export default function App() {
                         {!catalogOpen && (
                           <button
                             onClick={() => setCatalogOpen(true)}
-                            className="px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition cursor-pointer"
+                            className="xa-action secondary"
                           >
                             展开技能库 ↓
                           </button>
                         )}
                       </div>
                     ) : (
-                      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,380px),1fr))] gap-5">
+                      <div className="xa-skill-list">
                         {activeSkills.map((s) => (
                           <div
                             key={s.id}
-                            className="xa-card rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm hover:shadow-md transition flex flex-col justify-between gap-4"
+                            className="xa-skill-card"
                           >
                             <div>
                               <div className="flex items-start justify-between gap-3">
                                 <div className="flex items-center gap-3">
                                   <SkillIcon id={s.id} name={s.name} icon={s.icon} />
                                   <div>
-                                    <div className="font-bold text-slate-900 flex items-center gap-2">
+                                    <div className="font-semibold text-slate-900 flex items-center gap-2">
                                       <span>{s.name}</span>
                                       <span className="text-xs font-normal text-slate-400">
                                         v{s.version}
@@ -1983,7 +2007,7 @@ export default function App() {
                                         </span>
                                       )}
                                       {s.triggers_customized && (
-                                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-medium">
+                                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-medium">
                                           已自定义关键词
                                         </span>
                                       )}
@@ -2023,13 +2047,13 @@ export default function App() {
                             <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
                               <button
                                 onClick={() => toggleSkill(s)}
-                                className="px-3.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer bg-amber-100 text-amber-800 hover:bg-amber-200"
+                                className="xa-action danger"
                               >
                                 停用
                               </button>
                               <button
                                 onClick={() => openSkillConfig(s)}
-                                className="px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                                className="xa-action secondary"
                               >
                                 配置与关键词
                               </button>
@@ -2038,7 +2062,7 @@ export default function App() {
                                   setSkillLogsAutoRefresh(true)
                                   setLogModalSkill(s)
                                 }}
-                                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer"
+                                className="xa-action secondary"
                               >
                                 日志
                               </button>
@@ -2048,7 +2072,7 @@ export default function App() {
                                     setDrawerSkill(s)
                                     setDrawerKey((k) => k + 1)
                                   }}
-                                  className="ml-auto px-3.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition cursor-pointer"
+                                  className="xa-action ml-auto"
                                 >
                                   打开面板 ↗
                                 </button>
@@ -2068,10 +2092,10 @@ export default function App() {
                       className="w-full flex items-center justify-between gap-3 text-left group cursor-pointer"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="w-6 h-6 rounded-lg bg-slate-100 group-hover:bg-slate-200 text-slate-600 flex items-center justify-center text-xs font-bold transition shrink-0">
+                        <span className="w-6 h-6 rounded-lg bg-slate-100 group-hover:bg-slate-200 text-slate-600 flex items-center justify-center text-xs font-semibold transition shrink-0">
                           {catalogOpen ? '▾' : '▸'}
                         </span>
-                        <h3 className="text-base font-bold text-slate-900">技能库</h3>
+                        <h3 className="text-base font-semibold text-slate-900">技能库</h3>
                         <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
                           {catalogSkills.length} 个可用
                         </span>
@@ -2079,7 +2103,7 @@ export default function App() {
                           已安装但未启用的技能，点击启用即可加入「我的技能」
                         </span>
                       </div>
-                      <span className="text-xs font-semibold text-slate-500 group-hover:text-indigo-600 shrink-0 transition">
+                      <span className="text-xs font-semibold text-slate-500 group-hover:text-accent-600 shrink-0 transition">
                         {catalogOpen ? '收起' : '展开'}
                       </span>
                     </button>
@@ -2087,22 +2111,22 @@ export default function App() {
                     {catalogOpen && (
                       <div className="space-y-6">
                         {catalogSkills.length === 0 ? (
-                          <div className="rounded-2xl border border-slate-200/70 bg-slate-50/70 px-5 py-6 text-center text-xs text-slate-500">
+                          <div className="rounded-lg border border-slate-200/70 bg-slate-50/70 px-5 py-6 text-center text-xs text-slate-500">
                             当前已安装的技能均已启用，也可以点击右上角「+ 添加技能」挂载或上传自定义技能。
                           </div>
                         ) : (
-                          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,380px),1fr))] gap-5">
+                          <div className="xa-skill-list">
                             {catalogSkills.map((s) => (
                               <div
                                 key={s.id}
-                                className="xa-card rounded-2xl border border-slate-200/70 bg-white/80 p-5 shadow-xs hover:bg-white hover:shadow-md transition flex flex-col justify-between gap-4"
+                                className="xa-skill-card"
                               >
                                 <div>
                                   <div className="flex items-start justify-between gap-3">
                                     <div className="flex items-center gap-3">
                                       <SkillIcon id={s.id} name={s.name} icon={s.icon} muted />
                                       <div>
-                                        <div className="font-bold text-slate-800 flex items-center gap-2">
+                                        <div className="font-semibold text-slate-800 flex items-center gap-2">
                                           <span>{s.name}</span>
                                           <span className="text-xs font-normal text-slate-400">
                                             v{s.version}
@@ -2113,7 +2137,7 @@ export default function App() {
                                             可使用
                                           </span>
                                           {s.triggers_customized && (
-                                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-600 font-medium">
+                                            <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-600 font-medium">
                                               已自定义关键词
                                             </span>
                                           )}
@@ -2148,13 +2172,13 @@ export default function App() {
                                 <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
                                   <button
                                     onClick={() => toggleSkill(s)}
-                                    className="px-4 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs"
+                                    className="xa-action"
                                   >
                                     + 启用
                                   </button>
                                   <button
                                     onClick={() => openSkillConfig(s)}
-                                    className="px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold transition cursor-pointer"
+                                    className="xa-action secondary"
                                   >
                                     预先配置
                                   </button>
@@ -2166,11 +2190,11 @@ export default function App() {
 
                         {/* Third-Party Skill Sources (hidden for now via ENABLE_SKILL_SOURCES) */}
                         {ENABLE_SKILL_SOURCES && (
-                          <div className="rounded-2xl border border-slate-200/80 bg-white/75 p-5 space-y-4">
+                          <div className="rounded-lg border border-slate-200/80 bg-white/75 p-5 space-y-4">
                             <div className="flex flex-wrap items-center justify-between gap-3">
                               <div>
                                 <div className="flex items-center gap-2">
-                                  <h4 className="text-sm font-bold text-slate-900">第三方技能源</h4>
+                                  <h4 className="text-sm font-semibold text-slate-900">第三方技能源</h4>
                                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-semibold">
                                     {remoteSources.length} 个源
                                   </span>
@@ -2183,13 +2207,13 @@ export default function App() {
                                 <button
                                   onClick={() => loadRemoteCatalog()}
                                   disabled={loadingCatalog}
-                                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                                  className="xa-action secondary"
                                 >
                                   {loadingCatalog ? '刷新中...' : '刷新源'}
                                 </button>
                                 <button
                                   onClick={() => setShowAddSource((v) => !v)}
-                                  className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition cursor-pointer"
+                                  className="xa-action"
                                 >
                                   {showAddSource ? '取消' : '+ 添加源地址'}
                                 </button>
@@ -2197,14 +2221,14 @@ export default function App() {
                             </div>
 
                             {showAddSource && (
-                              <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-4 space-y-3">
+                              <div className="rounded-md border border-accent-200/80 bg-accent-50/40 p-4 space-y-3">
                                 <div className="grid sm:grid-cols-3 gap-2.5">
                                   <input
                                     type="text"
                                     value={sourceName}
                                     onChange={(e) => setSourceName(e.target.value)}
                                     placeholder="源名称（可选，如：社区技能源）"
-                                    className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                                    className="min-w-0"
                                   />
                                   <input
                                     type="url"
@@ -2214,7 +2238,7 @@ export default function App() {
                                       if (e.key === 'Enter') addSkillSource()
                                     }}
                                     placeholder="源索引地址，如 https://example.com/xa-skills/index.json"
-                                    className="sm:col-span-2 px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                                    className="sm:col-span-2"
                                   />
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
@@ -2223,7 +2247,7 @@ export default function App() {
                                   </span>
                                   <button
                                     onClick={addSkillSource}
-                                    className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition cursor-pointer"
+                                    className="xa-action"
                                   >
                                     保存并拉取
                                   </button>
@@ -2232,7 +2256,7 @@ export default function App() {
                             )}
 
                             {remoteSources.length === 0 ? (
-                              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-500">
+                              <div className="rounded-md border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-500">
                                 暂未添加第三方技能源，点击右上角「+ 添加源地址」即可接入远程技能列表。
                               </div>
                             ) : (
@@ -2242,7 +2266,7 @@ export default function App() {
                                   {remoteSources.map((src) => (
                                     <div
                                       key={src.id}
-                                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${src.ok
+                                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md border text-xs ${src.ok
                                         ? 'bg-slate-50 border-slate-200 text-slate-700'
                                         : 'bg-rose-50 border-rose-200 text-rose-700'
                                         }`}
@@ -2258,7 +2282,8 @@ export default function App() {
                                       </span>
                                       <button
                                         onClick={() => deleteSkillSource(src.id)}
-                                        className="ml-1 text-slate-400 hover:text-rose-600 font-bold cursor-pointer"
+                                        aria-label={`移除技能源 ${src.name}`}
+                                        className="xa-action danger"
                                         title="移除此技能源"
                                       >
                                         ✕
@@ -2269,14 +2294,14 @@ export default function App() {
 
                                 {/* Aggregated remote skills grid */}
                                 {remoteSources.some((s) => s.skills.length > 0) ? (
-                                  <div className="grid sm:grid-cols-2 gap-4">
+                                  <div className="xa-skill-list">
                                     {remoteSources.flatMap((src) =>
                                       src.skills.map((item) => {
                                         const busy = installingUrl === item.download_url
                                         return (
                                           <div
                                             key={`${src.id}:${item.id}:${item.version}`}
-                                            className="xa-card rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs hover:shadow-md transition flex flex-col justify-between gap-3"
+                                            className="xa-skill-card"
                                           >
                                             <div>
                                               <div className="flex items-start justify-between gap-3">
@@ -2287,7 +2312,7 @@ export default function App() {
                                                     icon={item.icon}
                                                   />
                                                   <div className="min-w-0">
-                                                    <div className="font-bold text-slate-900 flex items-center gap-2">
+                                                    <div className="font-semibold text-slate-900 flex items-center gap-2">
                                                       <span className="truncate">{item.name}</span>
                                                       <span className="text-xs font-normal text-slate-400 shrink-0">
                                                         v{item.version}
@@ -2333,7 +2358,7 @@ export default function App() {
                                                   href={item.homepage}
                                                   target="_blank"
                                                   rel="noreferrer"
-                                                  className="text-xs text-slate-500 hover:text-indigo-600 font-medium"
+                                                  className="text-xs text-slate-500 hover:text-accent-600 font-medium"
                                                 >
                                                   详情 ↗
                                                 </a>
@@ -2345,12 +2370,7 @@ export default function App() {
                                               <button
                                                 onClick={() => installRemoteSkill(item)}
                                                 disabled={busy}
-                                                className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${item.has_update
-                                                  ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                                                  : item.installed
-                                                    ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                                  }`}
+                                                className={item.installed && !item.has_update ? 'xa-action secondary' : 'xa-action'}
                                               >
                                                 {busy
                                                   ? '安装中...'
@@ -2383,19 +2403,18 @@ export default function App() {
 
               {/* System Policy Tab */}
               {tab === 'system' && (
-                <div className="space-y-6">
+                <div className="xa-policy space-y-4">
                   <div>
-                    <h2 className="text-2xl font-bold text-slate-900">全局策略</h2>
-                    <p className="text-sm text-slate-500 mt-0.5">
+                    <p className="text-sm text-slate-500 mt-1">
                       配置独立语音引擎（xa-voice）、入站 HTTP 接口、全局静音时段（DND）并监控实时播报队列
                     </p>
                   </div>
 
                   {/* Independent xa-voice Engine Card */}
-                  <div className="xa-card rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm space-y-4">
+                  <div className="xa-card border bg-white space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h3 className="text-base font-bold text-slate-900">
+                        <h3 className="text-base font-semibold text-slate-900">
                           独立语音引擎（xa-voice · 多唤醒词 / 本地 ASR / 音色）
                         </h3>
                         <p className="text-xs text-slate-500 mt-0.5">
@@ -2414,7 +2433,7 @@ export default function App() {
                           className={`w-2 h-2 rounded-full ${!voiceEngineForm.enabled
                             ? 'bg-slate-400'
                             : voiceEngineSnap?.connected
-                              ? 'bg-emerald-500 animate-pulse'
+                              ? 'bg-emerald-500'
                               : 'bg-amber-500'
                             }`}
                         />
@@ -2433,7 +2452,7 @@ export default function App() {
                         onChange={(e) =>
                           setVoiceEngineForm({ ...voiceEngineForm, enabled: e.target.checked })
                         }
-                        className="w-4 h-4 accent-indigo-600"
+                        className="w-4 h-4 accent-accent-600"
                       />
                       启用 xa-voice 语音网关转发
                     </label>
@@ -2450,7 +2469,7 @@ export default function App() {
                             setVoiceEngineForm({ ...voiceEngineForm, url: e.target.value })
                           }
                           placeholder="ws://127.0.0.1:37900/ws"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 font-mono text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          className="w-full font-mono"
                         />
                       </div>
                       <div>
@@ -2464,7 +2483,7 @@ export default function App() {
                             setVoiceEngineForm({ ...voiceEngineForm, token: e.target.value })
                           }
                           placeholder="留空不鉴权"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          className="w-full"
                         />
                       </div>
                     </div>
@@ -2472,17 +2491,15 @@ export default function App() {
                     {/* Exclusive Wake-Word Mode Switcher: Custom vs Pre-trained */}
                     <div className="space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="text-xs font-bold text-slate-700">唤醒词模式</label>
-                        <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                        <label className="text-xs font-semibold text-slate-700">唤醒词模式</label>
+                        <div className="inline-flex rounded-md bg-slate-100 p-1">
                           <button
                             type="button"
                             onClick={() =>
                               setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'custom' })
                             }
-                            className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${voiceEngineForm.wake_mode === 'custom'
-                              ? 'bg-white text-indigo-700 shadow-xs'
-                              : 'text-slate-500 hover:text-slate-700'
-                              }`}
+                            aria-pressed={voiceEngineForm.wake_mode === 'custom'}
+                            className="xa-option"
                           >
                             自定义唤醒词
                           </button>
@@ -2491,10 +2508,8 @@ export default function App() {
                             onClick={() =>
                               setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'pretrained' })
                             }
-                            className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${(voiceEngineForm.wake_mode ?? 'pretrained') === 'pretrained'
-                              ? 'bg-white text-indigo-700 shadow-xs'
-                              : 'text-slate-500 hover:text-slate-700'
-                              }`}
+                            aria-pressed={(voiceEngineForm.wake_mode ?? 'pretrained') === 'pretrained'}
+                            className="xa-option"
                           >
                             预训练专词
                           </button>
@@ -2502,7 +2517,7 @@ export default function App() {
                       </div>
 
                       {voiceEngineForm.wake_mode === 'custom' ? (
-                        <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
+                        <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
                           <label className="block text-xs font-semibold text-slate-600">
                             全局自定义唤醒词（中/英文逗号分隔，如：豆包同学, 贾维斯）
                           </label>
@@ -2511,21 +2526,21 @@ export default function App() {
                             value={voiceGlobalWakeText}
                             onChange={(e) => setVoiceGlobalWakeText(e.target.value)}
                             placeholder="豆包同学"
-                            className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                            className="w-full"
                           />
                         </div>
                       ) : (
-                        <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
+                        <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
-                              <div className="text-xs font-bold text-slate-700">
+                              <div className="text-xs font-semibold text-slate-700">
                                 选择预训练专词模型（openWakeWord）
                               </div>
                               <div className="text-[11px] text-slate-500 mt-0.5">
                                 社区 `.onnx` 模型
                               </div>
                             </div>
-                            <span className="text-[11px] font-mono text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">
+                            <span className="text-[11px] font-mono text-accent-700 bg-accent-50 px-2 py-0.5 rounded-md">
                               已选 {(voiceEngineForm.oww_models ?? []).length} 个
                             </span>
                           </div>
@@ -2549,10 +2564,8 @@ export default function App() {
                                     const next = active ? cur.filter((x) => x !== m) : [...cur, m]
                                     setVoiceEngineForm({ ...voiceEngineForm, oww_models: next })
                                   }}
-                                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer flex items-center gap-1.5 ${active
-                                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                                    : 'bg-white text-slate-600 border-slate-200 hover:bg-indigo-50/60'
-                                    }`}
+                                  aria-pressed={active}
+                                  className="xa-option xa-filter"
                                 >
                                   <span>{active ? '✓' : '+'}</span>
                                   <span>{pretty}</span>
@@ -2576,7 +2589,7 @@ export default function App() {
                                   oww_threshold: Number(e.target.value),
                                 })
                               }
-                              className="flex-1 accent-indigo-600 cursor-pointer"
+                              className="flex-1 accent-accent-600 cursor-pointer"
                             />
                             <span className="text-[11px] text-slate-400 shrink-0">
                               越低越灵敏（推荐 0.40~0.55）
@@ -2587,14 +2600,14 @@ export default function App() {
                     </div>
 
                     {voiceEngineSnap?.last_error && voiceEngineForm.enabled && (
-                      <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200/70 rounded-xl px-3.5 py-2">
+                      <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200/70 rounded-md px-3.5 py-2">
                         连接提示：{voiceEngineSnap.last_error}
                       </div>
                     )}
 
                     {voiceEngineSnap && voiceEngineSnap.active_uplinks.length > 0 && (
-                      <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3 space-y-1.5">
-                        <div className="text-[11px] font-bold text-slate-500">
+                      <div className="rounded-md bg-slate-50 border border-slate-200/70 p-3 space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-500">
                           活跃音频上行流（{voiceEngineSnap.active_uplinks.length}）
                         </div>
                         {voiceEngineSnap.active_uplinks.map((u) => (
@@ -2605,7 +2618,7 @@ export default function App() {
                             <span>
                               {u.device_id} · {u.sample_rate}Hz {u.channels}ch {u.format}
                             </span>
-                            <span className="text-indigo-600 font-semibold">
+                            <span className="text-accent-600 font-semibold">
                               {u.frames_forwarded} frames
                             </span>
                           </div>
@@ -2614,10 +2627,10 @@ export default function App() {
                     )}
 
                     {/* ASR Engine Selector: Local Hotwords vs SenseVoice FP32 vs Remote OpenAI-compatible API */}
-                    <div className="space-y-3 pt-1 border-t border-slate-100">
+                    <div className="space-y-3 pt-4 border-t border-slate-100">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="text-xs font-bold text-slate-700">语音转文字引擎 (ASR)</label>
-                        <div className="inline-flex flex-wrap rounded-xl bg-slate-100 p-1 gap-0.5">
+                        <label className="text-xs font-semibold text-slate-700">语音转文字引擎 (ASR)</label>
+                        <div className="inline-flex flex-wrap rounded-md bg-slate-100 p-1 gap-0.5">
                           {(
                             [
                               { id: 'local_hotwords', label: '本地热词增强 (Zipformer-zh)' },
@@ -2631,10 +2644,8 @@ export default function App() {
                               onClick={() =>
                                 setVoiceEngineForm({ ...voiceEngineForm, asr_mode: opt.id })
                               }
-                              className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${(voiceEngineForm.asr_mode ?? 'local_hotwords') === opt.id
-                                ? 'bg-white text-indigo-700 shadow-xs'
-                                : 'text-slate-500 hover:text-slate-700'
-                                }`}
+                              aria-pressed={(voiceEngineForm.asr_mode ?? 'local_hotwords') === opt.id}
+                              className="xa-option"
                             >
                               {opt.label}
                             </button>
@@ -2643,7 +2654,7 @@ export default function App() {
                       </div>
 
                       {(voiceEngineForm.asr_mode ?? 'local_hotwords') === 'remote' ? (
-                        <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
+                        <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
                           <div className="text-[11px] text-slate-500">
                             兼容所有 OpenAI <code className="font-mono">/v1/audio/transcriptions</code> 接口（如 SiliconFlow、OpenAI Whisper、Groq 或自建 Faster-Whisper / FunASR 服务）；请求失败时自动回退本地 ASR。
                           </div>
@@ -2662,7 +2673,7 @@ export default function App() {
                                   })
                                 }
                                 placeholder="https://api.siliconflow.cn/v1/audio/transcriptions"
-                                className="w-full px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                                className="w-full font-mono"
                               />
                             </div>
                             <div>
@@ -2679,7 +2690,7 @@ export default function App() {
                                   })
                                 }
                                 placeholder="sk-..."
-                                className="w-full px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                                className="w-full font-mono"
                               />
                             </div>
                             <div>
@@ -2696,13 +2707,13 @@ export default function App() {
                                   })
                                 }
                                 placeholder="FunAudioLLM/SenseVoiceSmall"
-                                className="w-full px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                                className="w-full font-mono"
                               />
                             </div>
                           </div>
                         </div>
                       ) : (
-                        <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
+                        <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
                           <label className="block text-xs font-semibold text-slate-600">
                             额外 ASR 热词（逗号分隔；已启用技能的关键词会自动同步加权，无需重复填写）
                           </label>
@@ -2711,29 +2722,29 @@ export default function App() {
                             value={voiceExtraHotwordsText}
                             onChange={(e) => setVoiceExtraHotwordsText(e.target.value)}
                             placeholder="日程, 台式机, 播放, 哈基米"
-                            className="w-full px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                            className="w-full"
                           />
                         </div>
                       )}
                     </div>
 
-                    <div className="flex justify-end">
+                    <div className="xa-actions">
                       <button
                         onClick={saveVoiceEngine}
-                        className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition cursor-pointer"
+                        className="xa-action"
                       >
                         保存语音引擎配置
                       </button>
                     </div>
                   </div>
 
-                  <div className="xa-card rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm space-y-5">
+                  <div className="xa-card border bg-white space-y-4">
                     <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={dnd.enabled}
                         onChange={(e) => setDnd({ ...dnd, enabled: e.target.checked })}
-                        className="w-4 h-4 accent-indigo-600"
+                        className="w-4 h-4 accent-accent-600"
                       />
                       启用全局静音时段（主动提醒与非强制 Webhook 在窗口内自动静默）
                     </label>
@@ -2747,7 +2758,7 @@ export default function App() {
                           type="time"
                           value={dnd.start_time}
                           onChange={(e) => setDnd({ ...dnd, start_time: e.target.value })}
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          className="w-full"
                         />
                       </div>
                       <div>
@@ -2758,7 +2769,7 @@ export default function App() {
                           type="time"
                           value={dnd.end_time}
                           onChange={(e) => setDnd({ ...dnd, end_time: e.target.value })}
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          className="w-full"
                         />
                       </div>
                     </div>
@@ -2770,24 +2781,21 @@ export default function App() {
                         onChange={(e) =>
                           setDnd({ ...dnd, resume_music_after_interrupt: e.target.checked })
                         }
-                        className="w-4 h-4 accent-indigo-600"
+                        className="w-4 h-4 accent-accent-600"
                       />
                       高优先级语音插播结束后自动恢复音乐播放
                     </label>
 
-                    <button
-                      onClick={saveDnd}
-                      className="xa-btn-primary px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:opacity-95 text-white font-semibold text-sm shadow-md shadow-indigo-500/20 transition cursor-pointer"
-                    >
-                      保存全局策略
-                    </button>
+                    <div className="xa-actions">
+                      <button onClick={saveDnd} className="xa-action">保存全局策略</button>
+                    </div>
                   </div>
 
                   {/* Inbound HTTP API Card */}
-                  <div className="xa-card rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm space-y-4">
+                  <div className="xa-card border bg-white space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h3 className="text-base font-bold text-slate-900">
+                        <h3 className="text-base font-semibold text-slate-900">
                           HTTP 接口（外部推送播报 / 播放音频）
                         </h3>
                         <p className="text-xs text-slate-500 mt-0.5">
@@ -2817,7 +2825,7 @@ export default function App() {
                         type="checkbox"
                         checked={httpApi.enabled}
                         onChange={(e) => setHttpApi({ ...httpApi, enabled: e.target.checked })}
-                        className="w-4 h-4 accent-indigo-600"
+                        className="w-4 h-4 accent-accent-600"
                       />
                       启用入站 HTTP 推送接口
                     </label>
@@ -2833,12 +2841,12 @@ export default function App() {
                             value={httpApi.token}
                             onChange={(e) => setHttpApi({ ...httpApi, token: e.target.value })}
                             placeholder="留空免鉴权，或点击右侧随机生成"
-                            className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                            className="flex-1 min-w-0 font-mono"
                           />
                           <button
                             type="button"
                             onClick={generateHttpApiToken}
-                            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition cursor-pointer shrink-0"
+                            className="xa-action secondary shrink-0"
                           >
                             随机生成
                           </button>
@@ -2853,7 +2861,7 @@ export default function App() {
                           onChange={(e) =>
                             setHttpApi({ ...httpApi, default_device_id: e.target.value || null })
                           }
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          className="w-full"
                         >
                           <option value="">自动选择首个在线音箱</option>
                           {devices
@@ -2867,7 +2875,7 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="rounded-xl bg-slate-900 text-slate-100 p-3.5 space-y-2">
+                    <div className="rounded-md bg-slate-900 text-slate-100 p-3.5 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="text-[11px] font-semibold text-slate-400">
                           调用示例（兼容 /api/v1/push、/api/v1/speak、/api/v1/play_url）
@@ -2879,10 +2887,9 @@ export default function App() {
                               ? ` \\\n  -H "Authorization: Bearer ${httpApi.token.trim()}"`
                               : ''
                             const cmd = `curl -X POST ${window.location.origin}/api/v1/push \\\n  -H "Content-Type: application/json"${authLine} \\\n  -d '{"text":"门铃响了","force":false}'`
-                            navigator.clipboard?.writeText(cmd)
-                            showToast('success', '已复制 curl 调用命令')
+                            copyCommand(cmd, 'curl 调用命令')
                           }}
-                          className="text-[11px] px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 font-semibold transition cursor-pointer"
+                          className="xa-action secondary shrink-0"
                         >
                           复制 curl
                         </button>
@@ -2896,28 +2903,20 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={saveHttpApi}
-                        className="xa-btn-primary px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:opacity-95 text-white font-semibold text-sm shadow-md shadow-indigo-500/20 transition cursor-pointer"
-                      >
-                        保存 HTTP 接口配置
-                      </button>
-
                       <div className="flex flex-1 min-w-[240px] items-center gap-2">
                         <input
                           type="text"
                           value={httpPushTestText}
                           onChange={(e) => setHttpPushTestText(e.target.value)}
                           placeholder="输入测试文本（保存后可立即测试推送）"
-                          className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                          className="flex-1 min-w-0"
                         />
                         <label className="flex items-center gap-1 text-xs text-slate-600 shrink-0 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={httpPushTestForce}
                             onChange={(e) => setHttpPushTestForce(e.target.checked)}
-                            className="accent-indigo-600"
+                            className="accent-accent-600"
                           />
                           强插
                         </label>
@@ -2925,18 +2924,19 @@ export default function App() {
                           type="button"
                           disabled={httpPushTesting}
                           onClick={testHttpPush}
-                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer shrink-0"
+                          className="xa-action secondary shrink-0"
                         >
                           {httpPushTesting ? '发送中...' : '测试推送'}
                         </button>
                       </div>
+                      <button onClick={saveHttpApi} className="xa-action ml-auto">保存 HTTP 接口配置</button>
                     </div>
                   </div>
 
                   {queue && (
-                    <div className="xa-card rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm space-y-3">
+                    <div className="xa-card border bg-white space-y-4">
                       <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-bold text-slate-800">播报仲裁队列状态</h3>
+                        <h3 className="text-sm font-semibold text-slate-800">播报仲裁队列状态</h3>
                         <span
                           className={`text-xs px-3 py-1 rounded-full font-semibold ${queue.dnd_active_now
                             ? 'bg-amber-100 text-amber-800'
@@ -2953,7 +2953,7 @@ export default function App() {
                           {queue.devices.map((qd) => (
                             <div
                               key={qd.device_id}
-                              className="text-xs text-slate-700 flex justify-between items-center p-3 rounded-xl bg-slate-50 border border-slate-100"
+                              className="text-xs text-slate-700 flex justify-between items-center p-3 rounded-md bg-slate-50 border border-slate-100"
                             >
                               <span className="font-semibold">{qd.device_id}</span>
                               <span>
@@ -2973,27 +2973,22 @@ export default function App() {
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h2 className="text-2xl font-bold text-slate-900">日志与实时事件</h2>
-                      <p className="text-sm text-slate-500 mt-0.5">
+                      <p className="text-sm text-slate-500 mt-1">
                         按模块与级别筛选服务端日志（含云端轮询、播报与播放、技能子进程），或查看实时 SSE 事件流
                       </p>
                     </div>
-                    <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                    <div className="inline-flex rounded-md bg-slate-100 p-1">
                       <button
                         onClick={() => setActivityView('server_logs')}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${activityView === 'server_logs'
-                          ? 'bg-white text-indigo-600 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                          }`}
+                        aria-pressed={activityView === 'server_logs'}
+                        className="xa-option"
                       >
                         服务端日志
                       </button>
                       <button
                         onClick={() => setActivityView('events')}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${activityView === 'events'
-                          ? 'bg-white text-indigo-600 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                          }`}
+                        aria-pressed={activityView === 'events'}
+                        className="xa-option"
                       >
                         实时事件流 ({activities.length})
                       </button>
@@ -3003,7 +2998,7 @@ export default function App() {
                   {activityView === 'server_logs' ? (
                     <div className="space-y-3">
                       {/* Filter bar */}
-                      <div className="xa-card rounded-2xl bg-white border border-slate-200/70 p-4 space-y-3 shadow-sm">
+                      <div className="xa-card rounded-lg bg-white border border-slate-200/70 p-4 space-y-3 shadow-sm">
                         <div className="flex flex-wrap items-center gap-1.5">
                           {[
                             { id: 'all', label: '全部' },
@@ -3017,10 +3012,8 @@ export default function App() {
                             <button
                               key={cat.id}
                               onClick={() => setServerLogCategory(cat.id)}
-                              className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${serverLogCategory === cat.id
-                                ? 'bg-indigo-600 text-white shadow-xs'
-                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                }`}
+                              aria-pressed={serverLogCategory === cat.id}
+                              className="xa-option xa-filter"
                             >
                               {cat.label}
                             </button>
@@ -3031,7 +3024,7 @@ export default function App() {
                           <select
                             value={serverLogLevel}
                             onChange={(e) => setServerLogLevel(e.target.value)}
-                            className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700"
+                            className="min-w-0"
                           >
                             <option value="DEBUG">DEBUG 及以上（含云端轮询）</option>
                             <option value="INFO">INFO 及以上</option>
@@ -3043,27 +3036,25 @@ export default function App() {
                             value={serverLogQuery}
                             onChange={(e) => setServerLogQuery(e.target.value)}
                             placeholder="关键词筛选（设备 ID、技能名、URL、关键词...）"
-                            className="flex-1 min-w-[200px] rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-indigo-400"
+                            className="flex-1 min-w-[200px]"
                           />
                           <button
                             onClick={() => setServerLogsAutoRefresh((v) => !v)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition ${serverLogsAutoRefresh
-                              ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                              }`}
+                            aria-pressed={serverLogsAutoRefresh}
+                            className="xa-action secondary xa-toggle"
                           >
                             {serverLogsAutoRefresh ? '● 自动刷新' : '○ 已暂停'}
                           </button>
                           <button
                             onClick={fetchServerLogs}
                             disabled={loadingServerLogs}
-                            className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                            className="xa-action secondary"
                           >
                             ↻ 刷新
                           </button>
                           <button
                             onClick={clearServerLogs}
-                            className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold cursor-pointer"
+                            className="xa-action danger"
                           >
                             清空
                           </button>
@@ -3071,7 +3062,7 @@ export default function App() {
                       </div>
 
                       {/* Log console */}
-                      <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed space-y-1 max-h-[65vh] overflow-y-auto">
+                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed space-y-1 max-h-[65vh] overflow-y-auto">
                         {serverLogs.length === 0 ? (
                           <div className="text-slate-500 text-center py-12">
                             当前筛选条件下暂无服务端日志（可尝试切换分类为「全部」或级别为「DEBUG 及以上」）。
@@ -3097,7 +3088,7 @@ export default function App() {
                                 >
                                   {entry.level}
                                 </span>
-                                <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-indigo-300 select-none">
+                                <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-accent-300 select-none">
                                   {entry.category}
                                 </span>
                                 <span className="text-slate-400 shrink-0 hidden sm:inline">
@@ -3115,13 +3106,13 @@ export default function App() {
                       <div className="flex justify-end">
                         <button
                           onClick={() => setActivities([])}
-                          className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-sm transition cursor-pointer"
+                          className="xa-action danger"
                         >
                           清空记录
                         </button>
                       </div>
                       {activities.length === 0 ? (
-                        <div className="rounded-2xl border-2 border-dashed border-slate-200 bg-white/70 p-12 text-center text-sm text-slate-500">
+                        <div className="rounded-lg border-2 border-dashed border-slate-200 bg-white/70 p-12 text-center text-sm text-slate-500">
                           已连接实时事件流，等待小爱音箱上报语音指令、技能播报或状态变更...
                         </div>
                       ) : (
@@ -3135,7 +3126,7 @@ export default function App() {
                             return (
                               <div
                                 key={a.id}
-                                className={`xa-card xa-fade-in rounded-2xl bg-white border border-slate-200/70 border-l-4 ${style.border} px-4 sm:px-5 py-3.5 shadow-sm hover:shadow-md transition-all duration-200 flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-3.5`}
+                                className={`xa-card xa-fade-in rounded-lg bg-white border border-slate-200/70 border-l-4 ${style.border} px-4 sm:px-5 py-3.5 shadow-sm hover:border-slate-300 transition-all duration-200 flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-3.5`}
                               >
                                 <span
                                   className={`text-[11px] px-2.5 py-1 rounded-full font-semibold shrink-0 ${style.badge}`}
@@ -3165,7 +3156,7 @@ export default function App() {
             onMouseDown={startPanelDrag}
             onDoubleClick={() => setPanelPct(40)}
             title="拖拽调整侧栏宽度（双击恢复 40%）"
-            className={`hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center group transition-colors ${isDraggingPanel ? 'bg-indigo-500' : 'bg-slate-200/70 hover:bg-indigo-400'
+            className={`hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center group transition-colors ${isDraggingPanel ? 'bg-accent-500' : 'bg-slate-200/70 hover:bg-accent-400'
               }`}
           >
             <span className="w-0.5 h-8 rounded-full bg-slate-400/70 group-hover:bg-white" />
@@ -3181,37 +3172,27 @@ export default function App() {
         >
           {drawerSkill && (
             <>
-              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50/90 shrink-0">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <SkillIcon
-                    id={drawerSkill.id}
-                    name={drawerSkill.name}
-                    icon={drawerSkill.icon}
-                    size="sm"
-                  />
-                  <div className="truncate">
-                    <h3 className="font-bold text-sm text-slate-900 truncate">{drawerSkill.name}</h3>
-                    <p className="text-[11px] text-slate-500 hidden sm:block">
-                      拖拽左边缘可调宽 ({Math.round(panelPct)}%)
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+              <div className="xa-toolbar xa-skill-toolbar">
+                <h3 className="xa-toolbar-title min-w-0" title={`拖拽左边缘可调宽 (${Math.round(panelPct)}%)`}>
+                  <SkillIcon id={drawerSkill.id} name={drawerSkill.name} icon={drawerSkill.icon} size="sm" />
+                  <span className="truncate">{drawerSkill.name}</span>
+                </h3>
+              <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     onClick={() => setDrawerKey((k) => k + 1)}
-                    className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-600 transition cursor-pointer"
+                    className="xa-action secondary"
                   >
                     刷新
                   </button>
                   <button
                     onClick={() => setDrawerSkill(null)}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white transition cursor-pointer"
+                    className="xa-action secondary"
                   >
-                    收起 ✕
+                    收起
                   </button>
                 </div>
               </div>
-              <iframe
+              <SkillFrame
                 ref={iframeRef}
                 key={`${drawerSkill.id}-${drawerKey}`}
                 src={drawerSkill.ui_mount!}
@@ -3228,7 +3209,7 @@ export default function App() {
                     '*',
                   )
                 }}
-                className={`flex-1 w-full border-0 bg-[#f6f8fc] ${isDraggingPanel ? 'pointer-events-none' : ''}`}
+                className={`flex-1 w-full border-0 xa-skill-frame ${isDraggingPanel ? 'pointer-events-none' : ''}`}
               />
             </>
           )}
@@ -3248,14 +3229,16 @@ export default function App() {
             <button
               key={item.key}
               onClick={() => navigate(item.key)}
-              className={`py-2 px-1 rounded-xl text-xs font-semibold transition flex flex-col items-center justify-center gap-0.5 cursor-pointer ${active
-                ? 'xa-nav-active bg-indigo-600 text-white shadow-sm'
+              aria-current={active ? 'page' : undefined}
+              className={`py-2 px-1 rounded-md text-xs font-semibold transition flex flex-col items-center justify-center gap-0.5 cursor-pointer ${active
+                ? 'xa-nav-active'
                 : 'text-slate-600'
                 }`}
             >
+              <NavIcon name={item.key} />
               <span>{item.label}</span>
               {item.count !== undefined && (
-                <span className={`text-[10px] ${active ? 'text-white/80' : 'text-slate-400'}`}>
+                <span className={`text-[10px] ${active ? 'text-slate-600' : 'text-slate-400'}`}>
                   {item.count}
                 </span>
               )}
@@ -3279,54 +3262,43 @@ export default function App() {
           setShowAddModal(false)
         }
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="xa-modal-pop w-full max-w-xl max-h-[90vh] flex flex-col rounded-3xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-3 shrink-0">
+          <Modal size="device" onDismiss={closeAddModal} onHostChange={setDialogHost}>
+              <div className="xa-dialog-header">
                 <div>
-                  <h3 className="font-bold text-base text-slate-900">添加音箱</h3>
+                  <h3 id="title-device" className="font-semibold text-base text-slate-900">添加音箱</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     选择云端或本地方式将小爱音箱接入 xa-companion
                   </p>
                 </div>
-                <button
-                  onClick={closeAddModal}
-                  className="text-slate-400 hover:text-slate-600 text-sm font-bold cursor-pointer px-1.5"
-                >
-                  ✕
-                </button>
               </div>
 
-              <div className="px-6 pt-4 shrink-0">
-                <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl">
+              <div className="xa-dialog-tabs">
+                <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-md">
                   <button
                     onClick={() => setAddModalTab('cloud')}
-                    className={`py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${addModalTab === 'cloud'
-                      ? 'bg-white text-indigo-700 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                      }`}
+                    aria-pressed={addModalTab === 'cloud'}
+                    className="xa-option"
                   >
                     云端添加
                   </button>
                   <button
                     onClick={() => setAddModalTab('local')}
-                    className={`py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${addModalTab === 'local'
-                      ? 'bg-white text-indigo-700 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                      }`}
+                    aria-pressed={addModalTab === 'local'}
+                    className="xa-option"
                   >
                     本地添加
                   </button>
                 </div>
               </div>
 
-              <div className="p-6 overflow-y-auto flex-1 space-y-4">
+              <div className="xa-dialog-body space-y-4">
                 {addModalTab === 'cloud' ? (
                   <>
                     {/* Primary area: bound Xiaomi accounts list & QR bind */}
-                    <div className="rounded-2xl border border-slate-200/80 bg-white p-4 space-y-3">
+                    <div className="rounded-lg border border-slate-200/80 bg-white p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold text-slate-800">已绑定小米账号</span>
+                          <span className="text-xs font-semibold text-slate-800">已绑定小米账号</span>
                           <span
                             className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${cloudAccounts.length > 0
                               ? 'bg-emerald-100 text-emerald-700'
@@ -3341,7 +3313,7 @@ export default function App() {
                         <button
                           onClick={startXiaomiQrLogin}
                           disabled={startingQr}
-                          className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold shadow-xs transition cursor-pointer"
+                          className="xa-action"
                         >
                           {startingQr
                             ? '获取二维码中...'
@@ -3361,7 +3333,7 @@ export default function App() {
                             return (
                               <div
                                 key={acct.user_id}
-                                className="rounded-xl border border-slate-200/70 bg-slate-50/70 px-3.5 py-2.5 space-y-1.5"
+                                className="rounded-md border border-slate-200/70 bg-slate-50/70 px-3.5 py-2.5 space-y-1.5"
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="min-w-0">
@@ -3377,13 +3349,13 @@ export default function App() {
                                     <button
                                       onClick={() => syncXiaomiCloud(acct.user_id)}
                                       disabled={isSyncing}
-                                      className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 text-[11px] font-semibold transition cursor-pointer"
+                                      className="xa-action secondary"
                                     >
                                       {isSyncing ? '同步中...' : '↻ 同步'}
                                     </button>
                                     <button
                                       onClick={() => unbindXiaomiCloud(acct.user_id)}
-                                      className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-semibold transition cursor-pointer"
+                                      className="xa-action danger"
                                     >
                                       解绑
                                     </button>
@@ -3400,15 +3372,15 @@ export default function App() {
                         </div>
                       ) : (
                         !qrSession && (
-                          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-500">
+                          <div className="rounded-md border border-dashed border-slate-200 bg-slate-50/60 px-4 py-5 text-center text-xs text-slate-500">
                             暂未绑定小米账号，点击右上角「扫码绑定小米账号」即可同步账号下的小爱音箱。
                           </div>
                         )
                       )}
 
                       {qrSession && (
-                        <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-4 flex flex-col sm:flex-row items-center gap-4">
-                          <div className="bg-white p-2 rounded-2xl border border-slate-200 shadow-xs shrink-0">
+                        <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-4 flex flex-col sm:flex-row items-center gap-4">
+                          <div className="bg-white p-2 rounded-lg border border-slate-200 shadow-xs shrink-0">
                             <img
                               src={qrSession.qr_url}
                               alt="小米账号登录二维码"
@@ -3417,13 +3389,13 @@ export default function App() {
                             />
                           </div>
                           <div className="space-y-2 text-center sm:text-left">
-                            <div className="text-sm font-bold text-slate-800">使用小米手机扫码授权</div>
+                            <div className="text-sm font-semibold text-slate-800">使用小米手机扫码授权</div>
                             <p className="text-xs text-slate-600 leading-relaxed">{qrStatusText}</p>
                             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
                               <button
                                 onClick={startXiaomiQrLogin}
                                 disabled={startingQr}
-                                className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+                                className="xa-action secondary"
                               >
                                 刷新二维码
                               </button>
@@ -3433,7 +3405,7 @@ export default function App() {
                                   setQrSession(null)
                                   setQrStatusText('')
                                 }}
-                                className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-500 cursor-pointer"
+                                className="xa-action secondary"
                               >
                                 取消
                               </button>
@@ -3444,10 +3416,10 @@ export default function App() {
                     </div>
 
                     {/* Cloud Mode Explanation */}
-                    <div className="rounded-2xl border border-indigo-100 bg-indigo-50/50 px-4 py-3.5 space-y-1.5">
+                    <div className="rounded-lg border border-accent-100 bg-accent-50/50 px-4 py-3.5 space-y-1.5">
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-indigo-950">云端添加说明</span>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-semibold">
+                        <span className="text-xs font-semibold text-accent-950">云端添加说明</span>
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-semibold">
                           免 SSH · 绑定小米账号
                         </span>
                       </div>
@@ -3464,10 +3436,10 @@ export default function App() {
                         (d) => d.mode === 'enhanced_reverse' && d.online,
                       )
                       return (
-                        <div className="rounded-2xl border border-sky-200/80 bg-gradient-to-r from-sky-50/90 to-indigo-50/60 p-4 space-y-3">
+                        <div className="rounded-lg border border-sky-200/80 bg-slate-50 p-4 space-y-3">
                           <div className="flex items-center gap-2">
                             <span className="w-2.5 h-2.5 rounded-full bg-sky-500 animate-ping" />
-                            <span className="text-xs font-bold text-slate-800">
+                            <span className="text-xs font-semibold text-slate-800">
                               正在等待音箱接入...
                             </span>
                           </div>
@@ -3477,7 +3449,7 @@ export default function App() {
                               {onlineReverseDevices.map((d) => (
                                 <div
                                   key={d.device_id}
-                                  className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white border border-emerald-200/80 shadow-xs"
+                                  className="flex items-center justify-between gap-3 p-3 rounded-md bg-white border border-emerald-200/80 shadow-xs"
                                 >
                                   <div className="min-w-0">
                                     <div className="font-semibold text-xs text-slate-900 flex items-center gap-1.5 flex-wrap">
@@ -3500,7 +3472,7 @@ export default function App() {
                               ))}
                             </div>
                           ) : (
-                            <div className="rounded-xl bg-white/80 border border-sky-100/80 px-3.5 py-3 text-xs text-slate-500">
+                            <div className="rounded-md bg-white/80 border border-sky-100/80 px-3.5 py-3 text-xs text-slate-500">
                               在下方复制命令并在音箱 SSH 中执行，完成后音箱将自动接入并出现在设备列表中。
                             </div>
                           )}
@@ -3509,9 +3481,9 @@ export default function App() {
                     })()}
 
                     {/* Local Mode Explanation + Flash Tutorial Link */}
-                    <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 px-4 py-3.5 space-y-1.5">
+                    <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-4 py-3.5 space-y-1.5">
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-slate-800">本地添加说明</span>
+                        <span className="text-xs font-semibold text-slate-800">本地添加说明</span>
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 font-semibold">
                           需 SSH · 反向回连 / 局域网直连
                         </span>
@@ -3522,7 +3494,7 @@ export default function App() {
                           href="https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md"
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-indigo-600 hover:text-indigo-700 font-semibold underline underline-offset-2"
+                          className="text-accent-600 hover:text-accent-700 font-semibold underline underline-offset-2"
                         >
                           刷机与开启 SSH 教程 ↗
                         </a>
@@ -3540,7 +3512,7 @@ export default function App() {
                             onClick={migrateOnlineAgentsServerUrl}
                             disabled={migratingServerUrl || isLocalhost}
                             title="服务从 IP 切换为域名或更换地址后，一键推送新地址到所有在线音箱并自动重连"
-                            className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 disabled:opacity-45 text-indigo-700 text-[11px] font-semibold cursor-pointer transition"
+                            className="xa-action secondary"
                           >
                             {migratingServerUrl ? '推送中...' : '⇄ 推送新地址到在线音箱'}
                           </button>
@@ -3550,7 +3522,7 @@ export default function App() {
                         value={agentServerUrl}
                         onChange={(e) => setAgentServerUrl(e.target.value)}
                         placeholder="如 http://192.168.1.10:37890 或 https://xa.example.com"
-                        className="w-full px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                        className="w-full font-mono"
                       />
                       {isLocalhost && (
                         <p className="text-[11px] text-amber-600">
@@ -3567,19 +3539,19 @@ export default function App() {
                         <div className="flex items-center gap-1.5">
                           <button
                             onClick={() => copyCommand(wgetCmd, 'wget 安装命令')}
-                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-semibold cursor-pointer transition"
+                            className="xa-action secondary"
                           >
                             复制 wget 版
                           </button>
                           <button
                             onClick={() => copyCommand(curlCmd, '安装命令')}
-                            className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold cursor-pointer transition"
+                            className="xa-action"
                           >
                             复制命令
                           </button>
                         </div>
                       </div>
-                      <pre className="p-3.5 rounded-2xl bg-slate-900 text-emerald-300 text-xs font-mono whitespace-pre-wrap break-all select-all leading-relaxed">
+                      <pre className="p-3.5 rounded-lg bg-slate-900 text-emerald-300 text-xs font-mono whitespace-pre-wrap break-all select-all leading-relaxed">
                         {curlCmd}
                       </pre>
                       <p className="text-[11px] text-slate-500">
@@ -3590,49 +3562,43 @@ export default function App() {
                 )}
               </div>
 
-              <div className="px-6 py-4 border-t border-slate-100 flex justify-end gap-2.5 bg-slate-50/70 shrink-0">
+              <div className="xa-dialog-footer">
                 <button
                   onClick={closeAddModal}
-                  className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-sm font-semibold cursor-pointer"
+                  className="xa-action secondary"
                 >
                   关闭
                 </button>
               </div>
-            </div>
-          </div>
+          </Modal>
         )
       })()}
 
       {/* Skill Config & Editable Triggers Modal */}
       {editingSkill && (
-        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="xa-modal-pop w-full max-w-3xl max-h-[90vh] flex flex-col rounded-3xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-3 bg-slate-50/70">
+        <Modal size="config" onDismiss={() => setEditingSkill(null)} onHostChange={setDialogHost}>
+            <div className="xa-dialog-header">
               <div>
-                <h3 className="font-bold text-base text-slate-900">
+                <h3 id="title-config" className="font-semibold text-base text-slate-900">
                   配置与触发词：{editingSkill.name}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">{editingSkill.description}</p>
               </div>
               {(editingSkill.config_schema || !editingSkill.ui_mount) && (
-                <div className="flex rounded-xl bg-slate-200/70 p-1 text-xs shrink-0">
+                <div className="flex rounded-md bg-slate-200/70 p-1 text-xs shrink-0">
                   <button
                     type="button"
                     onClick={() => switchConfigMode('form')}
-                    className={`px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer ${configMode === 'form'
-                      ? 'bg-white text-indigo-700 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                      }`}
+                    aria-pressed={configMode === 'form'}
+                    className="xa-option"
                   >
                     可视化表单
                   </button>
                   <button
                     type="button"
                     onClick={() => switchConfigMode('json')}
-                    className={`px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer ${configMode === 'json'
-                      ? 'bg-white text-indigo-700 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                      }`}
+                    aria-pressed={configMode === 'json'}
+                    className="xa-option"
                   >
                     高级 JSON
                   </button>
@@ -3640,13 +3606,13 @@ export default function App() {
               )}
             </div>
 
-            <div className="px-6 py-5 overflow-y-auto flex-1 space-y-5">
+            <div className="xa-dialog-body space-y-5">
               {/* Editable Voice Trigger Rules Card */}
-              <div className="rounded-2xl bg-indigo-50/60 border border-indigo-100 p-4 space-y-3">
+              <div className="rounded-lg bg-accent-50/60 border border-accent-100 p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <div>
-                    <div className="text-sm font-bold text-indigo-950">自定义语音触发规则</div>
-                    <div className="text-xs text-indigo-700/80">
+                    <div className="text-sm font-semibold text-accent-950">自定义语音触发规则</div>
+                    <div className="text-xs text-accent-700">
                       可自由增删监听关键词与正则，保存后立即热生效并持久化
                     </div>
                   </div>
@@ -3654,7 +3620,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={resetSkillTriggers}
-                      className="px-3 py-1 rounded-lg bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold cursor-pointer"
+                      className="xa-action secondary"
                     >
                       恢复默认
                     </button>
@@ -3670,7 +3636,7 @@ export default function App() {
                       type="number"
                       value={triggerPriority}
                       onChange={(e) => setTriggerPriority(Number(e.target.value))}
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-indigo-200/80 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                      className="w-full"
                     />
                   </div>
                   <div>
@@ -3682,7 +3648,7 @@ export default function App() {
                       value={triggerKeywordsText}
                       onChange={(e) => setTriggerKeywordsText(e.target.value)}
                       placeholder="例如：播放歌曲, 下一首, 切歌"
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-indigo-200/80 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                      className="w-full"
                     />
                   </div>
                 </div>
@@ -3692,7 +3658,7 @@ export default function App() {
                     {parsedPreviewKeywords.map((kw, i) => (
                       <span
                         key={`${kw}-${i}`}
-                        className="text-[11px] px-2.5 py-0.5 rounded-full bg-white text-indigo-700 border border-indigo-200/70 font-medium"
+                        className="text-[11px] px-2.5 py-0.5 rounded-full bg-white text-accent-700 border border-accent-200/70 font-medium"
                       >
                         {kw}
                       </span>
@@ -3709,7 +3675,7 @@ export default function App() {
                     onChange={(e) => setTriggerRegexText(e.target.value)}
                     rows={2}
                     placeholder="^(请)?(帮我)?(播放)(.+)$"
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-indigo-200/80 font-mono text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                    className="w-full font-mono"
                   />
                 </div>
 
@@ -3722,16 +3688,16 @@ export default function App() {
                     value={triggerWakeWordsText}
                     onChange={(e) => setTriggerWakeWordsText(e.target.value)}
                     placeholder="例如：豆包同学, 点歌助手"
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-indigo-200/80 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                    className="w-full"
                   />
                 </div>
               </div>
 
               {/* Skill Business Config (hidden when migrated to standalone panel) */}
               {!editingSkill.config_schema && editingSkill.ui_mount ? (
-                <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div className="text-xs font-bold text-slate-700">
+                    <div className="text-xs font-semibold text-slate-700">
                       功能与参数配置已整合至独立展示面板
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
@@ -3746,7 +3712,7 @@ export default function App() {
                         setEditingSkill(null)
                         navigate(`panel:${sid}`)
                       }}
-                      className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition cursor-pointer shrink-0"
+                      className="xa-action secondary shrink-0"
                     >
                       打开「{editingSkill.name}」面板 →
                     </button>
@@ -3767,27 +3733,27 @@ export default function App() {
                   value={configText}
                   onChange={(e) => setConfigText(e.target.value)}
                   rows={14}
-                  className="w-full p-3.5 rounded-2xl bg-slate-50 border border-slate-200 font-mono text-xs text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                  className="w-full font-mono"
                 />
               )}
             </div>
 
-            <div className="px-6 py-4 border-t border-slate-100 flex justify-end gap-2.5 bg-slate-50/70">
+            <div className="xa-dialog-footer">
               <button
                 onClick={() => setEditingSkill(null)}
-                className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-sm font-semibold cursor-pointer"
+                className="xa-action secondary"
               >
                 取消
               </button>
               <button
                 onClick={saveSkillConfig}
-                className="px-5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:opacity-95 text-white font-semibold text-sm shadow-md shadow-indigo-500/20 cursor-pointer"
+                disabled={savingConfig}
+                className="xa-action"
               >
-                保存并热生效
+                {savingConfig ? '保存中…' : '保存并热生效'}
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Add Custom Skill Modal (Single-page 3-section layout) */}
@@ -3802,38 +3768,31 @@ export default function App() {
 
         const dockerMountSnippet = `-v ./my-skills:./data/custom-skills`
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="xa-modal-pop w-full max-w-2xl max-h-[90vh] flex flex-col rounded-3xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-3 shrink-0">
+          <Modal size="install" onDismiss={() => setShowAddSkillModal(false)} onHostChange={setDialogHost}>
+              <div className="xa-dialog-header">
                 <div>
-                  <h3 className="font-bold text-base text-slate-900">添加自定义技能</h3>
+                  <h3 id="title-install" className="font-semibold text-base text-slate-900">添加自定义技能</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     推荐使用独立可执行二进制（Go / Rust），支持 AI 辅助生成、目录挂载与 .zip 热安装
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowAddSkillModal(false)}
-                  className="text-slate-400 hover:text-slate-600 text-sm font-bold cursor-pointer px-1.5"
-                >
-                  ✕
-                </button>
               </div>
 
-              <div className="p-6 overflow-y-auto flex-1 space-y-5">
+              <div className="xa-dialog-body space-y-5">
                 {/* Section 1: 技能开发简介 + 完整指南外链 */}
-                <section className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
+                <section className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[11px] font-bold flex items-center justify-center">
+                      <span className="w-5 h-5 rounded-full bg-accent-600 text-white text-[11px] font-semibold flex items-center justify-center">
                         1
                       </span>
-                      <h4 className="text-xs font-bold text-slate-900">技能开发简介</h4>
+                      <h4 className="text-xs font-semibold text-slate-900">技能开发简介</h4>
                     </div>
                     <a
                       href="/skill-dev-guide.html"
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold shadow-xs transition"
+                      className="xa-action inline-flex items-center"
                     >
                       查看完整开发指南 ↗
                     </a>
@@ -3844,54 +3803,54 @@ export default function App() {
                 </section>
 
                 {/* Section 2: AI Prompt 示例 */}
-                <section className="rounded-2xl border border-violet-200/80 bg-gradient-to-br from-violet-50/70 via-indigo-50/50 to-sky-50/60 p-4 space-y-3">
+                <section className="rounded-lg border border-violet-200/80 bg-slate-50 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-violet-600 text-white text-[11px] font-bold flex items-center justify-center">
+                      <span className="w-5 h-5 rounded-full bg-violet-600 text-white text-[11px] font-semibold flex items-center justify-center">
                         2
                       </span>
-                      <h4 className="text-xs font-bold text-slate-900">使用 AI Prompt 快速开发</h4>
+                      <h4 className="text-xs font-semibold text-slate-900">使用 AI Prompt 快速开发</h4>
                       <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-semibold">
                         Cursor / Claude Code / Codex
                       </span>
                     </div>
                     <button
                       onClick={() => copyCommand(aiPrompt, 'AI Prompt 示例')}
-                      className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-semibold shadow-xs cursor-pointer transition"
+                      className="xa-action"
                     >
                       复制 Prompt
                     </button>
                   </div>
 
-                  <pre className="p-3.5 rounded-xl bg-slate-900 text-violet-200 text-[11px] font-mono whitespace-pre-wrap leading-relaxed select-all">
+                  <pre className="p-3.5 rounded-md bg-slate-900 text-violet-200 text-[11px] font-mono whitespace-pre-wrap leading-relaxed select-all">
                     {aiPrompt}
                   </pre>
                 </section>
 
                 {/* Section 3: 挂载说明与上传按钮 */}
-                <section className="rounded-2xl border border-slate-200/80 bg-white p-4 space-y-3.5">
+                <section className="rounded-lg border border-slate-200/80 bg-white p-4 space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-bold flex items-center justify-center">
+                      <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] font-semibold flex items-center justify-center">
                         3
                       </span>
-                      <h4 className="text-xs font-bold text-slate-900">目录挂载与上传安装</h4>
+                      <h4 className="text-xs font-semibold text-slate-900">目录挂载与上传安装</h4>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
                         onClick={rescanMountedSkills}
                         disabled={rescanningSkills}
-                        className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-semibold cursor-pointer transition"
+                        className="xa-action secondary"
                       >
                         {rescanningSkills ? '扫描中...' : '↻ 重新扫描目录'}
                       </button>
-                      <label className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-xs cursor-pointer transition">
+                      <label className="xa-action">
                         {uploadingSkillZip ? '上传安装中...' : '上传 .zip 技能包'}
                         <input
                           type="file"
                           accept=".zip"
                           disabled={uploadingSkillZip}
-                          className="hidden"
+                          className="sr-only"
                           onChange={async (e) => {
                             const f = e.target.files?.[0]
                             if (f) await uploadSkillZip(f)
@@ -3903,14 +3862,14 @@ export default function App() {
                   </div>
 
                   <div className="space-y-2 text-xs text-slate-600">
-                    <div className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+                    <div className="flex items-center justify-between gap-2 rounded-md bg-slate-50 border border-slate-200 px-3 py-2">
                       <div className="min-w-0">
                         <span className="text-[11px] text-slate-400 mr-2">自定义技能目录</span>
                         <code className="text-xs font-mono text-slate-800 break-all">{customDir}</code>
                       </div>
                       <button
                         onClick={() => copyCommand(customDir, '自定义技能目录路径')}
-                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-600 text-[11px] font-semibold cursor-pointer shrink-0"
+                        className="xa-action secondary shrink-0"
                       >
                         复制
                       </button>
@@ -3924,27 +3883,25 @@ export default function App() {
                 </section>
               </div>
 
-              <div className="px-6 py-4 border-t border-slate-100 flex justify-end bg-slate-50/70 shrink-0">
+              <div className="xa-dialog-footer">
                 <button
                   onClick={() => setShowAddSkillModal(false)}
-                  className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-sm font-semibold cursor-pointer"
+                  className="xa-action secondary"
                 >
                   关闭
                 </button>
               </div>
-            </div>
-          </div>
+          </Modal>
         )
       })()}
 
       {/* Live Skill Logs Modal */}
       {logModalSkill && (
-        <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="xa-modal-pop w-full max-w-4xl max-h-[88vh] flex flex-col rounded-3xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <Modal size="logs" onDismiss={() => setLogModalSkill(null)} onHostChange={setDialogHost}>
+            <div className="xa-dialog-header">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h3 className="font-bold text-base text-slate-900 truncate">
+                  <h3 id="title-logs" className="font-semibold text-base text-slate-900 truncate">
                     技能日志：{logModalSkill.name}
                   </h3>
                   <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700">
@@ -3955,27 +3912,26 @@ export default function App() {
                   实时捕获该技能子进程的 stdout / stderr 与生命周期事件（保留最近 500 行）
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+            </div>
+            <div className="xa-log-actions">
                 <button
                   onClick={() => setSkillLogsAutoRefresh((v) => !v)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition ${skillLogsAutoRefresh
-                    ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
+                  aria-pressed={skillLogsAutoRefresh}
+                  className="xa-action secondary xa-toggle"
                 >
                   {skillLogsAutoRefresh ? '● 自动刷新中' : '○ 已暂停刷新'}
                 </button>
                 <button
                   onClick={() => fetchSkillLogs(logModalSkill.id)}
                   disabled={loadingSkillLogs}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                  className="xa-action secondary"
                 >
                   ↻ 刷新
                 </button>
                 <button
                   onClick={() => restartSkill(logModalSkill)}
                   disabled={restartingSkillId === logModalSkill.id}
-                  className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold cursor-pointer"
+                  className="xa-action secondary"
                 >
                   {restartingSkillId === logModalSkill.id ? '重启中...' : '重启技能'}
                 </button>
@@ -3991,34 +3947,25 @@ export default function App() {
                       '技能日志',
                     )
                   }
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                  className="xa-action secondary"
                 >
                   复制
                 </button>
                 <button
                   onClick={() => clearSkillLogs(logModalSkill.id)}
-                  className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold cursor-pointer"
+                  className="xa-action danger"
                 >
                   清空
                 </button>
-                <button
-                  onClick={() => setLogModalSkill(null)}
-                  className="text-slate-400 hover:text-slate-600 text-sm font-bold cursor-pointer px-1.5"
-                >
-                  ✕
-                </button>
-              </div>
             </div>
 
-            <div className="px-6 py-2.5 border-b border-slate-100 bg-white flex flex-wrap items-center gap-2 shrink-0">
+            <div className="px-4 py-2.5 border-b border-slate-100 bg-white flex flex-wrap items-center gap-2 shrink-0">
               {(['all', 'stdout', 'stderr', 'system'] as const).map((st) => (
                 <button
                   key={st}
                   onClick={() => setSkillLogStream(st)}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition ${skillLogStream === st
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
+                  aria-pressed={skillLogStream === st}
+                  className="xa-option xa-filter"
                 >
                   {st === 'all' ? '全部' : st}
                 </button>
@@ -4028,11 +3975,11 @@ export default function App() {
                 value={skillLogQuery}
                 onChange={(e) => setSkillLogQuery(e.target.value)}
                 placeholder="筛选技能日志关键词..."
-                className="flex-1 min-w-[160px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-800 focus:outline-none focus:border-indigo-400"
+                className="flex-1 min-w-[160px]"
               />
             </div>
 
-            <div className="p-4 bg-slate-950 flex-1 overflow-y-auto font-mono text-xs leading-relaxed space-y-1 min-h-[340px]">
+            <div className="p-4 bg-slate-950 flex-1 overflow-y-auto font-mono text-xs leading-relaxed space-y-1 min-h-0">
               {(() => {
                 const q = skillLogQuery.trim().toLowerCase()
                 const filtered = skillLogs.filter((e) => {
@@ -4071,8 +4018,10 @@ export default function App() {
                 })
               })()}
             </div>
-          </div>
-        </div>
+            <div className="xa-dialog-footer">
+              <button className="xa-action secondary" onClick={() => setLogModalSkill(null)}>关闭</button>
+            </div>
+        </Modal>
       )}
     </div>
   )

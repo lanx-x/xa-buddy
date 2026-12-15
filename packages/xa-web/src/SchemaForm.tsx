@@ -47,7 +47,7 @@ export default function SchemaForm({ schema, value, onChange, devices }: Props) 
 
   if (entries.length === 0) {
     return (
-      <div className="text-sm text-slate-500 py-4 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
+      <div className="text-sm text-slate-500 py-4 text-center bg-slate-50 rounded-md border border-dashed border-slate-200">
         该 Skill 未声明可视化表单 Schema，请切换到「高级 JSON」模式编辑。
       </div>
     )
@@ -57,8 +57,7 @@ export default function SchemaForm({ schema, value, onChange, devices }: Props) 
     onChange({ ...value, [key]: val })
   }
 
-  const inputCls =
-    'w-full px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-400 transition'
+  const inputCls = 'w-full'
 
   const renderScalarField = (
     key: string,
@@ -72,13 +71,13 @@ export default function SchemaForm({ schema, value, onChange, devices }: Props) 
       return (
         <label
           key={key}
-          className="flex items-start gap-3 p-3.5 rounded-xl bg-slate-50/80 border border-slate-200/80 cursor-pointer hover:bg-indigo-50/30 transition"
+          className="flex items-start gap-3 p-3.5 rounded-md bg-slate-50/80 border border-slate-200/80 cursor-pointer hover:bg-accent-50/30 transition"
         >
           <input
             type="checkbox"
             checked={Boolean(current ?? prop.default ?? false)}
             onChange={(e) => setVal(e.target.checked)}
-            className="mt-0.5 w-4 h-4 rounded accent-indigo-600"
+            className="mt-0.5 w-4 h-4 rounded accent-accent-600"
           />
           <div>
             <div className="text-sm font-medium text-slate-800">{label}</div>
@@ -231,14 +230,14 @@ export default function SchemaForm({ schema, value, onChange, devices }: Props) 
                 <button
                   type="button"
                   onClick={addRow}
-                  className="px-3.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-xs font-semibold transition cursor-pointer"
+                  className="xa-action secondary"
                 >
                   + 添加一条
                 </button>
               </div>
 
               {rows.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
+                <div className="rounded-md border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
                   暂无配置项，点击右上角「+ 添加一条」开始配置
                 </div>
               ) : (
@@ -246,16 +245,16 @@ export default function SchemaForm({ schema, value, onChange, devices }: Props) 
                   {rows.map((row, idx) => (
                     <div
                       key={idx}
-                      className="rounded-2xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
+                      className="rounded-lg border border-slate-200 bg-slate-50/60 p-4 space-y-3"
                     >
                       <div className="flex items-center justify-between border-b border-slate-200/80 pb-2">
-                        <span className="text-xs font-semibold text-indigo-600">
+                        <span className="text-xs font-semibold text-accent-600">
                           #{idx + 1} {String(row.name ?? row.id ?? '')}
                         </span>
                         <button
                           type="button"
                           onClick={() => removeRow(idx)}
-                          className="text-xs font-medium text-rose-500 hover:text-rose-600 cursor-pointer"
+                          className="xa-action danger"
                         >
                           删除
                         </button>

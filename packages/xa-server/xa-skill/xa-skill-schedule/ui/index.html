@@ -4,55 +4,53 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>日程管理 - xa-companion</title>
+  <script>
+    // Resolve the theme before any panel content can paint.
+    (() => {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' && theme !== 'dark') {
+        try { theme = localStorage.getItem('xa-theme'); } catch {}
+      }
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <style>
-    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; }
+    :root { --bg: #f5f6f7; --card: #ffffff; --border: #dce0e5; --text: #414b55; --muted: #657381; --accent: #057feb; --ok: #10b981; --danger: #f43f5e; }
+    html { background: var(--bg); }
     * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 20px;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-      font-size: 14px; line-height: 1.5;
+      margin: 0; padding: 16px clamp(8px, 3%, 20px);
+      font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-size: 13px; line-height: 1.5;
       background: var(--bg); color: var(--text);
       -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-    h2 { margin: 0; font-size: 18px; font-weight: 700; color: var(--text); }
-    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header > * { min-width: 0; max-width: 100%; }
+    .panel-header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .panel > .toast:empty { display: none; }
+    h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: #252f39; }
     .card {
       background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
-      border-radius: 16px; padding: 18px;
+      border-radius: 5px; padding: 18px;
       box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
       overflow: hidden;
     }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .field-stack { display: flex; flex-direction: column; gap: 10px; }
     .field { display: flex; flex-direction: column; gap: 4px; }
-    .field label { font-size: 12px; font-weight: 600; color: #475569; }
-    input, select, button {
-      font: inherit; font-size: 13px; border-radius: 10px;
-      border: 1px solid var(--border); padding: 9px 12px;
-      background: #f8fafc; color: var(--text);
-      transition: all 0.18s ease;
-    }
     input[type="text"], input[type="url"], input[type="time"], input[type="number"] { width: 100%; }
-    select {
-      appearance: none; -webkit-appearance: none;
-      padding-right: 34px;
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-      background-repeat: no-repeat;
-      background-position: right 10px center;
-      background-size: 14px 14px;
-    }
-    input:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
-    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; flex-shrink: 0; }
-    button:hover { opacity: 0.92; }
-    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
-    button.secondary:hover { background: #e2e8f0; }
-    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
-    button.danger:hover { background: #ffe4e6; }
     .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
     .item {
       display: flex; justify-content: space-between; align-items: center; gap: 12px;
-      padding: 11px 14px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0;
+      padding: 11px 14px; background: #f5f6f7; border-radius: 3px; border: 1px solid #dce0e5;
       min-width: 0;
     }
     .item-main { min-width: 0; flex: 1; overflow: hidden; }
@@ -65,31 +63,34 @@
     /* Dark theme */
     html[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185;
+      --bg: #111519; --card: #1b2127; --border: #2b343d; --text: #f0f3f5; --muted: #94a3b8; --accent: #8dbfff; --ok: #34d399; --danger: #fb7185;
     }
-    html[data-theme="dark"] h3 { color: #f1f5f9; }
-    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] h3 { color: #f0f3f5; }
+    html[data-theme="dark"] .card { border-color: #2b343d; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
     html[data-theme="dark"] .field label { color: #cbd5e1; }
-    html[data-theme="dark"] input, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
-    html[data-theme="dark"] input::placeholder { color: #64748b; }
-    html[data-theme="dark"] select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; background-size: 14px 14px; }
-    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
-    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
-    html[data-theme="dark"] button.secondary:hover { background: #334155; }
-    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
-    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
-    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .item { background: #20272e; border-color: #303942; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+    .card { border-radius: 4px; padding: 16px; box-shadow: none; border-color: var(--border); }
+    .field { gap: 6px; }
   </style>
+  <link rel="stylesheet" href="/controls.css" />
+  <script src="/panel-dialog.js"></script>
 </head>
 <body>
-  <div class="container">
-    <div class="row" style="justify-content: space-between;">
-      <h2>日程管理</h2>
+  <div class="panel">
+    <header class="panel-header">
+      <div>
+        <h2>日程管理</h2>
+        <p>查看今明两天的日程，管理日历订阅、早间播报和提醒。</p>
+      </div>
       <div class="row">
         <button class="secondary" onclick="refreshIcs()">刷新 .ics 订阅</button>
         <button onclick="testSummary()">立即播报今日汇总</button>
       </div>
-    </div>
+    </header>
     <div id="globalToast" class="toast"></div>
 
     <!-- 1. 今日日程 -->
@@ -116,7 +117,7 @@
           <label>订阅链接（支持 https:// 或 Apple webcal://）</label>
           <input id="icsUrl" type="url" placeholder="webcal://pXX-caldav.icloud.com/published/2/..." />
         </div>
-        <div>
+        <div class="xa-actions">
           <button onclick="addIcs()">添加日历订阅</button>
         </div>
       </div>
@@ -128,7 +129,7 @@
       <h3>早间播报与提前提醒设置</h3>
       <div class="field-stack">
         <label class="row" style="cursor:pointer; font-size:13px; font-weight:600;">
-          <input id="cfgSummaryEnabled" type="checkbox" style="width:auto;" />
+          <input id="cfgSummaryEnabled" type="checkbox" />
           开启每日早间汇总播报
         </label>
         <div class="field">
@@ -143,7 +144,7 @@
           <label>默认播报音箱</label>
           <select id="cfgDefaultDevice"><option value="">自动选择首个在线音箱</option></select>
         </div>
-        <div>
+        <div class="xa-actions">
           <button onclick="saveScheduleSettings()">保存提醒设置</button>
         </div>
       </div>
@@ -216,44 +217,64 @@
       `).join('');
     }
 
-    async function persist(msg) {
+    async function persist(msg, next = cfg) {
       const res = await fetch(`${API}/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cfg)
-      });
-      if (res.ok) {
-        document.getElementById('globalToast').textContent = msg || '日历订阅已保存并正在同步';
+        body: JSON.stringify(next)
+      }).catch(() => null);
+      if (res?.ok) {
+        cfg = next;
+        report(msg || '日历订阅已保存并正在同步');
         loadAll();
+        return true;
       }
+      report('日程设置保存失败', true);
+      return false;
     }
 
-    function addIcs() {
+    function report(message, error = false) {
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: 'xa:toast', level: error ? 'error' : 'success', message }, '*');
+        return;
+      }
+      const toast = document.getElementById('globalToast');
+      toast.style.color = error ? 'var(--danger)' : 'var(--ok)';
+      toast.textContent = message;
+    }
+
+    async function addIcs() {
       const name = document.getElementById('icsName').value.trim();
       const url = document.getElementById('icsUrl').value.trim();
-      if (!name || !url) return;
-      cfg.ics_subscriptions = cfg.ics_subscriptions || [];
-      cfg.ics_subscriptions.push({ id: 'ics-' + Date.now(), name, url, enabled: true });
+      if (!name || !url) return report('请填写日历名称和订阅链接', true);
+      const next = [...(cfg.ics_subscriptions || []), { id: 'ics-' + Date.now(), name, url, enabled: true }];
+      if (!await persist('', { ...cfg, ics_subscriptions: next })) return;
       document.getElementById('icsName').value = '';
       document.getElementById('icsUrl').value = '';
-      persist();
     }
 
-    function delIcs(i) { cfg.ics_subscriptions.splice(i, 1); persist(); }
+    async function delIcs(i) {
+      const subscription = cfg.ics_subscriptions[i];
+      if (!await confirmRemoval('日历订阅', subscription.name)) return;
+      const next = cfg.ics_subscriptions.filter((_, index) => index !== i);
+      await persist('已删除日历订阅', { ...cfg, ics_subscriptions: next });
+    }
 
     async function refreshIcs() {
       const res = await fetch(`${API}/ics/refresh`, { method: 'POST' });
       const data = await res.json();
-      document.getElementById('globalToast').textContent = `已刷新订阅，共解析 ${data.events ?? 0} 条日程`;
+      if (!res.ok) return report(data.error || '刷新订阅失败', true);
+      report(`已刷新订阅，共解析 ${data.events ?? 0} 条日程`);
       loadAll();
     }
 
     async function testSummary() {
       const res = await fetch(`${API}/test-summary`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const data = await res.json();
-      document.getElementById('globalToast').textContent = data.accepted
+      if (!res.ok) return report(data.error || '播报失败', true);
+      report(data.accepted
         ? '已触发播报: ' + data.text
-        : '播报被静音时段跳过 (' + (data.skipped_reason || data.error) + ')';
+        : '播报被静音时段跳过 (' + (data.skipped_reason || data.error) + ')');
     }
 
     function esc(s) {

@@ -4,71 +4,88 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>音乐库 - xa-companion</title>
+  <script>
+    // Resolve the theme before any panel content can paint.
+    (() => {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' && theme !== 'dark') {
+        try { theme = localStorage.getItem('xa-theme'); } catch {}
+      }
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <style>
-    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; }
+    :root { --bg: #f5f6f7; --card: #ffffff; --border: #dce0e5; --text: #414b55; --muted: #657381; --accent: #057feb; --ok: #10b981; --danger: #f43f5e; }
+    html { background: var(--bg); }
     * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 18px;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-      font-size: 14px; line-height: 1.5;
+      margin: 0; padding: 16px clamp(8px, 3%, 20px);
+      font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-size: 13px; line-height: 1.5;
       background: var(--bg); color: var(--text);
       -webkit-font-smoothing: antialiased;
     }
-    h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
-    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
-    .grid { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: #252f39; }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header > * { min-width: 0; max-width: 100%; }
+    .panel-header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .panel > .toast:empty { display: none; }
     .field-stack { display: flex; flex-direction: column; gap: 10px; }
     .field { display: flex; flex-direction: column; gap: 4px; }
-    .field label { font-size: 12px; font-weight: 600; color: #475569; }
     .card {
       background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
-      border-radius: 16px; padding: 16px;
+      border-radius: 5px; padding: 16px;
       box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
       transition: box-shadow 0.2s ease, transform 0.2s ease;
       overflow: hidden;
     }
-    .card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+    .card:hover { box-shadow: none; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .search-row { display: flex; gap: 8px; align-items: center; }
+    .panel .search-row button { flex: none; min-height: 40px; }
+    .panel .card .music-toolbar :is(button, select) {
+      height: 32px;
+      padding-block: 0;
+    }
+    .queue-controls {
+      display: grid;
+      grid-template-columns: repeat(5, 76px) minmax(112px, 146px);
+      gap: 8px;
+    }
+    .panel .queue-controls button { padding-inline: 4px; }
+    .queue-controls select { width: 100%; }
+    @media (max-width: 640px) {
+      .queue-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .panel .card .queue-controls select { padding-inline: 5px 20px; background-position: right 4px center; }
+    }
+    @media (max-width: 340px) {
+      .queue-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
     .search-row input { flex: 1; min-width: 0; }
-    input, select, button {
-      font: inherit; font-size: 13px; border-radius: 10px;
-      border: 1px solid var(--border); padding: 8px 12px;
-      background: #f8fafc; color: var(--text);
-      transition: all 0.18s ease;
-    }
-    input:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
-    select {
-      appearance: none; -webkit-appearance: none;
-      padding-right: 34px;
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-      background-repeat: no-repeat;
-      background-position: right 10px center;
-      background-size: 14px 14px;
-    }
     input, .field select { width: 100%; }
-    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; flex-shrink: 0; }
-    button:hover { opacity: 0.92; transform: translateY(-0.5px); }
-    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
-    button.secondary:hover { background: #e2e8f0; }
-    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
-    button.danger:hover { background: #ffe4e6; }
     .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 300px; overflow-y: auto; }
     .item {
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
-      padding: 10px 12px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0;
+      padding: 10px 12px; background: #f5f6f7; border-radius: 3px; border: 1px solid #dce0e5;
       transition: background 0.18s ease, border-color 0.18s ease;
       min-width: 0;
     }
-    .item.active { border-color: #6366f1; background: #eef2ff; }
+    .item.active { border-color: #057feb; background: #eff8f8; }
     .item > div:first-child { min-width: 0; flex: 1; overflow: hidden; }
     .item .title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .item .title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
     .item .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .item:hover { background: #fff; border-color: #cbd5e1; }
-    .item.active:hover { background: #e0e7ff; }
+    .item.active:hover { background: #dcefee; }
     .meta { font-size: 12px; color: var(--muted); }
-    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #e0e7ff; color: #4338ca; font-weight: 600; flex-shrink: 0; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #dcefee; color: #245c5b; font-weight: 600; flex-shrink: 0; }
     .badge.fnos { background: #dbeafe; color: #1d4ed8; }
     .badge.plex { background: #fef3c7; color: #b45309; }
     .badge.subsonic { background: #d1fae5; color: #047857; }
@@ -76,58 +93,95 @@
     .toast.err { color: var(--danger); }
     .edit-banner {
       display: none; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 8px 10px; border-radius: 10px; background: #eef2ff; color: #4338ca;
+      padding: 8px 10px; border-radius: 5px; background: #eff8f8; color: #245c5b;
       font-size: 12px; font-weight: 600; margin-bottom: 10px;
     }
     .edit-banner.show { display: flex; }
     .hidden { display: none !important; }
-    .playlist-block { display: flex; flex-direction: column; gap: 6px; }
-    .playlist-tracks {
-      display: flex; flex-direction: column; gap: 6px;
-      margin-left: 14px; padding: 8px 10px;
-      border-left: 2px solid var(--border);
-      max-height: 240px; overflow-y: auto;
+    .toast:empty, .list:empty { display: none; }
+    #playlistList { display: block; max-height: min(72dvh, 840px); }
+    /* Keep 30 tracks in the expanded area, including the sticky header and track padding. */
+    #playlistList:has(.expanded .playlist-tracks > .item) {
+      --columns: 1;
+      --track-height: 46px;
+      --track-gap: 6px;
+      --header-space: 124px;
+      max-height: max(92dvh, calc(var(--header-space) + 30 / var(--columns) * (var(--track-height) + var(--track-gap))));
     }
-    .playlist-tracks .item { padding: 7px 10px; }
+    @media (min-width: 720px) {
+      #playlistList:has(.expanded .playlist-tracks > .item) { --columns: 2; --header-space: 84px; }
+    }
+    @media (min-width: 960px) {
+      #playlistList:has(.expanded .playlist-tracks > .item) { --columns: 3; }
+    }
+    #playlistList:empty { display: none; }
+    .playlist-block + .playlist-block { margin-top: 8px; }
+    .playlist-block.expanded > .item {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      border-color: var(--accent);
+    }
+    .playlist-block > .item > .row button { min-width: 56px; }
+    @media (max-width: 480px) {
+      .playlist-block > .item { flex-direction: column; align-items: stretch; }
+      .playlist-block > .item > .row { justify-content: flex-end; }
+    }
+    .playlist-tracks {
+      display: grid;
+      grid-template-columns: repeat(var(--columns, 1), minmax(0, 1fr));
+      gap: var(--track-gap);
+      padding: 8px 0;
+      margin-top: 6px;
+    }
+    .playlist-tracks .item {
+      min-height: var(--track-height);
+      padding: 3px 8px;
+      line-height: 19px;
+    }
+    .playlist-tracks .meta { line-height: 17px; }
+    .playlist-tracks .title-line .meta { flex: none; }
     /* Dark theme */
     html[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185;
+      --bg: #111519; --card: #1b2127; --border: #2b343d; --text: #f0f3f5; --muted: #94a3b8; --accent: #8dbfff; --ok: #34d399; --danger: #fb7185;
     }
-    html[data-theme="dark"] h3 { color: #f1f5f9; }
+    html[data-theme="dark"] h3 { color: #f0f3f5; }
     html[data-theme="dark"] .field label { color: #cbd5e1; }
-    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
-    html[data-theme="dark"] .card:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
-    html[data-theme="dark"] input, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
-    html[data-theme="dark"] input::placeholder { color: #64748b; }
-    html[data-theme="dark"] select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; background-size: 14px 14px; }
-    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
-    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
-    html[data-theme="dark"] button.secondary:hover { background: #334155; }
-    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
-    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
-    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
-    html[data-theme="dark"] .item:hover { background: #1e293b; border-color: #334155; }
-    html[data-theme="dark"] .item.active { background: rgba(99, 102, 241, 0.18); border-color: #818cf8; }
-    html[data-theme="dark"] .item.active:hover { background: rgba(99, 102, 241, 0.26); }
-    html[data-theme="dark"] .badge { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+    html[data-theme="dark"] .card { border-color: #2b343d; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .card:hover { box-shadow: none; }
+    html[data-theme="dark"] .item { background: #20272e; border-color: #303942; }
+    html[data-theme="dark"] .item:hover { background: #252f39; border-color: #34404c; }
+    html[data-theme="dark"] .item.active { background: rgba(5, 114, 206, 0.18); border-color: #8dbfff; }
+    html[data-theme="dark"] .item.active:hover { background: rgba(5, 114, 206, 0.26); }
+    html[data-theme="dark"] .badge { background: rgba(5, 114, 206, 0.22); color: #b8d7ff; }
     html[data-theme="dark"] .badge.fnos { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
     html[data-theme="dark"] .badge.plex { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
     html[data-theme="dark"] .badge.subsonic { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
-    html[data-theme="dark"] .edit-banner { background: rgba(99, 102, 241, 0.18); color: #c7d2fe; }
-    html[data-theme="dark"] .playlist-tracks { border-left-color: #334155; }
+    html[data-theme="dark"] .edit-banner { background: rgba(5, 114, 206, 0.18); color: #b8d7ff; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+    .card { border-radius: 4px; padding: 16px; box-shadow: none; border-color: var(--border); }
+    .field { gap: 6px; }
   </style>
+  <link rel="stylesheet" href="/controls.css" />
+  <script src="/panel-dialog.js"></script>
 </head>
 <body>
-  <div class="row" style="justify-content: space-between; margin-bottom: 16px;">
-    <h2>音乐库</h2>
-    <div class="row">
-      <label class="meta">目标音箱:</label>
-      <select id="deviceSelect" onchange="loadQueue()"><option value="default">自动选择在线音箱</option></select>
-    </div>
-  </div>
+  <div class="panel">
+    <header class="panel-header">
+      <div>
+        <h2>音乐库</h2>
+        <p>搜索并点播歌曲，管理媒体库、播放列表和音箱队列。</p>
+      </div>
+      <div class="row">
+        <label class="meta">目标音箱：</label>
+        <select id="deviceSelect" onchange="loadQueue()"><option value="default">自动选择在线音箱</option></select>
+      </div>
+    </header>
 
-  <div class="grid">
     <!-- 1. 搜索 -->
     <div class="card">
       <h3>曲库搜索与点播</h3>
@@ -151,8 +205,8 @@
     <div class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
         <h3 style="margin: 0;">远端播放列表</h3>
-        <div class="row">
-          <select id="playlistServerFilter" onchange="loadPlaylists()" style="width: auto;">
+        <div class="row music-toolbar">
+          <select aria-label="筛选媒体库" id="playlistServerFilter" onchange="loadPlaylists()" style="width: auto;">
             <option value="">全部已启用媒体库</option>
           </select>
           <button class="secondary" onclick="loadPlaylists()">刷新歌单</button>
@@ -165,13 +219,13 @@
     <!-- 3. 当前播放队列 -->
     <div class="card">
       <h3>当前播放队列</h3>
-      <div class="row">
+      <div class="music-toolbar queue-controls">
         <button class="secondary" onclick="ctrl('prev')">上一首</button>
         <button class="secondary" onclick="ctrl('pause')">暂停</button>
         <button class="secondary" onclick="ctrl('play')">继续</button>
         <button class="danger" onclick="ctrl('stop')">停止</button>
         <button class="secondary" onclick="ctrl('next')">下一首</button>
-        <select id="loopMode" onchange="setLoopMode()">
+        <select aria-label="循环模式" id="loopMode" onchange="setLoopMode()">
           <option value="list">列表循环</option>
           <option value="single">单曲循环</option>
           <option value="shuffle">随机播放</option>
@@ -186,7 +240,6 @@
       <h3>媒体库管理</h3>
       <div id="editBanner" class="edit-banner">
         <span id="editBannerText">正在编辑媒体库</span>
-        <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="cancelEdit()">取消编辑</button>
       </div>
       <div class="field-stack">
         <div class="field">
@@ -218,9 +271,9 @@
           <label>指定音乐库 / 分区 ID（可选，逗号分隔，留空全库检索）</label>
           <input id="srvLibs" placeholder="留空默认检索全部音乐" />
         </div>
-        <div class="row">
-          <button id="saveServerBtn" onclick="saveServer()">添加媒体库</button>
+        <div class="xa-actions">
           <button id="cancelEditBtn" class="secondary hidden" onclick="cancelEdit()">取消</button>
+          <button id="saveServerBtn" onclick="saveServer()">添加媒体库</button>
         </div>
       </div>
       <div id="srvToast" class="toast"></div>
@@ -246,7 +299,7 @@
           <label>默认播放音箱</label>
           <select id="cfgDefaultDevice"><option value="">自动选择首个在线音箱</option></select>
         </div>
-        <div>
+        <div class="xa-actions">
           <button onclick="saveMusicSettings()">保存播放设置</button>
         </div>
       </div>
@@ -472,7 +525,9 @@
     }
 
     async function deleteServer(id) {
-      await fetch(`${API}/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!await confirmRemoval('媒体库', id)) return;
+      const res = await fetch(`${API}/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => null);
+      if (!res?.ok) return setToast('srvToast', '删除媒体库失败', true);
       if (editingServerId === id) cancelEdit();
       setToast('srvToast', '已删除媒体库');
       await loadServers();
@@ -512,7 +567,7 @@
       }
     }
 
-    function renderPlaylists() {
+    function renderPlaylists(focusIndex) {
       const list = document.getElementById('playlistList');
       if (!cachedPlaylists.length) {
         list.innerHTML = '<div class="meta">暂无远端播放列表（支持 Jellyfin / 飞牛音乐 / Plex / Subsonic 歌单，请先确保已添加媒体库并创建歌单）。</div>';
@@ -546,7 +601,7 @@
         const countPart = p.track_count ? `${p.track_count} 首` : '歌单';
         const durPart = p.duration_sec ? ` · ${fmtDur(p.duration_sec)}` : '';
         return `
-          <div class="playlist-block">
+          <div class="playlist-block ${isOpen ? 'expanded' : ''}">
             <div class="item">
               <div>
                 <div class="title-line">
@@ -558,12 +613,23 @@
               <div class="row" style="flex-shrink:0;">
                 <button onclick="playPlaylist(${idx}, 0, false)">播放</button>
                 <button class="secondary" onclick="playPlaylist(${idx}, 0, true)">随机</button>
-                <button class="secondary" onclick="togglePlaylist(${idx})">${isOpen ? '收起' : '曲目'}</button>
+                <button class="secondary" aria-expanded="${isOpen}" onclick="togglePlaylist(${idx})">${isOpen ? '收起' : '曲目'}</button>
               </div>
             </div>
             ${tracksHtml}
           </div>`;
       }).join('');
+      if (focusIndex !== undefined) {
+        const block = list.children[focusIndex];
+        const toggle = block.querySelector('[aria-expanded]');
+        toggle.focus({ preventScroll: true });
+        if (expandedPlaylistKey) {
+          list.scrollTop = block.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+          list.scrollIntoView({ block: list.offsetHeight > window.innerHeight ? 'start' : 'nearest' });
+        } else {
+          toggle.scrollIntoView({ block: 'nearest' });
+        }
+      }
     }
 
     async function togglePlaylist(idx) {
@@ -572,27 +638,29 @@
       const key = plKey(p.server_id, p.playlist_id);
       if (expandedPlaylistKey === key) {
         expandedPlaylistKey = null;
-        renderPlaylists();
+        renderPlaylists(idx);
         return;
       }
       expandedPlaylistKey = key;
-      renderPlaylists();
+      renderPlaylists(idx);
       if (!playlistTracksCache[key]) {
         try {
           const res = await fetch(`${API}/playlists/${encodeURIComponent(p.server_id)}/${encodeURIComponent(p.playlist_id)}/tracks`);
           const data = await res.json();
+          if (expandedPlaylistKey !== key) return;
           if (!res.ok) {
             setToast('playlistToast', `获取曲目失败: ${data.error || res.status}`, true);
             expandedPlaylistKey = null;
-            renderPlaylists();
+            renderPlaylists(idx);
             return;
           }
           playlistTracksCache[key] = data.tracks || [];
-          renderPlaylists();
+          renderPlaylists(idx);
         } catch (e) {
+          if (expandedPlaylistKey !== key) return;
           setToast('playlistToast', `获取曲目异常: ${e.message || e}`, true);
           expandedPlaylistKey = null;
-          renderPlaylists();
+          renderPlaylists(idx);
         }
       }
     }

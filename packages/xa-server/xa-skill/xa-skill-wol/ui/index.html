@@ -4,88 +4,96 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>局域网唤醒 (WoL) - xa-companion</title>
+  <script>
+    // Resolve the theme before any panel content can paint.
+    (() => {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' && theme !== 'dark') {
+        try { theme = localStorage.getItem('xa-theme'); } catch {}
+      }
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <style>
-    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; }
+    :root { --bg: #f5f6f7; --card: #ffffff; --border: #dce0e5; --text: #414b55; --muted: #657381; --accent: #057feb; --ok: #10b981; --danger: #f43f5e; }
+    html { background: var(--bg); }
     * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 18px;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-      font-size: 14px; line-height: 1.5;
+      margin: 0; padding: 16px clamp(8px, 3%, 20px);
+      font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-size: 13px; line-height: 1.5;
       background: var(--bg); color: var(--text);
       -webkit-font-smoothing: antialiased;
     }
-    h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
-    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
-    .stack { display: flex; flex-direction: column; gap: 14px; max-width: 920px; }
+    h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: #252f39; }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header > * { min-width: 0; max-width: 100%; }
+    .panel-header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .panel > .toast:empty { display: none; }
     .card {
       background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
-      border-radius: 16px; padding: 16px;
+      border-radius: 5px; padding: 16px;
       box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
       transition: box-shadow 0.2s ease;
     }
-    .card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+    .card:hover { box-shadow: none; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
-    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: #475569; }
-    input, select, button {
-      font: inherit; font-size: 13px; border-radius: 10px;
-      border: 1px solid var(--border); padding: 8px 12px;
-      background: #f8fafc; color: var(--text);
-      transition: all 0.18s ease;
-    }
-    input:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
+    label.field { display: flex; flex-direction: column; gap: 6px; }
     input { min-width: 0; }
-    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; }
-    button:hover { opacity: 0.92; transform: translateY(-0.5px); }
-    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
-    button.secondary:hover { background: #e2e8f0; }
-    button.ok { background: #10b981; color: #fff; }
-    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
     .list { display: flex; flex-direction: column; gap: 10px; }
-    .item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 14px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0; flex-wrap: wrap; }
+    .item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 14px; background: #f5f6f7; border-radius: 3px; border: 1px solid #dce0e5; flex-wrap: wrap; }
     .meta { font-size: 12px; color: var(--muted); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
     .badge { display: inline-flex; align-items: center; font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
     .badge.ok { background: #d1fae5; color: #047857; }
-    .badge.kw { background: #eef2ff; color: #4338ca; }
-    .badge.off { background: #f1f5f9; color: #64748b; }
+    .badge.kw { background: #eff8f8; color: #245c5b; }
+    .badge.off { background: #f0f3f5; color: #657381; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
     .toast { font-size: 12px; color: var(--ok); min-height: 16px; font-weight: 500; }
     /* Dark theme */
     html[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185;
+      --bg: #111519; --card: #1b2127; --border: #2b343d; --text: #f0f3f5; --muted: #94a3b8; --accent: #8dbfff; --ok: #34d399; --danger: #fb7185;
     }
-    html[data-theme="dark"] h3 { color: #f1f5f9; }
-    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
-    html[data-theme="dark"] .card:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
+    html[data-theme="dark"] h3 { color: #f0f3f5; }
+    html[data-theme="dark"] .card { border-color: #2b343d; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .card:hover { box-shadow: none; }
     html[data-theme="dark"] label.field { color: #cbd5e1; }
-    html[data-theme="dark"] input, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
-    html[data-theme="dark"] input::placeholder { color: #64748b; }
-    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
-    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
-    html[data-theme="dark"] button.secondary:hover { background: #334155; }
-    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
-    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
-    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .item { background: #20272e; border-color: #303942; }
     html[data-theme="dark"] .badge.ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
-    html[data-theme="dark"] .badge.kw { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
-    html[data-theme="dark"] .badge.off { background: #1e293b; color: #94a3b8; }
+    html[data-theme="dark"] .badge.kw { background: rgba(5, 114, 206, 0.22); color: #b8d7ff; }
+    html[data-theme="dark"] .badge.off { background: #252f39; color: #94a3b8; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+    .card { border-radius: 4px; padding: 16px; box-shadow: none; border-color: var(--border); }
+    .field { gap: 6px; }
   </style>
+  <link rel="stylesheet" href="/controls.css" />
+  <script src="/panel-dialog.js"></script>
 </head>
 <body>
-  <div class="stack">
-    <div class="row" style="justify-content: space-between;">
+  <div class="panel">
+    <header class="panel-header">
       <div>
-        <h2>局域网唤醒 (Wake-on-LAN)</h2>
-        <div class="meta">说出「唤醒 + 主机名/别名」或直接点击下方按钮发送魔术包开机</div>
+        <h2>局域网唤醒</h2>
+        <p>管理可唤醒的主机，说「唤醒」加主机名或别名即可开机。</p>
       </div>
       <div class="row">
         <span id="hostCountBadge" class="badge off">0 台主机</span>
         <button class="secondary" onclick="loadAll()">刷新</button>
       </div>
-    </div>
+    </header>
     <div id="toast" class="toast"></div>
 
     <!-- 1. 可唤醒主机列表 -->
@@ -100,7 +108,6 @@
     <div class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
         <h3 id="formTitle" style="margin: 0;">添加可唤醒主机</h3>
-        <button id="cancelEditBtn" class="secondary" style="display: none;" onclick="resetForm()">取消编辑</button>
       </div>
       <div class="grid2">
         <label class="field">
@@ -130,7 +137,8 @@
           <input id="fPort" type="number" min="1" max="65535" value="9" />
         </label>
       </div>
-      <div class="row" style="margin-top: 12px;">
+      <div class="xa-actions" style="margin-top: 12px;">
+        <button id="cancelEditBtn" class="secondary" style="display: none;" onclick="resetForm()">取消</button>
         <button id="saveHostBtn" onclick="saveHost()">添加主机</button>
       </div>
     </div>
@@ -196,7 +204,7 @@
               ${aliases ? `<div class="chips">${aliases}</div>` : ''}
             </div>
             <div class="row">
-              <button class="ok" onclick="wakeHost('${esc(h.name)}')">⚡ 立即唤醒</button>
+              <button onclick="wakeHost('${esc(h.name)}')">⚡ 立即唤醒</button>
               <button class="secondary" onclick="editHost(${idx})">编辑</button>
               <button class="danger" onclick="deleteHost(${idx})">删除</button>
             </div>
@@ -270,9 +278,11 @@
     }
 
     async function deleteHost(idx) {
+      if (!await confirmRemoval('主机', hosts[idx].name)) return;
       const next = hosts.filter((_, i) => i !== idx);
-      await persistHosts(next, '已删除主机');
+      if (!await persistHosts(next, '已删除主机')) return;
       if (editingIndex === idx) resetForm();
+      else if (editingIndex > idx) editingIndex--;
     }
 
     async function wakeHost(name) {

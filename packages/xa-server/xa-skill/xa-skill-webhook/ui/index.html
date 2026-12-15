@@ -4,70 +4,69 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Webhook 网关 - xa-companion</title>
+  <script>
+    // Resolve the theme before any panel content can paint.
+    (() => {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' && theme !== 'dark') {
+        try { theme = localStorage.getItem('xa-theme'); } catch {}
+      }
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <style>
-    :root { --bg: #f6f8fc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; --ok: #10b981; --danger: #f43f5e; --amber: #f59e0b; }
+    :root { --bg: #f5f6f7; --card: #ffffff; --border: #dce0e5; --text: #414b55; --muted: #657381; --accent: #057feb; --ok: #10b981; --danger: #f43f5e; --amber: #f59e0b; }
+    html { background: var(--bg); }
     * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 18px;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-      font-size: 14px; line-height: 1.5;
+      margin: 0; padding: 16px clamp(8px, 3%, 20px);
+      font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-size: 13px; line-height: 1.5;
       background: var(--bg); color: var(--text);
       -webkit-font-smoothing: antialiased;
     }
-    h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--text); }
-    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
-    .stack { display: flex; flex-direction: column; gap: 14px; max-width: 960px; margin: 0 auto; }
+    h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: #252f39; }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header > * { min-width: 0; max-width: 100%; }
+    .panel-header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .panel > .toast:empty { display: none; }
     .card {
       background: var(--card); border: 1px solid rgba(226, 232, 240, 0.9);
-      border-radius: 16px; padding: 16px;
+      border-radius: 5px; padding: 16px;
       box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
       transition: box-shadow 0.2s ease;
     }
-    .card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06); }
+    .card:hover { box-shadow: none; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
     @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
-    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: #475569; }
-    input, textarea, select, button {
-      font: inherit; font-size: 13px; border-radius: 10px;
-      border: 1px solid var(--border); padding: 8px 12px;
-      background-color: #f8fafc; color: var(--text);
-      transition: all 0.18s ease;
-    }
-    select {
-      appearance: none; -webkit-appearance: none;
-      padding-right: 34px;
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-      background-repeat: no-repeat;
-      background-position: right 10px center;
-      background-size: 14px 14px;
-    }
+    label.field { display: flex; flex-direction: column; gap: 6px; }
     textarea { resize: vertical; min-height: 64px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-    input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); background-color: #fff; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14); }
     input { min-width: 0; }
-    button { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; font-weight: 600; cursor: pointer; }
-    button:hover { opacity: 0.92; transform: translateY(-0.5px); }
-    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
-    button.secondary:hover { background: #e2e8f0; }
-    button.ok { background: #10b981; color: #fff; }
-    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
     .list { display: flex; flex-direction: column; gap: 10px; }
-    .item { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 12px 14px; background: #f8fafc; border-radius: 12px; border: 1px solid #e2e8f0; flex-wrap: wrap; }
+    .item { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 12px 14px; background: #f5f6f7; border-radius: 3px; border: 1px solid #dce0e5; flex-wrap: wrap; }
     .meta { font-size: 12px; color: var(--muted); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
     .badge { display: inline-flex; align-items: center; font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
     .badge.ok { background: #d1fae5; color: #047857; }
-    .badge.kw { background: #eef2ff; color: #4338ca; }
+    .badge.kw { background: #eff8f8; color: #245c5b; }
     .badge.re { background: #fef3c7; color: #b45309; }
-    .badge.off { background: #f1f5f9; color: #64748b; }
+    .badge.off { background: #f0f3f5; color: #657381; }
     .badge.get { background: #dbeafe; color: #1d4ed8; }
     .badge.post { background: #dcfce7; color: #15803d; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
     .toast { font-size: 12px; color: var(--ok); min-height: 16px; font-weight: 500; }
     .toast.err { color: var(--danger); }
     pre.result {
-      margin: 10px 0 0; padding: 12px; border-radius: 12px;
-      background: #0f172a; color: #a7f3d0; font-size: 12px;
+      margin: 10px 0 0; padding: 12px; border-radius: 3px;
+      background: #18212b; color: #a7f3d0; font-size: 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       overflow-x: auto; white-space: pre-wrap; word-break: break-all;
     }
@@ -76,37 +75,38 @@
     /* Dark theme */
     html[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --ok: #34d399; --danger: #fb7185; --amber: #fbbf24;
+      --bg: #111519; --card: #1b2127; --border: #2b343d; --text: #f0f3f5; --muted: #94a3b8; --accent: #8dbfff; --ok: #34d399; --danger: #fb7185; --amber: #fbbf24;
     }
-    html[data-theme="dark"] h3 { color: #f1f5f9; }
-    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
-    html[data-theme="dark"] .card:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45); }
+    html[data-theme="dark"] h3 { color: #f0f3f5; }
+    html[data-theme="dark"] .card { border-color: #2b343d; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] .card:hover { box-shadow: none; }
     html[data-theme="dark"] label.field { color: #cbd5e1; }
-    html[data-theme="dark"] input, html[data-theme="dark"] textarea, html[data-theme="dark"] select { background-color: #0f172a; border-color: #334155; color: #f1f5f9; }
-    html[data-theme="dark"] select {
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-      background-repeat: no-repeat;
-      background-position: right 10px center;
-      background-size: 14px 14px;
-    }
-    html[data-theme="dark"] input::placeholder, html[data-theme="dark"] textarea::placeholder { color: #64748b; }
-    html[data-theme="dark"] input:focus, html[data-theme="dark"] textarea:focus, html[data-theme="dark"] select:focus { background-color: #0f172a; border-color: #818cf8; box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22); }
-    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
-    html[data-theme="dark"] button.secondary:hover { background: #334155; }
-    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
-    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
-    html[data-theme="dark"] .item { background: #162033; border-color: #243247; }
+    html[data-theme="dark"] .item { background: #20272e; border-color: #303942; }
     html[data-theme="dark"] .badge.ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
-    html[data-theme="dark"] .badge.kw { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+    html[data-theme="dark"] .badge.kw { background: rgba(5, 114, 206, 0.22); color: #b8d7ff; }
     html[data-theme="dark"] .badge.re { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
-    html[data-theme="dark"] .badge.off { background: #1e293b; color: #94a3b8; }
+    html[data-theme="dark"] .badge.off { background: #252f39; color: #94a3b8; }
     html[data-theme="dark"] .badge.get { background: rgba(59, 130, 246, 0.22); color: #93c5fd; }
     html[data-theme="dark"] .badge.post { background: rgba(34, 197, 94, 0.2); color: #86efac; }
-    html[data-theme="dark"] pre.result { background: #020617; border: 1px solid #1f2937; }
+    html[data-theme="dark"] pre.result { background: #020617; border: 1px solid #2b343d; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+    .card { border-radius: 4px; padding: 16px; box-shadow: none; border-color: var(--border); }
+    .field { gap: 6px; }
   </style>
+  <link rel="stylesheet" href="/controls.css" />
+  <script src="/panel-dialog.js"></script>
 </head>
 <body>
-  <div class="stack">
+  <div class="panel">
+    <header class="panel-header">
+      <div>
+        <h2>Webhook</h2>
+        <p>配置语音关键词触发的 HTTP 请求，测试并查看服务响应。</p>
+      </div>
+    </header>
     <div id="toast" class="toast"></div>
 
     <!-- 协议速查 -->
@@ -153,7 +153,6 @@
     <div class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
         <h3 id="formTitle" style="margin: 0;">添加规则</h3>
-        <button id="cancelEditBtn" class="secondary" style="display: none;" onclick="resetForm()">取消编辑</button>
       </div>
       <div class="grid2">
         <label class="field">
@@ -191,14 +190,14 @@
         目标 URL（支持 {{text}} / {{match.1}} / {{device_id}} / {{rule_id}}，自动 URL 编码）
         <input id="fUrl" class="mono" placeholder="http://10.0.0.5:8080/tts?q={{match.1}}" />
       </label>
-      <label id="bodyFieldWrap" class="field" style="margin-top: 10px;">
-        自定义请求 Body（留空则发送默认 JSON；支持 {{text}} / {{match.1}} / {{device_id}} / {{dialog_id}}）
-        <textarea id="fBody" placeholder='例如：{"city": "{{match.1}}", "device": "{{device_id}}"}'></textarea>
-      </label>
-      <div class="grid2" style="margin-top: 10px;">
+      <div style="display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 10px;">
+        <label id="bodyFieldWrap" class="field">
+          自定义请求 Body（留空则发送默认 JSON；支持 {{text}} / {{match.1}} / {{device_id}} / {{dialog_id}}）
+          <textarea class="code" id="fBody" placeholder='例如：{"city": "{{match.1}}", "device": "{{device_id}}"}'></textarea>
+        </label>
         <label class="field">
           自定义 Headers（每行 Key: Value）
-          <textarea id="fHeaders" placeholder="Authorization: Bearer your-token"></textarea>
+          <textarea class="code" id="fHeaders" placeholder="Authorization: Bearer your-token"></textarea>
         </label>
         <label class="field">
           兜底回复（204、空响应或「仅触发」模式时播报，留空则静默）
@@ -206,12 +205,12 @@
         </label>
       </div>
       <label class="row" style="margin-top: 10px; cursor: pointer; font-size: 13px; font-weight: 600;">
-        <input id="fIgnoreResp" type="checkbox" style="width: auto;" />
+        <input id="fIgnoreResp" type="checkbox" />
         仅触发（忽略响应体，适合第三方接口；HTTP 2xx 即视为成功）
       </label>
-      <div class="row" style="margin-top: 12px;">
+      <div class="xa-actions" style="margin-top: 12px;">
+        <button id="cancelEditBtn" class="secondary" onclick="resetForm()">清空表单</button>
         <button id="saveBtn" onclick="saveRule()">保存规则</button>
-        <button class="secondary" onclick="resetForm()">清空表单</button>
       </div>
     </div>
 
@@ -223,7 +222,9 @@
           代理推流基地址（Docker / 跨网段场景必填，如 http://10.0.0.5:37890；留空自动探测局域网 IP）
           <input id="cfgPublicBase" class="mono" placeholder="http://10.0.0.5:37890" />
         </label>
-        <button style="margin-top: 18px;" onclick="saveGlobalSettings()">保存设置</button>
+      </div>
+      <div class="xa-actions" style="margin-top: 12px;">
+        <button onclick="saveGlobalSettings()">保存设置</button>
       </div>
     </div>
 
@@ -233,7 +234,7 @@
       <div class="row">
         <input id="testText" style="flex: 1; min-width: 220px;" placeholder="输入模拟语音，如：查一下北京天气" />
         <button class="secondary" onclick="runTest(true)">仅预览请求（Dry Run）</button>
-        <button class="ok" onclick="runTest(false)">真实请求外部服务</button>
+        <button onclick="runTest(false)">真实请求外部服务</button>
       </div>
       <pre id="testOutput" class="result" style="display: none;"></pre>
     </div>
@@ -249,6 +250,10 @@
     }
 
     function showToast(msg, isErr = false) {
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: 'xa:toast', level: isErr ? 'error' : 'success', message: msg }, '*');
+        return;
+      }
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.className = isErr ? 'toast err' : 'toast';
@@ -334,7 +339,7 @@
       if (!r) return;
       editingId = id;
       document.getElementById('formTitle').textContent = `编辑规则：${r.name || r.id}`;
-      document.getElementById('cancelEditBtn').style.display = 'inline-block';
+      document.getElementById('cancelEditBtn').textContent = '取消';
       document.getElementById('fId').value = r.id;
       document.getElementById('fId').disabled = true;
       document.getElementById('fName').value = r.name || '';
@@ -353,7 +358,7 @@
     function resetForm() {
       editingId = null;
       document.getElementById('formTitle').textContent = '添加规则';
-      document.getElementById('cancelEditBtn').style.display = 'none';
+      document.getElementById('cancelEditBtn').textContent = '清空表单';
       document.getElementById('fId').value = '';
       document.getElementById('fId').disabled = false;
       document.getElementById('fName').value = '';
@@ -384,8 +389,10 @@
         config = data;
         renderRules();
         showToast(msg);
+        return true;
       } catch (err) {
         showToast('保存失败：' + err.message, true);
+        return false;
       }
     }
 
@@ -413,15 +420,15 @@
 
       const nextRules = config.rules.filter(r => r.id !== id);
       nextRules.push(rule);
-      await persistConfig({ ...config, rules: nextRules }, `规则「${rule.name}」已保存并同步触发词`);
-      resetForm();
+      const saved = await persistConfig({ ...config, rules: nextRules }, `规则「${rule.name}」已保存并同步触发词`);
+      if (saved) resetForm();
     }
 
     async function deleteRule(id) {
-      if (!confirm(`确定删除规则 ${id} 吗？`)) return;
+      if (!await confirmRemoval('规则', id)) return;
       const nextRules = config.rules.filter(r => r.id !== id);
-      await persistConfig({ ...config, rules: nextRules }, `规则 ${id} 已删除`);
-      if (editingId === id) resetForm();
+      const saved = await persistConfig({ ...config, rules: nextRules }, `规则 ${id} 已删除`);
+      if (saved && editingId === id) resetForm();
     }
 
     async function saveGlobalSettings() {

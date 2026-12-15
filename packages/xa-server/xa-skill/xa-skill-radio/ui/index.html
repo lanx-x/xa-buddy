@@ -4,83 +4,62 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>网络电台 - xa-companion</title>
+  <script>
+    // Resolve the theme before any panel content can paint.
+    (() => {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' && theme !== 'dark') {
+        try { theme = localStorage.getItem('xa-theme'); } catch {}
+      }
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <style>
     :root {
-      --bg: #f6f8fc;
+      --bg: #f5f6f7;
       --card: #ffffff;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #64748b;
-      --accent: #6366f1;
+      --border: #dce0e5;
+      --text: #414b55;
+      --muted: #657381;
+      --accent: #057feb;
       --ok: #10b981;
       --danger: #f43f5e;
     }
+    html { background: var(--bg); }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 20px;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-      font-size: 14px;
+      padding: 16px clamp(8px, 3%, 20px);
+      font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-size: 13px;
       line-height: 1.5;
       background: var(--bg);
       color: var(--text);
       -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-    h2 { margin: 0; font-size: 18px; font-weight: 700; color: var(--text); }
-    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: #1e293b; }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header > * { min-width: 0; max-width: 100%; }
+    .panel-header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 18px; }
+    .panel > .toast:empty { display: none; }
+    h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; color: var(--text); }
+    h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: #252f39; }
     .card {
       background: var(--card);
       border: 1px solid rgba(226, 232, 240, 0.9);
-      border-radius: 16px;
+      border-radius: 5px;
       padding: 18px;
       box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
     }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .between { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
     .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 150px; }
-    .field label { font-size: 12px; font-weight: 600; color: #475569; }
-    input, select, button {
-      font: inherit;
-      font-size: 13px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      padding: 8px 12px;
-      background-color: #f8fafc;
-      color: var(--text);
-      transition: all 0.18s ease;
-    }
     input[type="text"], input[type="url"] { width: 100%; }
-    select {
-      appearance: none;
-      -webkit-appearance: none;
-      padding-right: 34px;
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-      background-repeat: no-repeat;
-      background-position: right 10px center;
-      background-size: 14px 14px;
-    }
-    input:focus, select:focus {
-      outline: none;
-      border-color: var(--accent);
-      background-color: #fff;
-      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14);
-    }
-    button {
-      background: linear-gradient(135deg, #4f46e5, #7c3aed);
-      color: #fff;
-      border: none;
-      font-weight: 600;
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-    button:hover { opacity: 0.92; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    button.secondary { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
-    button.secondary:hover { background: #e2e8f0; }
-    button.danger { background: #fff1f2; color: #e11d48; border: 1px solid #ffe4e6; }
-    button.danger:hover { background: #ffe4e6; }
-    button.sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
     .meta { font-size: 12px; color: var(--muted); }
     .toast { font-size: 12px; color: var(--ok); min-height: 18px; font-weight: 500; }
     .toast.err { color: var(--danger); }
@@ -91,42 +70,50 @@
       justify-content: space-between;
       gap: 12px;
       padding: 12px 14px;
-      border-radius: 12px;
-      background: rgba(99, 102, 241, 0.08);
-      border: 1px solid rgba(99, 102, 241, 0.22);
+      border-radius: 3px;
+      background: rgba(5, 114, 206, 0.08);
+      border: 1px solid rgba(5, 114, 206, 0.22);
       margin-top: 12px;
     }
     .station-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-      gap: 10px;
-      margin-top: 12px;
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, max(350px, (100% - 32px) / 3)), 1fr));
+      gap: 16px;
+      margin-top: 16px;
     }
+    .station-grid > :is(.empty, .meta) { grid-column: 1 / -1; }
     .station-card {
-      display: flex;
-      gap: 10px;
-      padding: 11px 12px;
-      border-radius: 12px;
-      background: #f8fafc;
-      border: 1px solid #e2e8f0;
-      align-items: flex-start;
-      min-width: 0;
+      display: grid;
+      grid-template-columns: 52px minmax(0, 1fr);
+      gap: 14px;
+      padding: 16px;
+      border-radius: 4px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      align-items: center;
     }
+    .station-card .cover { width: 52px; height: 52px; }
+    .station-card .station-title { font-size: 14px; line-height: 20px; white-space: normal; overflow-wrap: anywhere; }
+    .station-card .station-sub { margin-top: 5px; line-height: 18px; }
+    .station-actions { grid-column: 1 / -1; justify-content: flex-end; }
+    .station-actions button { min-width: 68px; }
+    .station-placeholder { display: grid; place-items: center; color: var(--muted); }
+    .station-placeholder svg { width: 28px; height: 28px; }
     .station-card.active {
       border-color: var(--accent);
-      background: rgba(99, 102, 241, 0.06);
+      background: rgba(5, 114, 206, 0.06);
     }
     .cover {
       width: 44px;
       height: 44px;
-      border-radius: 10px;
+      border-radius: 5px;
       object-fit: cover;
-      background: #e2e8f0;
+      background: #dce0e5;
       flex-shrink: 0;
     }
     .station-body { flex: 1; min-width: 0; }
     .station-title {
-      font-weight: 700;
+      font-weight: 600;
       font-size: 13.5px;
       white-space: nowrap;
       overflow: hidden;
@@ -146,20 +133,20 @@
       font-weight: 600;
       padding: 1px 7px;
       border-radius: 999px;
-      background: rgba(99, 102, 241, 0.14);
-      color: #4f46e5;
+      background: rgba(5, 114, 206, 0.14);
+      color: #28716f;
       margin-left: 4px;
     }
-    .list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .list { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
     .saved-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 12px;
-      border-radius: 12px;
-      background: #f8fafc;
-      border: 1px solid #e2e8f0;
+      padding: 14px 16px;
+      border-radius: 4px;
+      background: #f5f6f7;
+      border: 1px solid #dce0e5;
       flex-wrap: wrap;
     }
     details summary {
@@ -175,65 +162,51 @@
       color: var(--muted);
       font-size: 13px;
       border: 1px dashed var(--border);
-      border-radius: 12px;
+      border-radius: 3px;
     }
 
     /* Dark theme */
     html[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0b1120;
-      --card: #111827;
-      --border: #1f2937;
-      --text: #f1f5f9;
+      --bg: #111519;
+      --card: #1b2127;
+      --border: #2b343d;
+      --text: #f0f3f5;
       --muted: #94a3b8;
-      --accent: #818cf8;
+      --accent: #8dbfff;
       --ok: #34d399;
       --danger: #fb7185;
     }
-    html[data-theme="dark"] h3 { color: #f1f5f9; }
-    html[data-theme="dark"] .card { border-color: #1f2937; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
+    html[data-theme="dark"] h3 { color: #f0f3f5; }
+    html[data-theme="dark"] .card { border-color: #2b343d; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35); }
     html[data-theme="dark"] .field label { color: #cbd5e1; }
-    html[data-theme="dark"] input, html[data-theme="dark"] select {
-      background-color: #0f172a;
-      border-color: #334155;
-      color: #f1f5f9;
+    html[data-theme="dark"] .station-card, html[data-theme="dark"] .saved-item { background: #20272e; border-color: #303942; }
+    html[data-theme="dark"] .station-card.active { background: rgba(87, 165, 164, 0.14); border-color: #8dbfff; }
+    html[data-theme="dark"] .now-playing { background: rgba(87, 165, 164, 0.12); border-color: rgba(87, 165, 164, 0.32); }
+    html[data-theme="dark"] .cover { background: #252f39; }
+    html[data-theme="dark"] .badge { background: rgba(87, 165, 164, 0.2); color: #a5b4fc; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
-    html[data-theme="dark"] input::placeholder { color: #64748b; }
-    html[data-theme="dark"] select {
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-      background-repeat: no-repeat;
-      background-position: right 10px center;
-      background-size: 14px 14px;
-    }
-    html[data-theme="dark"] input:focus, html[data-theme="dark"] select:focus {
-      background-color: #0f172a;
-      border-color: #818cf8;
-      box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22);
-    }
-    html[data-theme="dark"] button.secondary { background: #1e293b; color: #e2e8f0; border-color: #334155; }
-    html[data-theme="dark"] button.secondary:hover { background: #334155; }
-    html[data-theme="dark"] button.danger { background: rgba(244, 63, 94, 0.16); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
-    html[data-theme="dark"] button.danger:hover { background: rgba(244, 63, 94, 0.26); }
-    html[data-theme="dark"] .station-card, html[data-theme="dark"] .saved-item { background: #162033; border-color: #243247; }
-    html[data-theme="dark"] .station-card.active { background: rgba(129, 140, 248, 0.14); border-color: #818cf8; }
-    html[data-theme="dark"] .now-playing { background: rgba(129, 140, 248, 0.12); border-color: rgba(129, 140, 248, 0.32); }
-    html[data-theme="dark"] .cover { background: #1e293b; }
-    html[data-theme="dark"] .badge { background: rgba(129, 140, 248, 0.2); color: #a5b4fc; }
+    .card { border-radius: 4px; padding: 16px; box-shadow: none; border-color: var(--border); }
+    .field { gap: 6px; }
   </style>
+  <link rel="stylesheet" href="/controls.css" />
+  <script src="/panel-dialog.js"></script>
 </head>
 <body>
-  <div class="container">
-    <div class="between">
+  <div class="panel">
+    <header class="panel-header">
       <div>
-        <h2>网络电台（radio.cn）</h2>
-        <div class="meta">支持语音说「播放中国之声」「打开电台」「换个台」「关闭电台」</div>
+        <h2>网络电台</h2>
+        <p>浏览 radio.cn 频道，收藏常听的电台并设置语音别名。</p>
       </div>
       <div class="row">
         <select id="deviceSelect" style="min-width: 180px;"></select>
         <button class="danger" onclick="stopRadio()">停止播放</button>
       </div>
-    </div>
-
+    </header>
     <div id="toast" class="toast"></div>
 
     <!-- 1. 正在播放 + 播放设置 -->
@@ -247,14 +220,14 @@
         <summary>高级播放设置（默认音箱 / AAC 代理兼容模式）</summary>
         <div style="display: flex; flex-direction: column; gap: 10px; margin-top: 12px;">
           <label class="row" style="cursor: pointer; font-size: 13px; font-weight: 600;">
-            <input id="cfgProxyStream" type="checkbox" style="width: auto;" />
+            <input id="cfgProxyStream" type="checkbox" />
             启用 AAC 连续流代理模式（如个别音箱无法直接播放 .m3u8 时开启，无需 FFmpeg）
           </label>
           <div class="field">
             <label>代理流基地址（仅开启代理模式且 Docker/跨网段时需要，如 http://10.0.0.5:37890；留空自动探测）</label>
             <input id="cfgPublicBase" type="url" placeholder="http://10.0.0.5:37890" />
           </div>
-          <div>
+          <div class="xa-actions">
             <button onclick="saveSettings()">保存播放设置</button>
           </div>
         </div>
@@ -308,6 +281,10 @@
     }
 
     function showToast(msg, isErr = false) {
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: 'xa:toast', level: isErr ? 'error' : 'success', message: msg }, '*');
+        return;
+      }
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.className = isErr ? 'toast err' : 'toast';
@@ -394,9 +371,9 @@
       }
       box.innerHTML = `
         <div class="now-playing">
-          <div class="row" style="min-width:0; flex:1;">
+          <div class="row" style="min-width:0; flex:1 1 250px; flex-wrap:nowrap;">
             ${np.image ? `<img class="cover" src="${esc(np.image)}" alt="" />` : ''}
-            <div style="min-width:0; flex:1;">
+            <div style="min-width:0; flex:1 1 250px; flex-wrap:nowrap;">
               <div class="station-title">${esc(np.title)} <span class="badge">${np.proxied ? 'AAC 代理流' : 'HLS 直连'}</span></div>
               <div class="station-sub">${esc(np.subtitle || '直播中')}</div>
             </div>
@@ -418,7 +395,7 @@
         const aliasesText = (st.aliases || []).join('、');
         return `
           <div class="saved-item">
-            <div class="row" style="min-width:0; flex:1;">
+            <div class="row" style="min-width:0; flex:1 1 250px; flex-wrap:nowrap;">
               ${st.image ? `<img class="cover" src="${esc(st.image)}" alt="" />` : ''}
               <div class="station-body">
                 <div class="station-title">
@@ -478,16 +455,16 @@
         const isActive = activeId === s.contentId;
         return `
           <div class="station-card ${isActive ? 'active' : ''}">
-            ${s.image ? `<img class="cover" src="${esc(s.image)}" loading="lazy" alt="" />` : '<div class="cover"></div>'}
+            ${s.image ? `<img class="cover" src="${esc(s.image)}" loading="lazy" alt="" />` : '<div class="cover station-placeholder" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="7" width="20" height="14" rx="3"/><path d="M4 7 19 1M14 12h5m-5 4h3"/><circle cx="8" cy="14" r="3"/></svg></div>'}
             <div class="station-body">
               <div class="station-title" title="${esc(s.title)}">${esc(s.title)}</div>
               <div class="station-sub" title="${esc(s.subtitle)}">${esc(s.subtitle || '点击播放实时收听')}</div>
-              <div class="row" style="margin-top: 8px;">
-                <button class="sm" onclick="playStation('${esc(s.contentId)}', '${esc(prov)}', '${esc(s.title)}')">播放</button>
-                ${saved
-                  ? `<button class="secondary sm" onclick="removeSaved('${esc(s.contentId)}')">已收藏</button>`
-                  : `<button class="secondary sm" onclick="addSaved('${esc(s.contentId)}', '${esc(prov)}')">+ 收藏</button>`}
-              </div>
+            </div>
+            <div class="row station-actions">
+              ${saved
+                ? `<button class="secondary sm" onclick="removeSaved('${esc(s.contentId)}')">取消收藏</button>`
+                : `<button class="secondary sm" onclick="addSaved('${esc(s.contentId)}', '${esc(prov)}')">+ 收藏</button>`}
+              <button class="sm" onclick="playStation('${esc(s.contentId)}', '${esc(prov)}', '${esc(s.title)}')">播放</button>
             </div>
           </div>
         `;
@@ -544,10 +521,13 @@
       persistConfig(next, '已设为默认电台');
     }
 
-    function editAliases(contentId) {
+    async function editAliases(contentId) {
       const target = config.stations.find(s => s.content_id === contentId);
       if (!target) return;
-      const raw = prompt(`为「${target.title}」设置语音别名（多个用逗号分隔）：`, (target.aliases || []).join(', '));
+      const raw = await panelDialog({
+        title: '编辑语音别名', message: `为「${target.title}」设置别名，多个别名用逗号分隔。`,
+        action: '保存', value: (target.aliases || []).join(', '),
+      });
       if (raw === null) return;
       const aliases = raw.split(/[,，、]/).map(s => s.trim()).filter(Boolean);
       const next = structuredClone(config);
