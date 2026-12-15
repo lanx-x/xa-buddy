@@ -1344,7 +1344,21 @@ export default function App() {
     .filter(Boolean)
 
   return (
-    <div className="xa-shell h-[100dvh] overflow-hidden flex flex-col md:flex-row bg-slate-50 text-slate-800">
+    <div className="h-[100dvh] overflow-hidden flex flex-col bg-slate-50 text-slate-800">
+      {import.meta.env.VITE_DEMO_MODE === 'true' && (
+        <div className="shrink-0 px-4 py-1.5 text-xs bg-amber-50 text-amber-900 border-b border-amber-200/80 flex flex-wrap items-center justify-between gap-2 z-30">
+          <span>当前为免服务器纯前端演示模式（本地模拟数据，可自由体验各项交互与技能面板）</span>
+          <a
+            href="https://github.com/lanx-x/xa-companion"
+            target="_blank"
+            rel="noreferrer"
+            className="font-semibold underline hover:opacity-80"
+          >
+            GitHub 仓库 →
+          </a>
+        </div>
+      )}
+      <div className="xa-shell flex-1 min-h-0 overflow-hidden flex flex-col md:flex-row">
       {toast && createPortal(
         <div className="xa-toast xa-toast-in" data-level={toast.level}
           role={toast.level === 'error' ? 'alert' : 'status'}>
@@ -1492,19 +1506,6 @@ export default function App() {
                 <span>{tab === 'devices' ? '设备中心' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '日志与实时事件'}</span>
               </h2>
               <span className="xa-toolbar-status">在线设备 {onlineCount} / {devices.length}</span>
-            </div>
-          )}
-          {import.meta.env.VITE_DEMO_MODE === 'true' && (
-            <div className="px-5 py-1.5 text-xs bg-amber-50 text-amber-900 border-b border-amber-200/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <span>当前为免服务器纯前端演示模式（本地模拟数据，可自由体验各项交互与技能面板）</span>
-              <a
-                href="https://github.com/lanx-x/xa-companion"
-                target="_blank"
-                rel="noreferrer"
-                className="font-semibold underline hover:opacity-80"
-              >
-                GitHub 仓库 →
-              </a>
             </div>
           )}
           {activePanelSkillId ? (
@@ -4252,6 +4253,7 @@ export default function App() {
           </div>
         </Modal>
       )}
+      </div>
     </div>
   )
 }

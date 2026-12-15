@@ -1,8 +1,12 @@
 import type {
   DeviceSummary,
   DndPolicy,
+  HostedAgentInfo,
+  HttpApiConfig,
+  QueueSnapshot,
   ServerLogEntry,
   SkillSummary,
+  VoiceEngineSnapshot,
 } from './types'
 
 declare global {
@@ -64,6 +68,135 @@ export function installDemoMock() {
   const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/')
   const now = Date.now()
 
+  const XIAOMI_AIVS_HOOK_SVG = `<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
+  <rect x="4" y="14" width="60" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
+  <text x="34" y="30" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
+  <text x="34" y="42" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">+ 原厂识别</text>
+  <line x1="64" y1="32" x2="96" y2="32" stroke="var(--sd-stroke)" stroke-width="1.6"/>
+  <circle r="3" cy="32" fill="var(--sd-stroke)"><animate attributeName="cx" values="67;93" dur="1.3s" repeatCount="indefinite"/></circle>
+  <rect x="96" y="10" width="68" height="44" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.6"/>
+  <text x="130" y="29" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">进程劫持</text>
+  <text x="130" y="43" text-anchor="middle" font-size="7.5" font-weight="600" fill="var(--sd-accent)">按规则过滤</text>
+  <line x1="130" y1="54" x2="130" y2="65" stroke="var(--sd-warn)" stroke-width="1.4" stroke-dasharray="2 2"/>
+  <circle cx="130" cy="64" r="5" fill="var(--sd-warn)" opacity="0.22"><animate attributeName="r" values="4;6.5;4" dur="1.6s" repeatCount="indefinite"/></circle>
+  <path d="M127.5 61.5 L132.5 66.5 M132.5 61.5 L127.5 66.5" stroke="var(--sd-warn)" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="140" y="67.5" font-size="7.5" fill="var(--sd-warn)">丢弃官方响应</text>
+  <line x1="164" y1="32" x2="212" y2="32" stroke="var(--sd-accent)" stroke-width="1.8"/>
+  <circle r="3.2" cy="32" fill="var(--sd-accent)"><animate attributeName="cx" values="167;209" dur="1.1s" repeatCount="indefinite"/></circle>
+  <rect x="212" y="14" width="68" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
+  <text x="246" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">本地技能</text>
+  <text x="246" y="42" text-anchor="middle" font-size="7.5" fill="var(--sd-accent)">独占响应</text>
+</svg>`
+
+  const XIAOMI_LOG_POLL_SVG = `<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
+  <rect x="4" y="18" width="60" height="38" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
+  <text x="34" y="34" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
+  <text x="34" y="46" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">+ 原厂识别</text>
+  <path d="M64 26 L94 18 L192 18" fill="none" stroke="var(--sd-amber)" stroke-width="1.6"/>
+  <circle r="2.8" fill="var(--sd-amber)">
+    <animate attributeName="cx" values="66;94;190" keyTimes="0;0.24;1" dur="1.35s" repeatCount="indefinite"/>
+    <animate attributeName="cy" values="26;18;18" keyTimes="0;0.24;1" dur="1.35s" repeatCount="indefinite"/>
+  </circle>
+  <text x="142" y="13" text-anchor="middle" font-size="7.5" fill="var(--sd-amber)">直接播报</text>
+  <path d="M64 48 L92 52" fill="none" stroke="var(--sd-muted)" stroke-width="1.5"/>
+  <rect x="92" y="34" width="62" height="34" rx="8" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
+  <line x1="100" y1="43" x2="144" y2="43" stroke="var(--sd-muted)" stroke-width="1.8" stroke-linecap="round"/>
+  <line x1="100" y1="51" x2="138" y2="51" stroke="var(--sd-muted)" stroke-width="1.8" stroke-linecap="round"/>
+  <line x1="100" y1="59" x2="146" y2="59" stroke="var(--sd-muted)" stroke-width="1.8" stroke-linecap="round"/>
+  <rect x="98" y="39" width="50" height="4.5" rx="2.2" fill="var(--sd-accent)" opacity="0.55"><animate attributeName="y" values="39;58;39" dur="1.6s" repeatCount="indefinite"/></rect>
+  <text x="123" y="31" text-anchor="middle" font-size="7.2" fill="var(--sd-sub)">轮询日志</text>
+  <line x1="154" y1="52" x2="192" y2="52" stroke="var(--sd-accent)" stroke-width="1.6"/>
+  <circle r="2.8" cy="52" fill="var(--sd-accent)"><animate attributeName="cx" values="157;189" dur="1.35s" repeatCount="indefinite"/></circle>
+  <rect x="192" y="6" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-amber)" stroke-width="1.3"/>
+  <text x="236" y="21" text-anchor="middle" font-size="8.5" font-weight="600" fill="var(--sd-amber)">官方响应</text>
+  <rect x="192" y="40" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.3"/>
+  <text x="236" y="55" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--sd-text)">本地技能响应</text>
+  <text x="236" y="37.5" text-anchor="middle" font-size="7.2" font-weight="700" fill="var(--sd-warn)">⇅ 两者抢答</text>
+</svg>`
+
+  const XIAOMI_AEC_UPLINK_SVG = `<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
+  <rect x="4" y="12" width="64" height="42" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.6"/>
+  <text x="36" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
+  <text x="36" y="44" text-anchor="middle" font-size="7.5" font-weight="600" fill="var(--sd-accent)">纯净 AEC</text>
+  <rect x="78" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="8;24;8" dur="1.0s" repeatCount="indefinite"/><animate attributeName="y" values="29;21;29" dur="1.0s" repeatCount="indefinite"/></rect>
+  <rect x="86" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="20;8;20" dur="1.12s" repeatCount="indefinite"/><animate attributeName="y" values="23;29;23" dur="1.12s" repeatCount="indefinite"/></rect>
+  <rect x="94" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="8;24;8" dur="1.24s" repeatCount="indefinite"/><animate attributeName="y" values="29;21;29" dur="1.24s" repeatCount="indefinite"/></rect>
+  <rect x="102" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="20;8;20" dur="1.36s" repeatCount="indefinite"/><animate attributeName="y" values="23;29;23" dur="1.36s" repeatCount="indefinite"/></rect>
+  <rect x="110" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="8;24;8" dur="1.48s" repeatCount="indefinite"/><animate attributeName="y" values="29;21;29" dur="1.48s" repeatCount="indefinite"/></rect>
+  <text x="96" y="65" text-anchor="middle" font-size="7.5" fill="var(--sd-accent)">纯净音频流</text>
+  <rect x="124" y="12" width="82" height="42" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-stroke)" stroke-width="1.5"/>
+  <text x="165" y="30" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">第三方引擎</text>
+  <text x="165" y="44" text-anchor="middle" font-size="7.5" fill="var(--sd-accent)">独立唤醒+识别</text>
+  <line x1="206" y1="33" x2="228" y2="33" stroke="var(--sd-accent)" stroke-width="1.8"/>
+  <circle r="3" cy="33" fill="var(--sd-accent)"><animate attributeName="cx" values="209;225" dur="1.1s" repeatCount="indefinite"/></circle>
+  <rect x="228" y="15" width="52" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
+  <text x="254" y="31" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">独立</text>
+  <text x="254" y="43" text-anchor="middle" font-size="8" fill="var(--sd-accent)">响应链路</text>
+</svg>`
+
+  const XIAOMI_CLOUD_POLL_SVG = `<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
+  <rect x="4" y="18" width="60" height="38" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
+  <text x="34" y="34" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
+  <text x="34" y="46" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">+ 原厂识别</text>
+  <path d="M64 26 L94 18 L192 18" fill="none" stroke="var(--sd-amber)" stroke-width="1.6"/>
+  <circle r="2.8" fill="var(--sd-amber)">
+    <animate attributeName="cx" values="66;94;190" keyTimes="0;0.24;1" dur="1.4s" repeatCount="indefinite"/>
+    <animate attributeName="cy" values="26;18;18" keyTimes="0;0.24;1" dur="1.4s" repeatCount="indefinite"/>
+  </circle>
+  <text x="142" y="13" text-anchor="middle" font-size="7.5" fill="var(--sd-amber)">直接播报</text>
+  <path d="M64 48 L90 52" fill="none" stroke="var(--sd-muted)" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <rect x="90" y="34" width="68" height="34" rx="11" fill="var(--sd-box-fill)" stroke="var(--sd-stroke)" stroke-width="1.4"/>
+  <text x="124" y="49" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--sd-text)">小米云端</text>
+  <text x="124" y="61" text-anchor="middle" font-size="7.2" fill="var(--sd-accent)">轮询接口</text>
+  <line x1="158" y1="52" x2="192" y2="52" stroke="var(--sd-accent)" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <circle r="2.8" cy="52" fill="var(--sd-accent)"><animate attributeName="cx" values="161;189" dur="1.5s" repeatCount="indefinite"/></circle>
+  <rect x="192" y="6" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-amber)" stroke-width="1.3"/>
+  <text x="236" y="21" text-anchor="middle" font-size="8.5" font-weight="600" fill="var(--sd-amber)">官方响应</text>
+  <rect x="192" y="40" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.3"/>
+  <text x="236" y="55" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--sd-text)">本地技能响应</text>
+  <text x="236" y="37.5" text-anchor="middle" font-size="7.2" font-weight="700" fill="var(--sd-warn)">⇅ 两者抢答</text>
+</svg>`
+
+  const enhancedCaps: NonNullable<DeviceSummary['speaker_caps']> = {
+    inputs: [
+      {
+        id: 'xiaomi_aivs_hook',
+        label: '小米进程劫持',
+        description: '原厂拾音+识别, 结果返回音箱时, 根据规则丢弃官方响应',
+        kind: 'transcript',
+        diagram_svg: XIAOMI_AIVS_HOOK_SVG,
+      },
+      {
+        id: 'xiaomi_log_poll',
+        label: '小米日志监听',
+        description: '原厂拾音+识别, 本地轮询日志获取语音内容, 官方响应和本地响应两者抢答',
+        kind: 'transcript',
+        diagram_svg: XIAOMI_LOG_POLL_SVG,
+      },
+      {
+        id: 'xiaomi_aec_uplink',
+        label: '原厂拾音, 独立识别',
+        description: '原厂拾音, 发送给第三方语音引擎识别. 独立唤醒词及响应链路',
+        kind: 'audio_stream',
+        diagram_svg: XIAOMI_AEC_UPLINK_SVG,
+      },
+    ],
+    outputs: ['pcm_stream', 'media_url', 'native_tts'],
+  }
+
+  const cloudCaps: NonNullable<DeviceSummary['speaker_caps']> = {
+    inputs: [
+      {
+        id: 'xiaomi_cloud_poll',
+        label: '小米云端轮询',
+        description: '通过小米官方云端 API 轮询对话记录, 无需刷改固件. 官方先回答, 本地再打断',
+        kind: 'transcript',
+        diagram_svg: XIAOMI_CLOUD_POLL_SVG,
+      },
+    ],
+    outputs: ['native_tts', 'media_url'],
+  }
+
   const devices: DeviceSummary[] = [
     {
       device_id: 'lx06-demo001',
@@ -88,29 +221,7 @@ export function installDemoMock() {
       input_provider_id: 'xiaomi_aivs_hook',
       input_provider_active: 'xiaomi_aivs_hook',
       input_provider_detail: 'embedded xa-aivs-hook.so active in mico_aivs_lab',
-      speaker_caps: {
-        inputs: [
-          {
-            id: 'xiaomi_aivs_hook',
-            label: '小米进程劫持（推荐）',
-            description: '在音箱 JSON 解析层同步匹配触发词并零漏音丢弃官方回复',
-            kind: 'transcript',
-          },
-          {
-            id: 'xiaomi_log_poll',
-            label: '小米日志监听（兜底）',
-            description: '轮询原厂 ASR 识别日志并配合静音抑制',
-            kind: 'transcript',
-          },
-          {
-            id: 'xiaomi_aec_uplink',
-            label: '原厂拾音 + 独立语音引擎',
-            description: '将音箱原生 AEC 纯净音频上行至 xa-voice 进行自定义唤醒与识别',
-            kind: 'audio_stream',
-          },
-        ],
-        outputs: ['pcm_stream', 'media_url', 'native_tts'],
-      },
+      speaker_caps: enhancedCaps,
     },
     {
       device_id: 'l05b-demo002',
@@ -135,6 +246,7 @@ export function installDemoMock() {
       input_provider_id: 'xiaomi_cloud_poll',
       input_provider_active: 'xiaomi_cloud_poll',
       input_provider_detail: 'Xiaomi MiNA cloud conversation poller',
+      speaker_caps: cloudCaps,
     },
   ]
 
@@ -265,19 +377,39 @@ export function installDemoMock() {
     },
   }
 
-  let httpApiCfg = { enabled: true, token: 'xa-demo-token-2026' }
-  let voiceEngineCfg = {
-    enabled: false,
-    ws_url: 'ws://127.0.0.1:37900/ws/audio',
-    wake_words: ['hey_jarvis'],
-    wake_threshold: 0.5,
+  let httpApiCfg: HttpApiConfig = {
+    enabled: true,
+    token: 'demo-example-token-0000',
+    default_device_id: 'lx06-demo001',
+  }
+  let voiceEngineSnap: VoiceEngineSnapshot = {
+    settings: {
+      enabled: false,
+      url: 'ws://127.0.0.1:37900/ws/audio',
+      token: null,
+      wake_mode: 'pretrained',
+      global_wake_words: ['你好小伴'],
+      oww_models: ['hey_jarvis'],
+      oww_threshold: 0.5,
+      asr_mode: 'local_sensevoice',
+      asr_extra_hotwords: ['小爱伴侣', '打开书房灯'],
+      asr_remote_url: '',
+      asr_remote_api_key: null,
+      asr_remote_model: '',
+      default_tts_voice: 'zh-CN-XiaoxiaoNeural',
+      default_tts_speed: 1.0,
+    },
+    connected: false,
+    last_error: null,
+    active_uplinks: [],
+    available_oww_models: ['alexa', 'hey_jarvis'],
   }
 
-  let nextLogId = 10
+  let nextLogId = 20
   const serverLogs: ServerLogEntry[] = [
     {
       id: 1,
-      ts_ms: now - 180_000,
+      ts_ms: now - 300_000,
       level: 'INFO',
       target: 'xa_server',
       category: 'system',
@@ -285,7 +417,7 @@ export function installDemoMock() {
     },
     {
       id: 2,
-      ts_ms: now - 150_000,
+      ts_ms: now - 285_000,
       level: 'INFO',
       target: 'xa_driver::enhanced',
       category: 'device',
@@ -293,7 +425,7 @@ export function installDemoMock() {
     },
     {
       id: 3,
-      ts_ms: now - 120_000,
+      ts_ms: now - 270_000,
       level: 'INFO',
       target: 'xa_driver::cloud',
       category: 'cloud',
@@ -301,19 +433,67 @@ export function installDemoMock() {
     },
     {
       id: 4,
-      ts_ms: now - 60_000,
+      ts_ms: now - 240_000,
+      level: 'INFO',
+      target: 'xa_skill_schedule',
+      category: 'skill',
+      message: 'refreshed ICS subscriptions url=webcal://calendar.example.local/family.ics events=5',
+    },
+    {
+      id: 5,
+      ts_ms: now - 210_000,
+      level: 'INFO',
+      target: 'xa_server::voice',
+      category: 'voice',
+      message: 'matched voice trigger skill=schedule device_id=lx06-demo001 text="今天有什么日程"',
+    },
+    {
+      id: 6,
+      ts_ms: now - 208_000,
+      level: 'INFO',
+      target: 'xa_server::arbiter',
+      category: 'playback',
+      message: 'speak completed device_id=lx06-demo001 skill=schedule chars=46',
+    },
+    {
+      id: 7,
+      ts_ms: now - 150_000,
+      level: 'INFO',
+      target: 'xa_server::voice',
+      category: 'voice',
+      message: 'matched voice trigger skill=webhook device_id=lx06-demo001 text="打开书房灯"',
+    },
+    {
+      id: 8,
+      ts_ms: now - 149_000,
+      level: 'INFO',
+      target: 'xa_skill_webhook',
+      category: 'skill',
+      message: 'webhook executed rule="打开书房灯" url=http://homeassistant.local:8123/api/webhook/study_light_on status=200',
+    },
+    {
+      id: 9,
+      ts_ms: now - 90_000,
       level: 'INFO',
       target: 'xa_server::voice',
       category: 'voice',
       message: 'matched voice trigger skill=music device_id=lx06-demo001 text="本地播放港乐经典"',
     },
     {
-      id: 5,
-      ts_ms: now - 58_000,
+      id: 10,
+      ts_ms: now - 88_000,
       level: 'INFO',
       target: 'xa_skill_music',
       category: 'playback',
       message: 'started music track playback device_id=lx06-demo001 title=相思风雨中 artist=张学友&汤宝如 duration_sec=252',
+    },
+    {
+      id: 11,
+      ts_ms: now - 30_000,
+      level: 'INFO',
+      target: 'xa_driver::cloud',
+      category: 'cloud',
+      message: 'xiaomi cloud poller heartbeat device_id=l05b-demo002 status=ok',
     },
   ]
 
@@ -336,9 +516,9 @@ export function installDemoMock() {
       name: '家庭 NAS (Jellyfin)',
       kind: 'jellyfin',
       base_url: 'https://nas.example.local:8096',
-      api_key_masked: 'demo****8899',
-      username: 'lanx',
-      user_id: 'demo-user-1',
+      api_key_masked: 'xxxx****0000',
+      username: 'demo',
+      user_id: 'demo-user-0001',
       library_ids: ['music-lib-1'],
       enabled: true,
     },
@@ -414,11 +594,17 @@ export function installDemoMock() {
   let radioNowPlaying: Record<string, unknown> | null = null
 
   let scheduleConfig = {
-    subscriptions: [
+    ics_subscriptions: [
       {
-        id: 'sub-demo-1',
-        name: '家庭与工作日历',
-        url: 'webcal://calendar.example.local/family.ics',
+        id: 'ics-demo-1',
+        name: '家庭共享日历',
+        url: 'webcal://calendar.example.local/family-demo.ics',
+        enabled: true,
+      },
+      {
+        id: 'ics-demo-2',
+        name: '个人工作日历',
+        url: 'https://calendar.example.local/work-demo.ics',
         enabled: true,
       },
     ],
@@ -434,7 +620,7 @@ export function installDemoMock() {
       '7': { enabled: false, time: '09:30' },
     },
     remind_enabled: true,
-    remind_before_min: 15,
+    remind_before_minutes: 15,
     refresh_interval_min: 30,
     default_device_id: 'lx06-demo001',
     summary_prompt_prefix: '早上好，为你播报今天的日程安排：',
@@ -446,7 +632,7 @@ export function installDemoMock() {
       name: 'DeepSeek V3',
       base_url: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
-      api_key_masked: 'sk-****demo',
+      api_key_masked: 'sk-xxxx****0000',
       is_default: true,
     },
     {
@@ -454,7 +640,7 @@ export function installDemoMock() {
       name: '本地 Ollama (Qwen2.5)',
       base_url: 'http://192.168.1.10:11434/v1',
       model: 'qwen2.5:7b',
-      api_key_masked: 'ollama',
+      api_key_masked: 'xxxx****0000',
       is_default: false,
     },
   ]
@@ -516,7 +702,7 @@ export function installDemoMock() {
       {
         name: '书房台式机',
         aliases: ['电脑', '主机', '台式机'],
-        mac: 'AA:BB:CC:DD:EE:FF',
+        mac: '00:11:22:33:44:55',
         broadcast: '192.168.1.255',
         port: 9,
         via_device_id: null as string | null,
@@ -542,10 +728,10 @@ export function installDemoMock() {
 
     // ---- Core API ----
     if (path === '/api/v1/devices' && method === 'GET') {
-      return jsonResp({ devices })
+      return jsonResp(devices)
     }
     if (path === '/api/v1/skills' && method === 'GET') {
-      return jsonResp({ skills })
+      return jsonResp(skills)
     }
     if (path === '/api/v1/skills/meta' && method === 'GET') {
       return jsonResp({
@@ -557,17 +743,21 @@ export function installDemoMock() {
       return jsonResp({ ok: true, count: skills.length })
     }
     if (path === '/api/v1/agent/info' && method === 'GET') {
-      return jsonResp({
+      const info: HostedAgentInfo = {
         available: true,
+        arch: 'aarch64',
         version: '0.1.0-beta.0',
-        arches: ['aarch64', 'armv7'],
-      })
+        sha256: null,
+        size_bytes: 2_841_600,
+        source: 'bundled',
+      }
+      return jsonResp(info)
     }
     if (path === '/api/v1/cloud/xiaomi/status' && method === 'GET') {
       return jsonResp({
         accounts: [
           {
-            user_id: '19288**** (Demo)',
+            user_id: '10000**** (Demo)',
             cloud_devices_count: 2,
             last_sync_ms: Date.now() - 30_000,
             last_error: null,
@@ -584,25 +774,34 @@ export function installDemoMock() {
       return jsonResp(dnd)
     }
     if (path === '/api/v1/system/queue' && method === 'GET') {
-      return jsonResp({
+      const snap: QueueSnapshot = {
+        dnd,
+        dnd_active_now: false,
         devices: devices.map((d) => ({
           device_id: d.device_id,
-          pending: 0,
-          active: d.playback_status === 'playing' ? 'music' : null,
+          active: d.playback_status === 'playing',
+          pending_count: 0,
         })),
-      })
+      }
+      return jsonResp(snap)
     }
     if (path === '/api/v1/system/voice-engine') {
       if (method === 'PUT') {
         const body = await readJsonBody(init)
-        voiceEngineCfg = { ...voiceEngineCfg, ...(body as typeof voiceEngineCfg) }
+        voiceEngineSnap = {
+          ...voiceEngineSnap,
+          settings: {
+            ...voiceEngineSnap.settings,
+            ...(body as Partial<VoiceEngineSnapshot['settings']>),
+          },
+        }
       }
-      return jsonResp(voiceEngineCfg)
+      return jsonResp(voiceEngineSnap)
     }
     if (path === '/api/v1/system/http-api') {
       if (method === 'PUT') {
         const body = await readJsonBody(init)
-        httpApiCfg = { ...httpApiCfg, ...(body as typeof httpApiCfg) }
+        httpApiCfg = { ...httpApiCfg, ...(body as Partial<HttpApiConfig>) }
       }
       return jsonResp(httpApiCfg)
     }
@@ -660,6 +859,17 @@ export function installDemoMock() {
       const dev = devices.find((d) => d.device_id === id)
       if (dev && (body.mode === 'cloud' || body.mode === 'enhanced_lan')) {
         dev.mode = body.mode
+        if (body.mode === 'cloud') {
+          dev.speaker_caps = cloudCaps
+          dev.input_provider_id = 'xiaomi_cloud_poll'
+          dev.input_provider_active = 'xiaomi_cloud_poll'
+          dev.input_provider_detail = 'Xiaomi MiNA cloud conversation poller'
+        } else {
+          dev.speaker_caps = enhancedCaps
+          dev.input_provider_id = 'xiaomi_aivs_hook'
+          dev.input_provider_active = 'xiaomi_aivs_hook'
+          dev.input_provider_detail = 'embedded xa-aivs-hook.so active in mico_aivs_lab'
+        }
       }
       return jsonResp({ ok: true, device: dev })
     }
@@ -671,6 +881,14 @@ export function installDemoMock() {
       if (dev && typeof body.provider_id === 'string') {
         dev.input_provider_id = body.provider_id
         dev.input_provider_active = body.provider_id
+        dev.input_provider_detail =
+          body.provider_id === 'xiaomi_aivs_hook'
+            ? 'embedded xa-aivs-hook.so active in mico_aivs_lab'
+            : body.provider_id === 'xiaomi_log_poll'
+              ? 'polling /tmp/mico_aivs_lab/instruction.log (100ms)'
+              : body.provider_id === 'xiaomi_aec_uplink'
+                ? 'ALSA AEC PCM uplink -> xa-voice (16kHz)'
+                : 'Xiaomi MiNA cloud conversation poller'
       }
       return jsonResp({ ok: true, device: dev })
     }
@@ -854,34 +1072,73 @@ export function installDemoMock() {
         if (method === 'PUT') {
           const b = await readJsonBody(init)
           scheduleConfig = { ...scheduleConfig, ...(b as typeof scheduleConfig) }
+          pushLog('skill', 'xa_skill_schedule', 'updated schedule config (Demo)')
         }
         return jsonResp(scheduleConfig)
       }
       if (sub === '/today') {
+        const d0 = new Date()
+        const d1 = new Date(d0.getTime() + 86_400_000)
+        const fmt = (d: Date) =>
+          `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
         return jsonResp({
-          events: [
+          today: fmt(d0),
+          tomorrow: fmt(d1),
+          today_events: [
             {
-              summary: '产品设计周会',
-              start_local: '10:30',
-              end_local: '11:30',
-              location: '会议室 A',
+              title: '产品设计周会',
+              start_time: '10:30',
               all_day: false,
+              source: '个人工作日历',
+              location: '三楼会议室 A',
             },
             {
-              summary: '傍晚取快递 & 买菜',
-              start_local: '18:30',
-              end_local: '19:00',
-              location: '',
+              title: '牙科复诊预约',
+              start_time: '15:00',
               all_day: false,
+              source: '家庭共享日历',
+              location: '示例口腔诊所',
+            },
+            {
+              title: '傍晚取快递 & 买菜',
+              start_time: '18:30',
+              all_day: false,
+              source: '家庭共享日历',
+              location: '',
+            },
+          ],
+          tomorrow_events: [
+            {
+              title: '物业水电费缴纳截止',
+              start_time: '',
+              all_day: true,
+              source: '家庭共享日历',
+              location: '',
+            },
+            {
+              title: '线上技术分享会',
+              start_time: '14:00',
+              all_day: false,
+              source: '个人工作日历',
+              location: '线上会议',
             },
           ],
         })
       }
       if (sub === '/ics/refresh' && method === 'POST') {
-        return jsonResp({ ok: true, events: 2 })
+        pushLog(
+          'skill',
+          'xa_skill_schedule',
+          'refreshed ICS subscriptions url=webcal://calendar.example.local/family-demo.ics events=5',
+        )
+        return jsonResp({ ok: true, count: 5 })
       }
       if (sub === '/test-summary' && method === 'POST') {
-        return jsonResp({ ok: true, text: '早上好，今天共有 2 个日程：10点30分产品设计周会，18点30分傍晚取快递。' })
+        pushLog('playback', 'xa_skill_schedule', 'demo spoke daily schedule summary')
+        return jsonResp({
+          ok: true,
+          text: '早上好，今天共有 3 个日程：10点30分产品设计周会，15点牙科复诊预约，18点30分傍晚取快递。',
+        })
       }
       return jsonResp({ ok: true })
     }
@@ -896,7 +1153,7 @@ export function installDemoMock() {
             name: String(b.name || '新模型'),
             base_url: String(b.base_url || ''),
             model: String(b.model || ''),
-            api_key_masked: 'sk-****',
+            api_key_masked: 'sk-xxxx****0000',
             is_default: false,
           })
           return jsonResp({ ok: true })
