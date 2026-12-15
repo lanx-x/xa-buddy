@@ -84,6 +84,22 @@ pub struct SkillPathsMeta {
     pub custom_skills_dir: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillDeployInfo {
+    pub server_version: String,
+    pub os: String,
+    pub arch: String,
+    pub libc: String,
+    pub in_docker: bool,
+    pub rust_target: String,
+    pub go_os: String,
+    pub go_arch: String,
+    pub static_binary_required: bool,
+    pub custom_skills_dir: String,
+    pub deploy_endpoint: String,
+    pub binary_deploy_endpoint: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSkillEntry {
     pub id: String,
@@ -235,6 +251,45 @@ impl SkillManager {
         }
     }
 
+    /// Returns host platform & binary target metadata so developers, CI pipelines,
+    /// or AI agents can compile the exact matching binary and deploy it via HTTP.
+    pub fn deploy_info(&self) -> SkillDeployInfo {
+        let paths = self.paths_meta();
+        let os = std::env::consts::OS.to_string();
+        let arch = std::env::consts::ARCH.to_string();
+        let in_docker = Path::new("/.dockerenv").exists();
+        let libc = detect_host_libc(&os).to_string();
+        let rust_target = recommend_rust_target(&os, &arch, &libc);
+        let go_os = match os.as_str() {
+            "macos" => "darwin",
+            other => other,
+        }
+        .to_string();
+        let go_arch = match arch.as_str() {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            "arm" => "arm",
+            other => other,
+        }
+        .to_string();
+        let static_binary_required = libc == "musl";
+
+        SkillDeployInfo {
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            os,
+            arch,
+            libc,
+            in_docker,
+            rust_target,
+            go_os,
+            go_arch,
+            static_binary_required,
+            custom_skills_dir: paths.custom_skills_dir,
+            deploy_endpoint: "/api/v1/skills/deploy".to_string(),
+            binary_deploy_endpoint: "/api/v1/skills/{id}/binary".to_string(),
+        }
+    }
+
     pub fn get_logs(&self, skill_id: &str, tail: usize) -> Vec<SkillLogEntry> {
         let guard = self.logs.read().unwrap_or_else(|e| e.into_inner());
         let Some(buf) = guard.get(skill_id) else {
@@ -342,10 +397,16 @@ impl SkillManager {
             let (manifest, _) = load_manifest(&pkg_root.join("skill.toml"))?;
             let skill_id = manifest.id.clone();
 
+            let ep = pkg_root.join(&manifest.entrypoint);
+            if ep.is_file() {
+                if let Ok(head) = read_file_head(&ep, 64) {
+                    validate_binary_for_host(&head, &self.deploy_info())?;
+                }
+            }
+
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let ep = pkg_root.join(&manifest.entrypoint);
                 if ep.is_file() {
                     let mut perms = std::fs::metadata(&ep)?.permissions();
                     perms.set_mode(0o755);
@@ -380,6 +441,85 @@ impl SkillManager {
         let res = self.scan_and_start_locked(false).await?;
         self.persist_state().await?;
         Ok(res)
+    }
+
+    /// Replaces the executable binary of an existing custom skill (`data/custom-skills/<id>`)
+    /// and hot-restarts it without requiring a full `.zip` re-upload.
+    pub async fn deploy_skill_binary(
+        self: &Arc<Self>,
+        skill_id: &str,
+        binary_bytes: &[u8],
+    ) -> Result<SkillSummary> {
+        if binary_bytes.is_empty() {
+            bail!("uploaded binary is empty");
+        }
+        const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
+        if binary_bytes.len() > MAX_BINARY_BYTES {
+            bail!("uploaded binary exceeds 64 MiB limit");
+        }
+        if skill_id.is_empty()
+            || skill_id.contains('/')
+            || skill_id.contains('\\')
+            || skill_id.contains("..")
+        {
+            bail!("invalid skill_id `{skill_id}`");
+        }
+
+        validate_binary_for_host(binary_bytes, &self.deploy_info())?;
+
+        let _guard = self.lifecycle_lock.lock().await;
+        let skill_dir = self.custom_skills_dir.join(skill_id);
+        let manifest_path = skill_dir.join("skill.toml");
+        if !manifest_path.is_file() {
+            bail!(
+                "custom skill `{skill_id}` not found in `{}`; upload a .zip package containing skill.toml via POST /api/v1/skills/deploy first",
+                self.custom_skills_dir.display()
+            );
+        }
+        let (manifest, _) = load_manifest(&manifest_path)?;
+        let rel_ep = Path::new(&manifest.entrypoint);
+        if rel_ep.is_absolute()
+            || rel_ep
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("unsafe entrypoint path `{}`", manifest.entrypoint);
+        }
+        let target_ep = skill_dir.join(rel_ep);
+        if let Some(parent) = target_ep.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        // Stop running instance before overwriting executable (avoids ETXTBSY on Linux)
+        let prev_running = {
+            let mut map = self.skills.write().await;
+            map.get_mut(skill_id).and_then(|s| s.running.take())
+        };
+        if let Some(old) = prev_running {
+            stop_child_gracefully(skill_id, old).await;
+        }
+
+        let tmp_path = target_ep.with_extension(format!("tmp-{}", Uuid::new_v4()));
+        std::fs::write(&tmp_path, binary_bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tmp_path)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp_path, perms)?;
+        }
+        std::fs::rename(&tmp_path, &target_ep)?;
+
+        {
+            let mut tombstones = self.uninstalled.write().await;
+            tombstones.remove(skill_id);
+        }
+
+        let list = self.scan_and_start_locked(false).await?;
+        self.persist_state().await?;
+        list.into_iter()
+            .find(|s| s.id == skill_id)
+            .ok_or_else(|| anyhow::anyhow!("skill `{skill_id}` did not appear after binary deploy"))
     }
 
     async fn scan_and_start_locked(
@@ -2161,4 +2301,163 @@ mod tests {
         assert!(matches_voice_trigger(&skill, "听音乐之声"));
         assert!(!matches_voice_trigger(&skill, "今天天气怎么样"));
     }
+
+    #[test]
+    fn validates_uploaded_binary_format_and_arch_against_host() {
+        let linux_x64 = SkillDeployInfo {
+            server_version: "0.1.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            libc: "musl".into(),
+            in_docker: true,
+            rust_target: "x86_64-unknown-linux-musl".into(),
+            go_os: "linux".into(),
+            go_arch: "amd64".into(),
+            static_binary_required: true,
+            custom_skills_dir: "data/custom-skills".into(),
+            deploy_endpoint: "/api/v1/skills/deploy".into(),
+            binary_deploy_endpoint: "/api/v1/skills/{id}/binary".into(),
+        };
+
+        let macho = [0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0];
+        let err = validate_binary_for_host(&macho, &linux_x64).unwrap_err();
+        assert!(err.to_string().contains("x86_64-unknown-linux-musl"));
+
+        let mut elf_x64 = [0u8; 24];
+        elf_x64[..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf_x64[18] = 0x3E;
+        assert!(validate_binary_for_host(&elf_x64, &linux_x64).is_ok());
+
+        let mut elf_arm64 = [0u8; 24];
+        elf_arm64[..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf_arm64[18] = 0xB7;
+        assert!(validate_binary_for_host(&elf_arm64, &linux_x64).is_err());
+
+        assert!(validate_binary_for_host(b"#!/bin/sh\necho hi\n", &linux_x64).is_ok());
+    }
+}
+
+fn detect_host_libc(os: &str) -> &'static str {
+    if os == "macos" {
+        return "darwin";
+    }
+    if os == "windows" {
+        return "msvc";
+    }
+    if cfg!(target_env = "musl")
+        || Path::new("/etc/alpine-release").exists()
+        || Path::new("/lib/ld-musl-x86_64.so.1").exists()
+        || Path::new("/lib/ld-musl-aarch64.so.1").exists()
+    {
+        "musl"
+    } else {
+        "gnu"
+    }
+}
+
+fn recommend_rust_target(os: &str, arch: &str, libc: &str) -> String {
+    match (os, arch, libc) {
+        ("linux", "x86_64", "musl") => "x86_64-unknown-linux-musl".to_string(),
+        ("linux", "aarch64", "musl") => "aarch64-unknown-linux-musl".to_string(),
+        ("linux", "arm", "musl") => "armv7-unknown-linux-musleabihf".to_string(),
+        ("linux", "x86_64", _) => "x86_64-unknown-linux-gnu".to_string(),
+        ("linux", "aarch64", _) => "aarch64-unknown-linux-gnu".to_string(),
+        ("macos", "aarch64", _) => "aarch64-apple-darwin".to_string(),
+        ("macos", "x86_64", _) => "x86_64-apple-darwin".to_string(),
+        ("windows", "x86_64", _) => "x86_64-pc-windows-msvc".to_string(),
+        _ => format!("{arch}-unknown-{os}-{libc}"),
+    }
+}
+
+fn read_file_head(path: &Path, max_len: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; max_len];
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn validate_binary_for_host(bytes: &[u8], info: &SkillDeployInfo) -> Result<()> {
+    if bytes.len() < 4 || bytes.starts_with(b"#!") {
+        return Ok(());
+    }
+    let magic = &bytes[..4];
+    let is_elf = magic == [0x7F, b'E', b'L', b'F'];
+    let is_macho = matches!(
+        magic,
+        [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    );
+    let is_pe = bytes.starts_with(b"MZ");
+
+    match info.os.as_str() {
+        "linux" => {
+            if is_macho {
+                bail!(
+                    "binary format mismatch: uploaded Mach-O (macOS) binary, but server runs linux/{} ({}); compile for rust_target=`{}` or GOOS={} GOARCH={}",
+                    info.arch,
+                    info.libc,
+                    info.rust_target,
+                    info.go_os,
+                    info.go_arch
+                );
+            }
+            if is_pe {
+                bail!(
+                    "binary format mismatch: uploaded Windows PE binary, but server runs linux/{} ({}); compile for rust_target=`{}`",
+                    info.arch,
+                    info.libc,
+                    info.rust_target
+                );
+            }
+            if is_elf && bytes.len() >= 20 {
+                let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+                let bin_arch = match e_machine {
+                    0x3E => Some("x86_64"),
+                    0xB7 => Some("aarch64"),
+                    0x28 => Some("arm"),
+                    _ => None,
+                };
+                if let Some(ba) = bin_arch {
+                    if ba != info.arch {
+                        bail!(
+                            "binary architecture mismatch: uploaded linux/{ba}, but server runs linux/{} (rust_target=`{}`)",
+                            info.arch,
+                            info.rust_target
+                        );
+                    }
+                }
+            }
+        }
+        "macos" => {
+            if is_elf {
+                bail!(
+                    "binary format mismatch: uploaded Linux ELF binary, but server runs macos/{} (rust_target=`{}`)",
+                    info.arch,
+                    info.rust_target
+                );
+            }
+            if is_pe {
+                bail!(
+                    "binary format mismatch: uploaded Windows PE binary, but server runs macos/{}",
+                    info.arch
+                );
+            }
+        }
+        "windows" => {
+            if is_elf || is_macho {
+                bail!(
+                    "binary format mismatch: uploaded Unix binary, but server runs windows/{}",
+                    info.arch
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

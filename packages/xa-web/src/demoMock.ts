@@ -866,8 +866,60 @@ export function installDemoMock() {
         custom_skills_dir: 'data/custom-skills',
       })
     }
+    if (path === '/api/v1/skills/deploy/info' && method === 'GET') {
+      return jsonResp({
+        server_version: '0.1.0-beta.0',
+        os: 'linux',
+        arch: 'x86_64',
+        libc: 'musl',
+        in_docker: true,
+        rust_target: 'x86_64-unknown-linux-musl',
+        go_os: 'linux',
+        go_arch: 'amd64',
+        static_binary_required: true,
+        custom_skills_dir: 'data/custom-skills',
+        deploy_endpoint: '/api/v1/skills/deploy',
+        binary_deploy_endpoint: '/api/v1/skills/{id}/binary',
+      })
+    }
+    if (path === '/api/v1/skills/deploy' && method === 'POST') {
+      pushLog('skill', 'xa_server::skills', 'deployed skill zip via /api/v1/skills/deploy (Demo)')
+      return jsonResp({ ok: true, skills })
+    }
+    const skillBinaryMatch = path.match(/^\/api\/v1\/skills\/([^/]+)\/binary$/)
+    if (skillBinaryMatch && method === 'PUT') {
+      const sid = decodeURIComponent(skillBinaryMatch[1])
+      const skill = skills.find((s) => s.id === sid)
+      if (!skill) return jsonResp({ error: `custom skill \`${sid}\` not found` }, 400)
+      pushLog('skill', 'xa_server::skills', `deployed custom skill binary skill=${sid} (Demo)`)
+      return jsonResp({ ok: true, skill })
+    }
     if (path === '/api/v1/skills/rescan' && method === 'POST') {
       return jsonResp({ ok: true, count: skills.length })
+    }
+    if (path === '/api/v1/skills/install' && method === 'POST') {
+      if (!skills.some((s) => s.id === 'gua-skill')) {
+        skills.push({
+          id: 'gua-skill',
+          name: '买瓜技能（示例）',
+          version: '0.1.0',
+          description: '通过拖拽上传安装的自定义演示技能',
+          icon: '🍉',
+          source: 'custom',
+          enabled: true,
+          status: 'running',
+          ui_mount: null,
+          api_mount: '/skills/gua-skill/api',
+          triggers: {
+            priority: 50,
+            keywords: ['这瓜保熟吗'],
+            regex: [],
+            events: [],
+          },
+        })
+      }
+      pushLog('skill', 'xa_server::skills', 'installed custom skill zip gua-skill (Demo)')
+      return jsonResp({ ok: true, id: 'gua-skill' })
     }
     if (path === '/api/v1/agent/info' && method === 'GET') {
       const info: HostedAgentInfo = {

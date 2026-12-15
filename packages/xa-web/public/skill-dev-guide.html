@@ -63,23 +63,24 @@
       body {
         margin: 0;
         font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
-        font-size: 13px;
+        font-size: 13.5px;
         background: var(--bg);
         color: var(--text);
-        line-height: 1.7;
+        line-height: 1.75;
         -webkit-font-smoothing: antialiased;
       }
 
       .wrap {
-        max-width: 900px;
+        width: 100%;
+        max-width: 1180px;
         margin: 0 auto;
-        padding: 32px 20px 72px;
+        padding: 36px clamp(20px, 4vw, 48px) 84px;
       }
 
       header {
         background: transparent;
-        padding: 0 0 20px;
-        margin-bottom: 20px;
+        padding: 0 0 22px;
+        margin-bottom: 24px;
         border-bottom: 1px solid var(--border);
       }
 
@@ -139,8 +140,8 @@
         background: var(--card);
         border: 1px solid var(--border);
         border-radius: 8px;
-        padding: 20px 24px;
-        margin-bottom: 16px;
+        padding: 24px 28px;
+        margin-bottom: 20px;
       }
 
       h2 {
@@ -153,6 +154,13 @@
       h3 {
         margin: 16px 0 8px;
         font-size: 13px;
+        font-weight: 600;
+        color: var(--text-strong);
+      }
+
+      h4 {
+        margin: 14px 0 6px;
+        font-size: 12.5px;
         font-weight: 600;
         color: var(--text-strong);
       }
@@ -252,6 +260,85 @@
       .tip strong {
         color: var(--accent-text);
       }
+
+      .lang-tabs {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 7px;
+        background: var(--card-subtle);
+        border: 1px solid var(--border);
+        margin: 4px 0 12px;
+      }
+
+      .lang-tab {
+        height: 28px;
+        padding: 0 12px;
+        border: 1px solid transparent;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 12.5px;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+        transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+      }
+
+      .lang-tab:hover {
+        color: var(--text-strong);
+      }
+
+      .lang-tab[aria-selected="true"] {
+        background: var(--accent);
+        color: #ffffff;
+        border-color: var(--accent);
+      }
+
+      .lang-panel[hidden] {
+        display: none;
+      }
+
+      .section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 10px;
+      }
+
+      .section-head h2 {
+        margin: 0;
+      }
+
+      .copy-btn {
+        height: 28px;
+        padding: 0 11px;
+        border-radius: 5px;
+        border: 1px solid var(--accent);
+        background: var(--accent);
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .copy-btn:hover {
+        opacity: 0.9;
+      }
+
+      /* Built-in lightweight syntax highlighting (works offline & in dark/light themes) */
+      .hl-kw  { color: #7dd3fc; }
+      .hl-ty  { color: #fcd34d; }
+      .hl-str { color: #86efac; }
+      .hl-num { color: #f9a8d4; }
+      .hl-cmt { color: #64748b; font-style: italic; }
+      .hl-key { color: #93c5fd; }
+      .hl-sec { color: #c4b5fd; font-weight: 600; }
+      .hl-pre { color: #f472b6; }
     </style>
   </head>
   <body>
@@ -264,38 +351,51 @@
           </div>
           <button type="button" class="theme-btn" id="themeToggle">切换主题</button>
         </div>
-        <p>基于微内核 HTTP 回调协议，使用 Rust 编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
+        <p>基于微内核 HTTP 回调协议，支持使用 Rust / Go / C / C++ 等语言编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
       </header>
+
+      <section id="ai-prompt">
+        <div class="section-head">
+          <h2>快速开始：AI Prompt 模板 <span class="badge">Cursor / Claude Code / Codex</span></h2>
+          <button type="button" class="copy-btn" id="copyPromptBtn">复制 Prompt</button>
+        </div>
+        <p>可以直接将下方提示词发给 AI 编程助手，按规范生成代码、根据服务端平台自动编译并一键部署：</p>
+        <pre><code id="aiPromptCode">请使用 Rust（或 Go / C）开发一个 xa-buddy 自定义技能，目录名为 gua-skill：
+1. 开发规范请严格参考：https://lanx-x.github.io/xa-buddy/skill-dev-guide.html
+2. 触发关键词：["这瓜保熟吗"]，优先级 50, 语音命中后回复："我开水果摊的，能卖给你生瓜蛋子"
+3. 查询服务器的部署接口, 编写恰当的脚本和方便的make命令执行构建、打包和部署
+4. 未指定服务器时使用localhost </code></pre>
+      </section>
 
       <section id="overview">
         <h2>1. 目录结构</h2>
         <p>每个自定义技能是一个独立目录，存放在相对目录 <code>data/custom-skills/&lt;skill_id&gt;/</code> 中，打包为 <code>.zip</code> 上传时同样遵循此结构：</p>
-        <pre><code>my-skill/
+        <pre><code>gua-skill/
 ├── skill.toml          # 必填：技能元信息、入口路径与语音触发规则
 ├── bin/
-│   └── my-skill        # 必填：Rust 编译后的独立可执行文件（chmod +x）
+│   └── gua-skill       # 必填：编译后的独立可执行文件（chmod +x）
 ├── icon.svg            # 可选：自定义图标（也可在 skill.toml 直接填 Emoji）
 └── ui/                 # 可选：独立 Web 面板静态目录（嵌入到侧边栏面板展示）
     └── index.html</code></pre>
         <div class="tip">
-          <strong>关于构建与优先级</strong>：服务端与 Docker（Alpine）镜像仅运行独立原生二进制，使用 Rust 编译即可做到零运行时依赖；面向 Docker 容器部署时建议使用 <code>musl</code> 目标静态编译。<code>data/custom-skills</code> 优先级高于内置 <code>skills/</code> 目录，同 ID 技能会覆盖内置版本。
+          <strong>关于构建与优先级</strong>：服务端与 Docker（Alpine）镜像仅运行独立原生二进制，使用 Rust / Go / C / C++ 等编译即可做到零运行时依赖；面向 Docker 容器部署时建议使用静态编译（如 Rust <code>musl</code> 目标或 Go <code>CGO_ENABLED=0</code>）。<code>data/custom-skills</code> 优先级高于内置 <code>skills/</code> 目录，同 ID 技能会覆盖内置版本。
         </div>
       </section>
 
       <section id="manifest">
         <h2>2. skill.toml 规范</h2>
-        <pre><code>id = "my-skill"                       # 唯一 ID（字母/数字/-/_，最长 64 字符）
-name = "我的自定义技能"                 # 界面展示名称
+        <pre><code class="lang-toml">id = "gua-skill"                      # 唯一 ID（字母/数字/-/_，最长 64 字符）
+name = "买瓜技能"                       # 界面展示名称
 version = "0.1.0"                     # 语义化版本号
-description = "一句话描述技能功能"
-icon = "✨"                           # Emoji、相对路径（如 icon.svg）或 URL
-entrypoint = "bin/my-skill"           # 相对技能目录的可执行入口路径
+description = "测试自定义语音回复技能"
+icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
+entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路径
 # ui_dir = "ui"                       # 可选：独立管理面板静态目录
 
 [triggers]
 priority = 50                         # 匹配优先级（越大越先匹配）
-keywords = ["查一下快递", "我的测试"]    # 命中即触发并同步到音箱端边缘预抢占
-regex = ["^(?:请)?帮我查(.+)$"]        # Rust 正则表达式（非通配正则同步到边缘预抢占）
+keywords = ["这瓜保熟吗"]               # 命中即触发并同步到音箱端边缘预抢占
+regex = []                            # 可选：Rust 正则表达式（非通配正则同步到边缘预抢占）
 events = []                           # 可选订阅：["playback_finished", "playback_state_changed"]
 wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词</code></pre>
       </section>
@@ -324,11 +424,11 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
         <ul>
           <li><code>GET /health</code>（必填）：启动后 6 秒内返回 HTTP 200（如 <code>{"status":"ok"}</code>），否则视为启动失败。若技能有动态触发词，可返回 <code>{"status":"ok","dynamic_triggers":{"keywords":[...],"regex":[...]}}</code>。</li>
           <li><code>POST /invoke/voice</code>（核心）：语音命中触发规则时调用。
-            <pre><code>// Request
-{"device_id": "lx06-xxx", "dialog_id": "dlg-1", "text": "查一下快递", "voiceprint_name": ""}
+            <pre><code class="lang-json">// Request
+{"device_id": "lx06-xxx", "dialog_id": "dlg-1", "text": "这瓜保熟吗", "voiceprint_name": ""}
 
 // Response（handled=true 表示已接管，reply 非空时自动通过音箱播报）
-{"handled": true, "reply": "你的快递已到达驿站"}</code></pre>
+{"handled": true, "reply": "我开水果摊的，能卖给你生瓜蛋子"}</code></pre>
           </li>
           <li><code>POST /invoke/event</code>（可选）：订阅了 <code>events</code> 时收到播放状态事件。</li>
           <li><code>POST /config/reload</code>（可选）：用户在 Web 弹窗保存配置后通知热重载。</li>
@@ -348,106 +448,186 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
         </ul>
       </section>
 
-      <section id="rust-example">
-        <h2>6. Rust 最小可运行示例 <span class="badge">单文件独立二进制</span></h2>
-        <p>新建独立 Cargo 工程（若在本仓库内开发也可直接复用 <code>xa-skill-sdk</code>）：</p>
-        <h3>Cargo.toml</h3>
-        <pre><code>[package]
-name = "my-skill"
-version = "0.1.0"
-edition = "2021"
+      <section id="examples">
+        <h2>6. 最小可运行示例 <span class="badge">单文件独立二进制</span></h2>
+        <p>任何可编译为独立原生二进制并支持 HTTP 的语言（Rust / Go / C / C++ 等）均可开发自定义技能，以下提供 Rust、Go 与 C 的最小可运行示例：</p>
 
-[dependencies]
-axum = "0.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
+        <div class="lang-tabs" role="tablist" aria-label="示例语言切换">
+          <button type="button" class="lang-tab" role="tab" id="tab-rust" aria-controls="panel-rust" aria-selected="true" data-lang="rust">Rust</button>
+          <button type="button" class="lang-tab" role="tab" id="tab-go" aria-controls="panel-go" aria-selected="false" data-lang="go">Go</button>
+          <button type="button" class="lang-tab" role="tab" id="tab-c" aria-controls="panel-c" aria-selected="false" data-lang="c">C</button>
+        </div>
 
-        <h3>src/main.rs</h3>
-        <pre><code>use std::env;
-use std::sync::Arc;
-
-use axum::{
-    extract::State,
-    http::{header, HeaderMap, StatusCode},
-    routing::{get, post},
-    Json, Router,
-};
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize)]
-struct VoiceRequest {
-    device_id: String,
-    dialog_id: String,
-    text: String,
-}
+        <div class="lang-panel" id="panel-rust" role="tabpanel" aria-labelledby="tab-rust">
+          <p>依赖 <code>axum</code>、<code>tokio</code>、<code>serde</code>、<code>serde_json</code>（在仓库内开发也可直接复用 <code>xa-skill-sdk</code>）：</p>
+          <h3>src/main.rs</h3>
+          <pre><code class="lang-rust">use axum::{extract::State, http::{header, HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
+use serde::Serialize;
+use serde_json::{json, Value};
 
 #[derive(Serialize)]
-struct VoiceResponse {
-    handled: bool,
-    reply: Option&lt;String&gt;,
-}
+struct VoiceResp { handled: bool, reply: &amp;'static str }
 
-async fn health() -&gt; Json&lt;serde_json::Value&gt; {
-    Json(serde_json::json!({ "status": "ok" }))
-}
+async fn health() -&gt; Json&lt;Value&gt; { Json(json!({ "status": "ok" })) }
 
-async fn invoke_voice(
-    State(secret): State&lt;Arc&lt;String&gt;&gt;,
+async fn invoke(
+    State(auth): State&lt;String&gt;,
     headers: HeaderMap,
-    Json(req): Json&lt;VoiceRequest&gt;,
-) -&gt; Result&lt;Json&lt;VoiceResponse&gt;, StatusCode&gt; {
-    let expected = format!("Bearer {}", secret);
-    let authed = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == expected)
-        .unwrap_or(false);
-    if !authed {
+    Json(_req): Json&lt;Value&gt;,
+) -&gt; Result&lt;Json&lt;VoiceResp&gt;, StatusCode&gt; {
+    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(&amp;auth) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-
-    eprintln!(
-        "[my-skill] device={} dialog={} text={}",
-        req.device_id, req.dialog_id, req.text
-    );
-    Ok(Json(VoiceResponse {
-        handled: true,
-        reply: Some(format!("已收到自定义技能指令：{}", req.text)),
-    }))
+    Ok(Json(VoiceResp { handled: true, reply: "我开水果摊的，能卖给你生瓜蛋子" }))
 }
 
 #[tokio::main]
 async fn main() {
-    let addr = env::var("XA_SKILL_LISTEN_ADDR").expect("XA_SKILL_LISTEN_ADDR is required");
-    let secret = Arc::new(env::var("XA_SKILL_SECRET").unwrap_or_default());
-
+    let addr = std::env::var("XA_SKILL_LISTEN_ADDR").expect("missing listen addr");
+    let auth = format!("Bearer {}", std::env::var("XA_SKILL_SECRET").unwrap_or_default());
     let app = Router::new()
         .route("/health", get(health))
-        .route("/invoke/voice", post(invoke_voice))
-        .with_state(secret);
-
-    let listener = tokio::net::TcpListener::bind(&amp;addr)
-        .await
-        .expect("failed to bind listen address");
-    eprintln!("[my-skill] listening on {addr}");
-    axum::serve(listener, app).await.expect("server error");
+        .route("/invoke/voice", post(invoke))
+        .with_state(auth);
+    let listener = tokio::net::TcpListener::bind(&amp;addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
 }</code></pre>
 
-        <h3>编译为独立二进制</h3>
-        <pre><code># 本机运行
-cargo build --release
-cp target/release/my-skill my-skill/bin/my-skill
+          <h3>编译为独立二进制</h3>
+          <pre><code class="lang-bash"># 本机编译
+cargo build --release &amp;&amp; cp target/release/gua-skill gua-skill/bin/gua-skill
 
 # 面向 Alpine Docker 容器静态编译（x86_64 / aarch64）
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl</code></pre>
+        </div>
+
+        <div class="lang-panel" id="panel-go" role="tabpanel" aria-labelledby="tab-go" hidden>
+          <p>仅依赖 Go 标准库，零第三方依赖，单文件即可静态编译：</p>
+          <h3>main.go</h3>
+          <pre><code class="lang-go">package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+)
+
+type voiceReq struct {
+	DeviceID string `json:"device_id"`
+	DialogID string `json:"dialog_id"`
+	Text     string `json:"text"`
+}
+
+func main() {
+	addr := os.Getenv("XA_SKILL_LISTEN_ADDR")
+	auth := "Bearer " + os.Getenv("XA_SKILL_SECRET")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("/invoke/voice", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != auth {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var req voiceReq
+		if err := json.NewDecoder(r.Body).Decode(&amp;req); err != nil {
+			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			return
+		}
+		log.Printf("[gua-skill] device=%s text=%s", req.DeviceID, req.Text)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"handled": true,
+			"reply":   "我开水果摊的，能卖给你生瓜蛋子",
+		})
+	})
+
+	log.Fatal(http.ListenAndServe(addr, mux))
+}</code></pre>
+
+          <h3>编译为独立二进制</h3>
+          <pre><code class="lang-bash"># 本机编译
+CGO_ENABLED=0 go build -o gua-skill/bin/gua-skill main.go
+
+# 面向 Alpine Docker 容器交叉编译（amd64 / arm64）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.go</code></pre>
+        </div>
+
+        <div class="lang-panel" id="panel-c" role="tabpanel" aria-labelledby="tab-c" hidden>
+          <p>仅依赖 POSIX Socket 标准库，零外部依赖，极小二进制体积：</p>
+          <h3>main.c</h3>
+          <pre><code class="lang-c">#include &lt;arpa/inet.h&gt;
+#include &lt;netinet/in.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+#include &lt;sys/socket.h&gt;
+#include &lt;unistd.h&gt;
+
+static void send_json(int fd, int status, const char *body) {
+    char resp[1024];
+    int n = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+        status, strlen(body), body);
+    write(fd, resp, (size_t)n);
+}
+
+int main(void) {
+    const char *addr = getenv("XA_SKILL_LISTEN_ADDR");
+    const char *secret = getenv("XA_SKILL_SECRET");
+    const char *colon = addr ? strrchr(addr, ':') : NULL;
+    if (!colon) return 1;
+
+    char auth[256];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", secret ? secret : "");
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &amp;on, sizeof(on));
+
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(colon + 1)) };
+    sa.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (bind(srv, (struct sockaddr *)&amp;sa, sizeof(sa)) &lt; 0 || listen(srv, 16) &lt; 0) return 1;
+
+    for (;;) {
+        int cli = accept(srv, NULL, NULL);
+        if (cli &lt; 0) continue;
+        char buf[4096] = {0};
+        read(cli, buf, sizeof(buf) - 1);
+
+        if (strncmp(buf, "GET /health", 11) == 0) {
+            send_json(cli, 200, "{\"status\":\"ok\"}");
+        } else if (strncmp(buf, "POST /invoke/voice", 18) == 0) {
+            if (!strstr(buf, auth)) {
+                send_json(cli, 401, "{\"error\":\"unauthorized\"}");
+            } else {
+                send_json(cli, 200, "{\"handled\":true,\"reply\":\"我开水果摊的，能卖给你生瓜蛋子\"}");
+            }
+        } else {
+            send_json(cli, 404, "{\"error\":\"not found\"}");
+        }
+        close(cli);
+    }
+}</code></pre>
+
+          <h3>编译为独立二进制</h3>
+          <pre><code class="lang-bash"># 本机编译
+cc -O2 -Wall -o gua-skill/bin/gua-skill main.c
+
+# 面向 Alpine Docker 容器静态编译（Linux musl）
+gcc -O2 -static -o gua-skill/bin/gua-skill main.c</code></pre>
+        </div>
       </section>
 
       <section id="mount">
         <h2>7. 挂载与部署方式</h2>
         <h3>方式 A：直接运行（开发推荐）</h3>
-        <pre><code># 默认自动扫描相对目录 data/custom-skills/
+        <pre><code class="lang-bash"># 默认自动扫描相对目录 data/custom-skills/
 xa-server
 
 # 或指定其他相对路径
@@ -456,15 +636,132 @@ xa-server --custom-skills-dir ./my-skills
 XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
 
         <h3>方式 B：Docker 部署挂载</h3>
-        <pre><code>docker run -d --name xa-server \
+        <pre><code class="lang-bash">docker run -d --name xa-server \
   -p 37890:37890 \
   -v ./data:/app/data \
   -v ./my-skills:/app/data/custom-skills \
   ghcr.io/lanx-x/xa-buddy:latest</code></pre>
+        <div class="tip">
+          <strong>注意（Alpine 镜像需编译为 musl 二进制）</strong>：官方 Docker 镜像基于 <code>Alpine Linux</code>（不含 <code>glibc</code>），在容器中运行自定义技能（无论是目录挂载还是 <code>.zip</code> 上传）均需编译为 <strong>Linux musl 静态二进制</strong>（如 Rust 使用 <code>x86_64-unknown-linux-musl</code> / <code>aarch64-unknown-linux-musl</code>，Go 使用 <code>CGO_ENABLED=0 GOOS=linux</code>，C/C++ 使用 musl 工具链 <code>-static</code>），否则会因缺少动态链接库无法启动。
+        </div>
 
         <h3>方式 C：打包 .zip 上传热安装</h3>
-        <pre><code>cd my-skill &amp;&amp; zip -r ../my-skill.zip .</code></pre>
-        <p>然后在 Web 控制台「技能中心 → + 添加技能」点击上传 <code>my-skill.zip</code>，服务端自动解压至 <code>data/custom-skills/</code> 并热启动。</p>
+        <pre><code class="lang-bash">cd gua-skill &amp;&amp; zip -r ../gua-skill.zip .</code></pre>
+        <p>然后在 Web 控制台「技能中心 → + 添加技能」拖拽或点击上传 <code>gua-skill.zip</code>，服务端自动解压至 <code>data/custom-skills/</code> 并热启动。</p>
+
+        <h3>方式 D：通过 HTTP 接口查询平台并直接部署（适合脚本 / CI / AI Agent）</h3>
+        <p>服务端提供部署接口（单次上传上限 <strong>64 MiB</strong>，自动校验 ELF / Mach-O / PE 格式与 CPU 架构，避免跨平台误传）。若服务端启用了 <code>--admin-token</code>，所有请求均需附加请求头 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
+
+        <h4>1) 查询服务端平台信息：<code>GET /api/v1/skills/deploy/info</code></h4>
+        <p>用于部署前确认目标操作系统、CPU 架构与 libc 环境，决定编译参数（本地直接运行按对应平台编译即可，仅 <code>static_binary_required: true</code> 时需静态 musl 二进制）：</p>
+        <pre><code class="lang-bash">curl -s http://&lt;server&gt;:37890/api/v1/skills/deploy/info</code></pre>
+        <pre><code class="lang-json">// Response: 200 OK (application/json)
+{
+  "server_version": "0.1.0-beta.0",
+  "os": "linux",
+  "arch": "x86_64",
+  "libc": "musl",
+  "in_docker": true,
+  "rust_target": "x86_64-unknown-linux-musl",
+  "go_os": "linux",
+  "go_arch": "amd64",
+  "static_binary_required": true,
+  "custom_skills_dir": "data/custom-skills",
+  "deploy_endpoint": "/api/v1/skills/deploy",
+  "binary_deploy_endpoint": "/api/v1/skills/{id}/binary"
+}</code></pre>
+        <table>
+          <thead>
+            <tr><th>字段</th><th>类型</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>os</code> / <code>arch</code></td><td>string</td><td>服务端操作系统（<code>linux</code> / <code>macos</code> / <code>windows</code>）与架构（<code>x86_64</code> / <code>aarch64</code> / <code>arm</code>）</td></tr>
+            <tr><td><code>libc</code></td><td>string</td><td>运行时库类型：<code>musl</code>（Alpine Docker）、<code>gnu</code>（常规 Linux）、<code>darwin</code>（macOS）、<code>msvc</code>（Windows）</td></tr>
+            <tr><td><code>in_docker</code></td><td>bool</td><td>服务端是否运行在 Docker 容器内</td></tr>
+            <tr><td><code>rust_target</code></td><td>string</td><td>推荐的 Rust 编译目标三元组（直接用于 <code>cargo build --target</code>）</td></tr>
+            <tr><td><code>go_os</code> / <code>go_arch</code></td><td>string</td><td>推荐的 Go 交叉编译环境变量 <code>GOOS</code> / <code>GOARCH</code></td></tr>
+            <tr><td><code>static_binary_required</code></td><td>bool</td><td>为 <code>true</code> 时表示环境为 musl（如 Alpine），需编译为静态 musl 二进制</td></tr>
+          </tbody>
+        </table>
+
+        <h4>2) 首次部署或全量更新：<code>POST /api/v1/skills/deploy</code></h4>
+        <ul>
+          <li><strong>Request Header</strong>：<code>Content-Type: application/zip</code>（可选 <code>Authorization: Bearer &lt;token&gt;</code>）</li>
+          <li><strong>Request Body</strong>：原始 <code>.zip</code> 字节流（上限 64 MiB，解压后上限 128 MiB；压缩包根目录或一级子目录内需包含 <code>skill.toml</code> 与 <code>entrypoint</code> 可执行文件）</li>
+        </ul>
+        <pre><code class="lang-bash">curl -X POST http://&lt;server&gt;:37890/api/v1/skills/deploy \
+  -H "Content-Type: application/zip" \
+  --data-binary @gua-skill.zip</code></pre>
+        <pre><code class="lang-json">// Response: 200 OK (application/json) — 返回部署后的全部技能状态列表
+{
+  "ok": true,
+  "skills": [
+    {
+      "id": "gua-skill",
+      "name": "买瓜技能",
+      "version": "0.1.0",
+      "description": "测试自定义语音回复技能",
+      "icon": "🍉",
+      "source": "custom",
+      "enabled": true,
+      "status": "running",
+      "error": null,
+      "ui_mount": null,
+      "api_mount": "/skills/gua-skill/api",
+      "triggers": {
+        "priority": 50,
+        "keywords": ["这瓜保熟吗"],
+        "regex": [],
+        "events": [],
+        "wake_words": []
+      },
+      "triggers_customized": false,
+      "config_schema": null
+    }
+  ]
+}</code></pre>
+
+        <h4>3) 单二进制热更新：<code>PUT /api/v1/skills/{id}/binary</code></h4>
+        <ul>
+          <li><strong>Path 参数</strong>：<code>{id}</code> 为已安装在 <code>data/custom-skills/{id}/</code> 下的自定义技能 ID（需已存在 <code>skill.toml</code>）</li>
+          <li><strong>Request Header</strong>：<code>Content-Type: application/octet-stream</code>（可选 <code>Authorization: Bearer &lt;token&gt;</code>）</li>
+          <li><strong>Request Body</strong>：原始可执行文件字节流（上限 64 MiB；服务端自动校验格式与架构、停止旧进程、原子替换 <code>entrypoint</code>、赋权 <code>0755</code> 并热重启）</li>
+        </ul>
+        <pre><code class="lang-bash">curl -X PUT http://&lt;server&gt;:37890/api/v1/skills/gua-skill/binary \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @gua-skill/bin/gua-skill</code></pre>
+        <pre><code class="lang-json">// Response: 200 OK (application/json) — 返回该技能重启后的最新状态
+{
+  "ok": true,
+  "skill": {
+    "id": "gua-skill",
+    "name": "买瓜技能",
+    "version": "0.1.0",
+    "description": "测试自定义语音回复技能",
+    "icon": "🍉",
+    "source": "custom",
+    "enabled": true,
+    "status": "running",
+    "error": null,
+    "ui_mount": null,
+    "api_mount": "/skills/gua-skill/api",
+    "triggers": {
+      "priority": 50,
+      "keywords": ["这瓜保熟吗"],
+      "regex": [],
+      "events": [],
+      "wake_words": []
+    },
+    "triggers_customized": false,
+    "config_schema": null
+  }
+}</code></pre>
+
+        <h4>错误响应格式（<code>400</code> / <code>401</code> / <code>413</code>）</h4>
+        <pre><code class="lang-json">// 例如在 macOS 编译了 Mach-O 二进制却上传到 Linux 服务端时返回 400 Bad Request：
+{
+  "error": "binary format mismatch: uploaded Mach-O (macOS) binary, but server runs linux/x86_64 (musl); compile for rust_target=`x86_64-unknown-linux-musl` or GOOS=linux GOARCH=amd64"
+}</code></pre>
       </section>
 
       <section id="debug">
@@ -474,6 +771,110 @@ XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
           <li><strong>热重载代码</strong>：重新编译替换二进制后，直接点击卡片上的 <strong>「重启」</strong> 按钮即可重新读取 <code>skill.toml</code> 并重启子进程，无需重启 <code>xa-server</code>。</li>
           <li><strong>服务端 / Docker 日志</strong>：所有子进程日志同时透传到服务端标准输出，可直接 <code>docker logs -f xa-server</code> 或查看 <code>data/xa-server-dev.log</code>。</li>
         </ul>
+      </section>
+
+      <section id="ui-guide">
+        <h2>9. 自定义技能 UI 面板规范（可选）</h2>
+        <p>在 <code>skill.toml</code> 中声明 <code>ui_dir = "ui"</code> 并放置单文件 <code>ui/index.html</code> 后，控制台会自动在侧边栏「技能面板」以 <code>&lt;iframe&gt;</code> 渲染该页面，并将技能自身 <code>/api/*</code> 路由代理至 <code>/skills/&lt;skill_id&gt;/api/*</code>。为保证与内置技能（音乐库、网络电台、日程、Webhook、WoL 等）视觉统一，请遵循以下规范：</p>
+
+        <h3>布局、宽度与留白</h3>
+        <table>
+          <thead>
+            <tr><th>区域</th><th>推荐样式</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>页面 <code>body</code></td><td><code>margin: 0; padding: 16px clamp(8px, 3%, 20px);</code></td><td>不设固定 <code>max-width</code>，铺满 iframe 宽度，左右自适应 8–20px 呼吸留白</td></tr>
+            <tr><td>根容器 <code>.panel</code></td><td><code>display: flex; flex-direction: column; gap: 16px;</code></td><td><strong>必须使用 <code>.panel</code> 类名</strong>，<code>/controls.css</code> 与 <code>/panel-dialog.js</code> 依赖此选择器</td></tr>
+            <tr><td>头部 <code>.panel-header</code></td><td><code>display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;</code></td><td>控制台顶栏已有 52px 工具栏，内部头部保持轻量无底色：左侧 <code>h2</code>（18px/600）+ 12px 副标题，右侧状态徽章与操作按钮</td></tr>
+            <tr><td>卡片 <code>.card</code></td><td><code>padding: 16px; border-radius: 4px; border: 1px solid var(--border);</code></td><td>纯色卡片（无重阴影），卡片标题 <code>h3</code> 使用 <code>14px / 600</code>，下边距 <code>12px</code></td></tr>
+            <tr><td>列表项 <code>.item</code></td><td><code>padding: 12px 14px; border-radius: 3px; background: var(--bg);</code></td><td>浅灰底色区分层次，左右 flex 布局支持 <code>flex-wrap: wrap</code> 适配窄屏</td></tr>
+            <tr><td>表单网格 <code>.grid2</code></td><td><code>grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;</code></td><td><code>@media (max-width: 640px)</code> 自动折叠为单列；输入框加 <code>min-width: 0</code> 防止撑破</td></tr>
+          </tbody>
+        </table>
+
+        <h3>共享控件、字体与主题色 Token</h3>
+        <ul>
+          <li><strong>引入公共资源</strong>：在 <code>&lt;head&gt;</code> 引入 <code>&lt;link rel="stylesheet" href="/controls.css" /&gt;</code> 与 <code>&lt;script src="/panel-dialog.js"&gt;&lt;/script&gt;</code>，即可自动获得与控制台一致的输入框、下拉框、复选框与按钮样式（标准高度 <code>--control-h: 32px</code>，紧凑按钮 <code>.sm</code> 为 <code>28px</code>；按钮支持默认主蓝、<code>.secondary</code>、<code>.danger</code>）。</li>
+          <li><strong>弹窗与提示</strong>：删除确认与短文本编辑直接调用 <code>await confirmRemoval('规则', name)</code> 或 <code>await panelDialog({ title, message, action, value, danger })</code>；全局 Toast 通过 <code>window.parent.postMessage({ type: 'xa:toast', level: 'success' | 'error' | 'info', message }, '*')</code> 通知主控制台。</li>
+          <li><strong>浅色 / 暗色双主题</strong>：所有面板必须同时支持浅色与暗色主题，统一使用以下 CSS 变量并监听父窗口 <code>xa:context</code> 消息实时切换：</li>
+        </ul>
+        <table>
+          <thead>
+            <tr><th>CSS 变量</th><th>浅色主题（默认）</th><th>暗色主题（<code>html[data-theme="dark"]</code>）</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>--bg</code>（页面底色）</td><td><code>#f5f6f7</code></td><td><code>#111519</code></td></tr>
+            <tr><td><code>--card</code>（卡片背景）</td><td><code>#ffffff</code></td><td><code>#1b2127</code></td></tr>
+            <tr><td><code>--border</code>（边框）</td><td><code>#dce0e5</code></td><td><code>#2b343d</code></td></tr>
+            <tr><td><code>--text</code> / <code>--muted</code></td><td><code>#414b55</code> / <code>#657381</code></td><td><code>#f0f3f5</code> / <code>#94a3b8</code></td></tr>
+            <tr><td><code>--accent</code>（主题蓝）</td><td><code>#057feb</code></td><td><code>#8dbfff</code></td></tr>
+          </tbody>
+        </table>
+
+        <h3>最小 <code>ui/index.html</code> 骨架模板</h3>
+        <pre><code class="lang-html">&lt;!DOCTYPE html&gt;
+&lt;html lang="zh-CN"&gt;
+&lt;head&gt;
+  &lt;meta charset="UTF-8" /&gt;
+  &lt;meta name="viewport" content="width=device-width, initial-scale=1.0" /&gt;
+  &lt;title&gt;买瓜技能 - xa-buddy&lt;/title&gt;
+  &lt;script&gt;
+    // 首屏渲染前同步解析主题，避免暗色模式白屏闪烁
+    (() =&gt; {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' &amp;&amp; theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  &lt;/script&gt;
+  &lt;style&gt;
+    :root { --bg: #f5f6f7; --card: #ffffff; --border: #dce0e5; --text: #414b55; --muted: #657381; --accent: #057feb; }
+    html[data-theme="dark"] { color-scheme: dark; --bg: #111519; --card: #1b2127; --border: #2b343d; --text: #f0f3f5; --muted: #94a3b8; --accent: #8dbfff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 16px clamp(8px, 3%, 20px); font: 13px/1.5 Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif; background: var(--bg); color: var(--text); }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; }
+    .panel-header p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 4px; padding: 16px; }
+    .card h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  &lt;/style&gt;
+  &lt;link rel="stylesheet" href="/controls.css" /&gt;
+  &lt;script src="/panel-dialog.js"&gt;&lt;/script&gt;
+&lt;/head&gt;
+&lt;body&gt;
+  &lt;div class="panel"&gt;
+    &lt;header class="panel-header"&gt;
+      &lt;div&gt;
+        &lt;h2&gt;买瓜技能&lt;/h2&gt;
+        &lt;p&gt;一句话说明当前技能面板的用途与语音触发词。&lt;/p&gt;
+      &lt;/div&gt;
+      &lt;button class="secondary" onclick="loadData()"&gt;刷新&lt;/button&gt;
+    &lt;/header&gt;
+    &lt;div class="card"&gt;
+      &lt;h3&gt;配置项&lt;/h3&gt;
+      &lt;div class="xa-actions"&gt;
+        &lt;button onclick="saveData()"&gt;保存&lt;/button&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+  &lt;/div&gt;
+  &lt;script&gt;
+    const API = '/skills/gua-skill/api';
+    window.addEventListener('message', (e) =&gt; {
+      if (e.data?.type === 'xa:context' &amp;&amp; (e.data.theme === 'light' || e.data.theme === 'dark')) {
+        document.documentElement.dataset.theme = e.data.theme;
+        document.documentElement.style.colorScheme = e.data.theme;
+      }
+    });
+    function notify(level, message) {
+      if (window.parent !== window) window.parent.postMessage({ type: 'xa:toast', level, message }, '*');
+    }
+  &lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
       </section>
     </div>
 
@@ -490,6 +891,111 @@ XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
           document.documentElement.dataset.theme = next;
           localStorage.setItem('xa-theme', next);
           syncLabel();
+        });
+
+        var copyBtn = document.getElementById('copyPromptBtn');
+        var promptEl = document.getElementById('aiPromptCode');
+        if (copyBtn && promptEl) {
+          copyBtn.addEventListener('click', function () {
+            var text = promptEl.textContent || '';
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(function () {
+                copyBtn.textContent = '已复制 ✓';
+                setTimeout(function () { copyBtn.textContent = '复制 Prompt'; }, 1800);
+              });
+            }
+          });
+        }
+
+        var tabs = document.querySelectorAll('.lang-tab');
+        tabs.forEach(function (tab) {
+          tab.addEventListener('click', function () {
+            var target = tab.getAttribute('data-lang');
+            tabs.forEach(function (t) {
+              var active = t.getAttribute('data-lang') === target;
+              t.setAttribute('aria-selected', active ? 'true' : 'false');
+              var panel = document.getElementById('panel-' + t.getAttribute('data-lang'));
+              if (panel) panel.hidden = !active;
+            });
+          });
+        });
+
+        // Built-in single-pass syntax highlighter (no external CDN needed)
+        function escHtml(s) {
+          return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+        function highlight(code, lang) {
+          var rules = {
+            rust: [
+              ['cmt', /\/\/[^\n]*/],
+              ['pre', /#\[[^\]]+\]/],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:use|struct|async|fn|let|if|return|await|true|false|pub|mut|match)\b/],
+              ['ty',  /\b(?:String|Result|Option|Some|None|Ok|Err|Json|Value|State|HeaderMap|StatusCode|Router|VoiceReq|VoiceResp)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            go: [
+              ['cmt', /\/\/[^\n]*/],
+              ['str', /`[^`]*`|"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:package|import|type|struct|func|if|return|var|map|any|true|false|nil)\b/],
+              ['ty',  /\b(?:string|bool|int|error|voiceReq)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            c: [
+              ['cmt', /\/\/[^\n]*|\/\*[\s\S]*?\*\//],
+              ['pre', /#[a-z]+(?:[ \t]+<[^>]+>)?/],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:static|void|const|char|int|struct|if|else|for|return|continue|sizeof)\b/],
+              ['ty',  /\b(?:size_t|uint16_t|sockaddr_in|sockaddr|NULL)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            toml: [
+              ['cmt', /#[^\n]*/],
+              ['sec', /^\s*\[[^\]]+\]/m],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['key', /^[a-zA-Z0-9_-]+(?=\s*=)/m],
+              ['num', /\b\d+\b/]
+            ],
+            json: [
+              ['cmt', /\/\/[^\n]*/],
+              ['key', /"(?:\\.|[^"\\])*"(?=\s*:)/],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:true|false|null)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            bash: [
+              ['cmt', /#[^\n]*/],
+              ['str', /"(?:\\.|[^"\\])*"|'[^']*'/],
+              ['kw',  /\b(?:cargo|rustup|go|cc|gcc|docker|cd|cp|zip|curl|xa-server)\b/]
+            ],
+            html: [
+              ['cmt', /<!--[\s\S]*?-->|\/\/[^\n]*/],
+              ['str', /"(?:\\.|[^"\\])*"|'[^']*'/],
+              ['kw',  /<\/?[a-zA-Z0-9-]+|\/?>/],
+              ['key', /\b(?:lang|charset|name|content|rel|href|src|class|onclick|data-theme)(?==)/]
+            ]
+          };
+          var list = rules[lang];
+          if (!list) return escHtml(code);
+          var combined = new RegExp(list.map(function (r) { return '(' + r[1].source + ')'; }).join('|'), 'gm');
+          var out = '';
+          var last = 0;
+          var m;
+          while ((m = combined.exec(code)) !== null) {
+            if (m.index > last) out += escHtml(code.slice(last, m.index));
+            var cls = '';
+            for (var i = 0; i < list.length; i++) {
+              if (m[i + 1] !== undefined) { cls = list[i][0]; break; }
+            }
+            out += '<span class="hl-' + cls + '">' + escHtml(m[0]) + '</span>';
+            last = combined.lastIndex;
+          }
+          if (last < code.length) out += escHtml(code.slice(last));
+          return out;
+        }
+        document.querySelectorAll('pre code[class^="lang-"]').forEach(function (el) {
+          var lang = el.className.replace('lang-', '').trim();
+          el.innerHTML = highlight(el.textContent || '', lang);
         });
       })();
     </script>

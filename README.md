@@ -78,11 +78,13 @@ make build
 
 ## 自定义技能开发
 
-内置了webhook技能, 一般的需求可以通过http请求来完成. 但是如果需要更多定制化, 也可以开发自定义的技能.
+内置了 webhook 技能，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
-服务端与 Docker 镜像不打包额外脚本运行时，自定义技能需编译为独立单文件二进制（零运行时依赖）：
+服务端与 Docker 镜像不打包额外脚本运行时，自定义技能需使用 Rust / Go / C / C++ 等语言编译为独立单文件二进制（零运行时依赖）：
 
-- 启动 `xa-server` 后，在 Web 控制台点击「技能中心 → + 添加技能 → 查看完整开发指南」（[在线文档](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)）即可查看完整目录规范、`skill.toml` 配置、HTTP 回调协议、Rust 最小示例与 AI Prompt 模板。
+- 官方 Docker 镜像基于 Alpine Linux（不含 `glibc`），在容器内运行的自定义技能需编译为 Linux musl 静态二进制。
+- 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可挂载 `data/custom-skills` 目录后点击「重新扫描目录」加载。
+- 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / C 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
 
 ---

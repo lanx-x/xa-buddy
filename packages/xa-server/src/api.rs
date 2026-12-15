@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -82,8 +82,20 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/skills", get(api_list_skills))
         .route("/api/v1/skills/meta", get(api_skills_meta))
-        .route("/api/v1/skills/install", post(api_install_skills))
+        .route("/api/v1/skills/deploy/info", get(api_skills_deploy_info))
+        .route(
+            "/api/v1/skills/deploy",
+            post(api_deploy_skill_zip).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/skills/install",
+            post(api_install_skills).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/v1/skills/rescan", post(api_rescan_skills))
+        .route(
+            "/api/v1/skills/{id}/binary",
+            put(api_deploy_skill_binary).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/v1/skills/{id}/enable", post(api_enable_skill))
         .route("/api/v1/skills/{id}/disable", post(api_disable_skill))
         .route("/api/v1/skills/{id}/restart", post(api_restart_skill))
@@ -695,6 +707,56 @@ async fn api_skills_meta(State(state): State<AppState>, headers: HeaderMap) -> R
         return resp;
     }
     Json(state.skills.paths_meta()).into_response()
+}
+
+async fn api_skills_deploy_info(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    Json(state.skills.deploy_info()).into_response()
+}
+
+async fn api_deploy_skill_zip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    if body.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "request body must be a .zip skill package");
+    }
+    match state.skills.install_zip_package(&body).await {
+        Ok(list) => Json(serde_json::json!({
+            "ok": true,
+            "skills": list,
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn api_deploy_skill_binary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    match state.skills.deploy_skill_binary(&id, &body).await {
+        Ok(summary) => {
+            info!(skill_id = %id, bytes = body.len(), "deployed custom skill binary via HTTP API");
+            Json(serde_json::json!({
+                "ok": true,
+                "skill": summary,
+            }))
+            .into_response()
+        }
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
 }
 
 async fn api_restart_skill(
