@@ -4132,13 +4132,12 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                       const f = e.dataTransfer.files?.[0]
                       if (f) await uploadSkillZip(f)
                     }}
-                    className={`flex flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed px-4 py-5 text-center transition cursor-pointer ${
-                      uploadingSkillZip
-                        ? 'opacity-60 cursor-not-allowed border-slate-300 bg-slate-50/70'
-                        : draggingSkillZip
-                          ? 'border-accent-500 bg-accent-50 text-accent-700'
-                          : 'border-slate-300 bg-slate-50/70 hover:border-accent-500 hover:bg-accent-50/50'
-                    }`}
+                    className={`flex flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed px-4 py-5 text-center transition cursor-pointer ${uploadingSkillZip
+                      ? 'opacity-60 cursor-not-allowed border-slate-300 bg-slate-50/70'
+                      : draggingSkillZip
+                        ? 'border-accent-500 bg-accent-50 text-accent-700'
+                        : 'border-slate-300 bg-slate-50/70 hover:border-accent-500 hover:bg-accent-50/50'
+                      }`}
                   >
                     <input
                       type="file"
@@ -4162,24 +4161,6 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                       支持包含 skill.toml 与可执行文件的 .zip 压缩包，上传后自动解压并热启动
                     </span>
                   </label>
-
-                  <div className="space-y-2 text-xs text-slate-600">
-                    <div className="flex items-center justify-between gap-2 rounded-md bg-slate-50 border border-slate-200 px-3 py-2">
-                      <div className="min-w-0">
-                        <span className="text-[11px] text-slate-400 mr-2">自定义技能目录</span>
-                        <code className="text-xs font-mono text-slate-800 break-all">{customDir}</code>
-                      </div>
-                      <button
-                        onClick={() => copyCommand(customDir, '自定义技能目录路径')}
-                        className="xa-action secondary shrink-0"
-                      >
-                        复制
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-slate-500 leading-relaxed">
-                      也可直接将技能目录放入 <code className="font-mono">{customDir}</code>（Docker 挂载 <code className="px-1 py-0.5 rounded bg-slate-100 font-mono text-slate-700">{dockerMountSnippet}</code>），再点击「重新扫描目录」热加载；同 ID 自定义技能优先于内置版本。
-                    </p>
-                  </div>
                 </section>
 
                 {/* Section 3: 接口部署 */}

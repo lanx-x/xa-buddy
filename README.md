@@ -43,7 +43,7 @@ wget https://raw.githubusercontent.com/lanx-x/xa-buddy/main/deploy/docker-compos
 docker compose up -d
 
 # 如需同时启用可选的独立语音引擎 xa-voice
-docker compose --profile voice up -d
+docker compose --all voice up -d
 ```
 
 升级到最新版本：
@@ -83,7 +83,7 @@ make build
 服务端与 Docker 镜像不打包额外脚本运行时，自定义技能需使用 Rust / Go / C / C++ 等语言编译为独立单文件二进制（零运行时依赖）：
 
 - 官方 Docker 镜像基于 Alpine Linux（不含 `glibc`），在容器内运行的自定义技能需编译为 Linux musl 静态二进制。
-- 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可挂载 `data/custom-skills` 目录后点击「重新扫描目录」加载。
+- 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
 - 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / C 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
 
