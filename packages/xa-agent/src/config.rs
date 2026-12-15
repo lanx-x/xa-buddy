@@ -26,26 +26,6 @@ impl AgentConfig {
         Ok(cfg)
     }
 
-    pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        self.validate()?;
-        let body = toml::to_string_pretty(self).context("failed to serialize agent TOML config")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body)
-            .with_context(|| format!("failed to write temp config {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("failed to replace config {}", path.display()))?;
-        Ok(())
-    }
-
-    pub fn upsert_remote_server(&mut self, next: RemoteServerConfig) -> Result<()> {
-        if let Some(existing) = self.remote_servers.iter_mut().find(|r| r.id == next.id) {
-            *existing = next;
-        } else {
-            self.remote_servers.push(next);
-        }
-        self.validate()
-    }
-
     pub fn validate(&self) -> Result<()> {
         if self.listen.enabled {
             self.listen.socket_addr()?;

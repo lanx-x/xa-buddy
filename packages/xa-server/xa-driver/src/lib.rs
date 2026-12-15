@@ -258,17 +258,6 @@ pub trait SpeakerDriver: Send + Sync {
             "self_update is only supported by enhanced drivers".into(),
         ))
     }
-    async fn update_remote_server(
-        &self,
-        _server_id: String,
-        _url: String,
-        _allow_insecure_ws: bool,
-        _secret: Option<String>,
-    ) -> DriverResult<()> {
-        Err(DriverError::Unsupported(
-            "update_remote_server is only supported by enhanced drivers".into(),
-        ))
-    }
     async fn enter_standby(&self) -> DriverResult<()> {
         Ok(())
     }

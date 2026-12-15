@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -170,8 +168,6 @@ impl StandbyController {
 #[derive(Clone)]
 pub struct AgentRuntime {
     pub config: Arc<AgentConfig>,
-    pub config_path: Option<PathBuf>,
-    pub remote_targets: Arc<StdMutex<HashMap<String, watch::Sender<RemoteServerConfig>>>>,
     pub device_info: DeviceInfo,
     pub platform: Arc<dyn SpeakerPlatform>,
     pub inputs: InputRouter,
@@ -321,70 +317,6 @@ impl AgentRuntime {
                     }
                     Err(err) => {
                         warn!(error = %err, "xa-agent self-update failed");
-                        if !send_ack(out_tx, reply_to, Err(err)) {
-                            let _ = session_cancel_tx.send(true);
-                        }
-                    }
-                }
-            }
-            ServerMessage::UpdateRemoteServer {
-                server_id,
-                url,
-                allow_insecure_ws,
-                secret,
-            } => {
-                let target_id = if server_id.trim().is_empty() {
-                    "primary".to_string()
-                } else {
-                    server_id.trim().to_string()
-                };
-                let next = RemoteServerConfig {
-                    id: target_id.clone(),
-                    url: url.trim().to_string(),
-                    secret: secret.and_then(|s| {
-                        let t = s.trim().to_string();
-                        if t.is_empty() { None } else { Some(t) }
-                    }),
-                    allow_insecure_ws,
-                    reconnect_initial_ms: 1000,
-                    reconnect_max_ms: 30_000,
-                };
-                let save_res = (|| -> anyhow::Result<()> {
-                    let mut cfg = match &self.config_path {
-                        Some(p) if p.exists() => AgentConfig::load_from_file(p)?,
-                        _ => (*self.config).clone(),
-                    };
-                    cfg.upsert_remote_server(next.clone())?;
-                    if let Some(p) = &self.config_path {
-                        cfg.save_to_file(p)?;
-                    }
-                    Ok(())
-                })();
-                match save_res {
-                    Ok(()) => {
-                        info!(
-                            server_id = %target_id,
-                            url = %next.url,
-                            "updated remote xa-server target; applying live reconnect"
-                        );
-                        let ack_ok = send_ack(out_tx, reply_to, Ok(()));
-                        let existing_tx = self
-                            .remote_targets
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&target_id)
-                            .cloned();
-                        if let Some(tx) = existing_tx {
-                            let _ = tx.send(next);
-                        } else {
-                            spawn_reverse_connector(next, self.clone());
-                        }
-                        if !ack_ok {
-                            let _ = session_cancel_tx.send(true);
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "failed to update remote xa-server target");
                         if !send_ack(out_tx, reply_to, Err(err)) {
                             let _ = session_cancel_tx.send(true);
                         }
@@ -969,59 +901,29 @@ pub fn spawn_reverse_connector(
     target: RemoteServerConfig,
     runtime: AgentRuntime,
 ) -> tokio::task::JoinHandle<()> {
-    let (target_tx, mut target_rx) = watch::channel(target.clone());
-    runtime
-        .remote_targets
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(target.id.clone(), target_tx);
-
     tokio::spawn(async move {
         let mut shutdown_rx = runtime.shutdown.clone();
-        let mut backoff_ms = target.reconnect_initial_ms.max(200);
+        let initial_backoff_ms = target.reconnect_initial_ms.max(200);
+        let max_backoff_ms = target.reconnect_max_ms.max(initial_backoff_ms);
+        let mut backoff_ms = initial_backoff_ms;
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
 
-            let current = target_rx.borrow_and_update().clone();
-            let initial_backoff_ms = current.reconnect_initial_ms.max(200);
-            let max_backoff_ms = current.reconnect_max_ms.max(initial_backoff_ms);
-
-            info!(server_id = %current.id, url = %current.url, "connecting to remote xa-server");
+            info!(server_id = %target.id, url = %target.url, "connecting to remote xa-server");
             let mut connected = false;
-            let mut switched_target = false;
-            let session_res = tokio::select! {
-                res = run_reverse_session(&current, &runtime, &mut connected) => Some(res),
-                changed = target_rx.changed() => {
-                    if changed.is_ok() {
-                        switched_target = true;
-                        // Give the old session a brief moment to flush the ACK frame
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        info!(server_id = %current.id, "switching reverse connector to updated server URL");
-                    }
-                    None
+            match run_reverse_session(&target, &runtime, &mut connected).await {
+                Ok(()) => {
+                    info!(server_id = %target.id, "remote session closed cleanly");
+                    backoff_ms = initial_backoff_ms;
                 }
-            };
-
-            if switched_target {
-                backoff_ms = initial_backoff_ms;
-                continue;
-            }
-
-            if let Some(res) = session_res {
-                match res {
-                    Ok(()) => {
-                        info!(server_id = %current.id, "remote session closed cleanly");
+                Err(err) => {
+                    if connected {
                         backoff_ms = initial_backoff_ms;
                     }
-                    Err(err) => {
-                        if connected {
-                            backoff_ms = initial_backoff_ms;
-                        }
-                        warn!(server_id = %current.id, error = %err, backoff_ms, "remote session failed, will retry");
-                    }
+                    warn!(server_id = %target.id, error = %err, backoff_ms, "remote session failed, will retry");
                 }
             }
 
@@ -1035,10 +937,6 @@ pub fn spawn_reverse_connector(
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                }
-                _ = target_rx.changed() => {
-                    backoff_ms = initial_backoff_ms;
-                    continue;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
             }

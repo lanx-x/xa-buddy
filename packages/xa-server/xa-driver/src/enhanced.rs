@@ -467,26 +467,6 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn update_remote_server(
-        &self,
-        server_id: String,
-        url: String,
-        allow_insecure_ws: bool,
-        secret: Option<String>,
-    ) -> DriverResult<()> {
-        self.shared
-            .send_command_wait_ack(
-                ServerMessage::UpdateRemoteServer {
-                    server_id,
-                    url,
-                    allow_insecure_ws,
-                    secret,
-                },
-                Duration::from_secs(15),
-            )
-            .await
-    }
-
     async fn enter_standby(&self) -> DriverResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::EnterStandby, Duration::from_secs(5))

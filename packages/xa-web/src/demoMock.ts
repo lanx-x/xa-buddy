@@ -210,7 +210,7 @@ export function installDemoMock() {
       host: '192.168.1.88',
       ws_port: 9090,
       hostname: 'mico-lx06-living',
-      agent_version: '0.1.1',
+      agent_version: '0.1.2',
       firmware_version: '1.94.13',
       mic_muted: false,
       sn: 'DEMO/00001',
@@ -868,7 +868,7 @@ export function installDemoMock() {
     }
     if (path === '/api/v1/skills/deploy/info' && method === 'GET') {
       return jsonResp({
-        server_version: '0.1.1',
+        server_version: '0.1.2',
         os: 'linux',
         arch: 'x86_64',
         libc: 'musl',
@@ -925,7 +925,7 @@ export function installDemoMock() {
       const info: HostedAgentInfo = {
         available: true,
         arch: 'aarch64',
-        version: '0.1.1',
+        version: '0.1.2',
         sha256: null,
         size_bytes: 2_841_600,
         source: 'bundled',

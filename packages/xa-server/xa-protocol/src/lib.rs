@@ -364,16 +364,6 @@ pub enum ServerMessage {
         #[serde(default)]
         version: Option<String>,
     },
-    /// Instruct `xa-agent` to update (or add) a reverse WebSocket server target in `agent.toml`
-    /// and reconnect to the new URL (e.g. when migrating from IP to domain).
-    UpdateRemoteServer {
-        server_id: String,
-        url: String,
-        #[serde(default)]
-        allow_insecure_ws: bool,
-        #[serde(default)]
-        secret: Option<String>,
-    },
     /// Instruct `xa-agent` to enter zero-footprint standby mode: unmount all hooks,
     /// stop voice inputs and playback pollers, and keep only the WS listener alive
     /// so the speaker behaves 100% stock while in Cloud mode and can wake on reconnect.

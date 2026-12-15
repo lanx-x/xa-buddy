@@ -267,7 +267,6 @@ export default function App() {
     return localStorage.getItem('xa-agent-server-url') || window.location.origin
   })
   const [updatingDeviceId, setUpdatingDeviceId] = useState<string | null>(null)
-  const [migratingServerUrl, setMigratingServerUrl] = useState(false)
   const [switchingVoiceDeviceId, setSwitchingVoiceDeviceId] = useState<string | null>(null)
   const [switchingModeDeviceId, setSwitchingModeDeviceId] = useState<string | null>(null)
   const [showHiddenDevices, setShowHiddenDevices] = useState(false)
@@ -797,49 +796,6 @@ export default function App() {
       await loadDevices()
     } else {
       showToast('error', '解绑失败')
-    }
-  }
-
-  const migrateOnlineAgentsServerUrl = async () => {
-    const cleanUrl = agentServerUrl.trim().replace(/\/+$/, '')
-    if (!cleanUrl) {
-      showToast('error', '请先填写新的 xa-server 访问地址')
-      return
-    }
-    const targets = devices.filter((d) => d.mode !== 'cloud' && d.online)
-    if (targets.length === 0) {
-      showToast('info', '当前没有在线的本地 Agent 音箱可推送')
-      return
-    }
-    setMigratingServerUrl(true)
-    try {
-      let okCount = 0
-      let failCount = 0
-      for (const dev of targets) {
-        try {
-          const res = await fetch(
-            `/api/v1/devices/${encodeURIComponent(dev.device_id)}/remote-server`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ server_url: cleanUrl }),
-            },
-          )
-          if (res.ok) okCount += 1
-          else failCount += 1
-        } catch {
-          failCount += 1
-        }
-      }
-      if (okCount > 0 && failCount === 0) {
-        showToast('success', `已将新服务端地址推送至 ${okCount} 台在线音箱，正在自动重连`)
-      } else if (okCount > 0) {
-        showToast('info', `成功推送 ${okCount} 台，失败 ${failCount} 台`)
-      } else {
-        showToast('error', '推送失败，请确认音箱端 xa-agent 已升级到支持地址迁移的版本')
-      }
-    } finally {
-      setMigratingServerUrl(false)
     }
   }
 
@@ -1541,9 +1497,12 @@ export default function App() {
         <div ref={workspaceRef} className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
           {/* Main Content */}
           <main
-            className={`xa-workspace flex-1 min-w-0 min-h-0 flex flex-col ${tab === 'activity' && activityView === 'server_logs'
-              ? 'overflow-y-auto md:overflow-hidden'
-              : 'overflow-y-auto'
+            className={`xa-workspace flex-1 min-w-0 min-h-0 flex flex-col transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${drawerSkill
+              ? '-translate-x-1/3 opacity-75 md:translate-x-0 md:opacity-100'
+              : 'translate-x-0 opacity-100'
+              } ${tab === 'activity' && activityView === 'server_logs'
+                ? 'overflow-y-auto md:overflow-hidden'
+                : 'overflow-y-auto'
               }`}
           >
             {!activePanelSkillId && (
@@ -1616,8 +1575,8 @@ export default function App() {
             ) : (
               <div
                 className={`xa-content px-4 pt-3 w-full ${tab === 'activity' && activityView === 'server_logs'
-                  ? 'pb-20 md:px-4 md:pb-4 flex-1 min-h-0 flex flex-col'
-                  : 'pb-24 md:px-5 md:pb-5 space-y-4'
+                  ? 'pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:px-4 md:pb-4 md:flex-1 md:min-h-0 flex flex-col'
+                  : 'pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:px-5 md:pb-5 space-y-4'
                   }`}
               >
                 {/* Devices Tab */}
@@ -1822,7 +1781,7 @@ export default function App() {
                                           ? '🔉'
                                           : '🔊'
                                     return (
-                                      <div className="rounded-lg bg-slate-50/90 border border-slate-100 px-3.5 py-2 flex items-center gap-3">
+                                      <div className="border-t border-slate-100 pt-3 flex items-center gap-3">
                                         <span className="text-xs font-semibold text-slate-600 flex items-center gap-1.5 shrink-0">
                                           <span aria-hidden="true">{volIcon}</span>
                                           <span>音量</span>
@@ -1867,7 +1826,7 @@ export default function App() {
 
                                   {/* Command Recognition Scheme Switcher (1 per row, text left + animated diagram right) */}
                                   {dev.speaker_caps && dev.speaker_caps.inputs.length > 0 && (
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2.5">
+                                    <div className="border-t border-slate-100 pt-4 space-y-2.5">
                                       <div className="flex flex-wrap items-center justify-between gap-2">
                                         <div className="text-xs font-semibold text-slate-700 flex items-center gap-2">
                                           <span>指令识别方案</span>
@@ -1882,14 +1841,14 @@ export default function App() {
                                         </div>
                                         {dev.input_provider_detail && (
                                           <span
-                                            className="text-[11px] text-slate-500 truncate max-w-md"
+                                            className="text-[11px] text-slate-500 truncate max-w-full sm:max-w-md"
                                             title={dev.input_provider_detail}
                                           >
                                             {dev.input_provider_detail}
                                           </span>
                                         )}
                                       </div>
-                                      <div className="grid grid-cols-1 gap-2.5">
+                                      <div className="grid grid-cols-1 gap-2">
                                         {dev.speaker_caps.inputs.map((opt) => {
                                           const currentId =
                                             dev.input_provider_active ??
@@ -1902,9 +1861,9 @@ export default function App() {
                                               key={opt.id}
                                               disabled={busy}
                                               onClick={() => switchDeviceInputProvider(dev, opt)}
-                                              className={`w-full text-left px-4 py-3 rounded-md border transition cursor-pointer disabled:opacity-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${selected
+                                              className={`w-full text-left px-3.5 py-3 rounded-md border transition cursor-pointer disabled:opacity-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${selected
                                                 ? 'bg-accent-600 text-white border-accent-600 shadow-sm'
-                                                : 'bg-white hover:bg-accent-50/60 text-slate-700 border-slate-200'
+                                                : 'bg-slate-50/70 hover:bg-accent-50/60 text-slate-700 border-slate-200/80'
                                                 }`}
                                             >
                                               <div className="min-w-0 flex-1 space-y-1">
@@ -1934,62 +1893,62 @@ export default function App() {
                                     </div>
                                   )}
 
-                                  {/* Rich Telemetry / Info Grid (8 cells: IP, SN, Hostname, Model, Firmware, Agent Version, Mic, Playback) */}
-                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                  {/* Rich Telemetry / Info Grid (borderless spec grid separated by hairline) */}
+                                  <div className="border-t border-slate-100 pt-4 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         IP 与端口
                                       </div>
-                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-1 truncate">
+                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
                                         {dev.host ? `${dev.host}:${dev.ws_port ?? 9090}` : '反向回连'}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         序列号 / SN
                                       </div>
-                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-1 truncate">
+                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
                                         {dev.sn || dev.device_id}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         主机名
                                       </div>
-                                      <div className="text-sm font-semibold text-slate-800 mt-1 truncate">
+                                      <div className="text-sm font-semibold text-slate-800 mt-0.5 truncate">
                                         {dev.hostname || dev.name}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         硬件型号
                                       </div>
-                                      <div className="text-sm font-semibold text-slate-800 mt-1">
+                                      <div className="text-sm font-semibold text-slate-800 mt-0.5">
                                         {dev.model || '小爱音箱'}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         固件版本
                                       </div>
-                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-1 truncate">
+                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
                                         {dev.firmware_version || '待 Agent 上报'}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         Agent 版本
                                       </div>
-                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-1">
+                                      <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5">
                                         {dev.agent_version ? `v${dev.agent_version}` : '未知'}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         麦克风状态
                                       </div>
                                       <div
-                                        className={`text-sm font-semibold mt-1 ${dev.mic_muted === true
+                                        className={`text-sm font-semibold mt-0.5 ${dev.mic_muted === true
                                           ? 'text-amber-600'
                                           : dev.mic_muted === false
                                             ? 'text-emerald-600'
@@ -2003,11 +1962,11 @@ export default function App() {
                                             : '未上报'}
                                       </div>
                                     </div>
-                                    <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-3.5">
+                                    <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         当前播放状态
                                       </div>
-                                      <div className="text-sm font-semibold text-accent-600 mt-1">{playLabel}</div>
+                                      <div className="text-sm font-semibold text-accent-600 mt-0.5">{playLabel}</div>
                                     </div>
                                   </div>
 
@@ -2028,7 +1987,7 @@ export default function App() {
                                   </div>
 
                                   {/* Quick Speech Bar */}
-                                  <div className="flex flex-wrap gap-2.5 pt-1">
+                                  <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-1">
                                     <input
                                       type="text"
                                       value={ttsVal}
@@ -2039,11 +1998,11 @@ export default function App() {
                                         if (e.key === 'Enter') testTts(dev.device_id, ttsVal)
                                       }}
                                       placeholder="输入任意文字，回车或点击右侧让小爱立即播报..."
-                                      className="flex-1 min-w-[200px]"
+                                      className="w-full sm:w-auto sm:flex-1 min-w-0"
                                     />
                                     <button
                                       onClick={() => testTts(dev.device_id, ttsVal)}
-                                      className="xa-action"
+                                      className="xa-action w-full sm:w-auto shrink-0"
                                     >
                                       发送播报
                                     </button>
@@ -2579,7 +2538,7 @@ export default function App() {
 
                 {/* System Policy Tab */}
                 {tab === 'system' && (
-                  <div className="xa-policy space-y-4">
+                  <div className="xa-policy space-y-4 min-w-0 overflow-x-hidden">
                     <div>
                       <p className="text-sm text-slate-500 mt-1">
                         配置独立语音引擎（xa-voice）、入站 HTTP 接口、全局静音时段（DND）并监控实时播报队列
@@ -2749,10 +2708,15 @@ export default function App() {
                                 )
                               })}
                             </div>
-                            <div className="flex items-center gap-3 pt-1">
-                              <span className="text-xs font-semibold text-slate-600 shrink-0">
-                                触发阈值：{(voiceEngineForm.oww_threshold ?? 0.5).toFixed(2)}
-                              </span>
+                            <div className="space-y-1.5 pt-1">
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                                <span className="text-xs font-semibold text-slate-600">
+                                  触发阈值：{(voiceEngineForm.oww_threshold ?? 0.5).toFixed(2)}
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                  越低越灵敏（推荐 0.40~0.55）
+                                </span>
+                              </div>
                               <input
                                 type="range"
                                 min={0.15}
@@ -2765,11 +2729,8 @@ export default function App() {
                                     oww_threshold: Number(e.target.value),
                                   })
                                 }
-                                className="flex-1 accent-accent-600 cursor-pointer"
+                                className="w-full min-w-0 accent-accent-600 cursor-pointer"
                               />
-                              <span className="text-[11px] text-slate-400 shrink-0">
-                                越低越灵敏（推荐 0.40~0.55）
-                              </span>
                             </div>
                           </div>
                         )}
@@ -3012,7 +2973,7 @@ export default function App() {
                             return (
                               <div
                                 key={day.id}
-                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded border border-slate-200 bg-slate-50 ${active ? '' : 'opacity-60'
+                                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border border-slate-200 bg-slate-50 ${active ? '' : 'opacity-60'
                                   }`}
                               >
                                 <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer shrink-0">
@@ -3024,13 +2985,13 @@ export default function App() {
                                   />
                                   {day.label}
                                 </label>
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 min-w-0">
                                   <input
                                     type="time"
                                     value={slot.start_time}
                                     disabled={!active}
                                     onChange={(e) => updateSlot({ start_time: e.target.value })}
-                                    className="w-[108px]"
+                                    className="w-[100px] sm:w-[108px]"
                                   />
                                   <span className="text-xs text-slate-400">–</span>
                                   <input
@@ -3038,7 +2999,7 @@ export default function App() {
                                     value={slot.end_time}
                                     disabled={!active}
                                     onChange={(e) => updateSlot({ end_time: e.target.value })}
-                                    className="w-[108px]"
+                                    className="w-[100px] sm:w-[108px]"
                                   />
                                 </div>
                               </div>
@@ -3149,7 +3110,7 @@ export default function App() {
                       </div>
 
                       <div className="rounded-md bg-slate-900 text-slate-100 p-3.5 space-y-2">
-                        <div className="flex items-center justify-between">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[11px] font-semibold text-slate-400">
                             调用示例（兼容 /api/v1/push、/api/v1/speak、/api/v1/play_url）
                           </span>
@@ -3175,34 +3136,38 @@ export default function App() {
                         </pre>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-3 pt-1">
-                        <div className="flex flex-1 min-w-[240px] items-center gap-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-1">
+                        <div className="flex flex-wrap sm:flex-nowrap flex-1 min-w-0 w-full sm:w-auto items-center gap-2">
                           <input
                             type="text"
                             value={httpPushTestText}
                             onChange={(e) => setHttpPushTestText(e.target.value)}
                             placeholder="输入测试文本（保存后可立即测试推送）"
-                            className="flex-1 min-w-0"
+                            className="w-full sm:w-auto sm:flex-1 min-w-0"
                           />
-                          <label className="flex items-center gap-1 text-xs text-slate-600 shrink-0 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={httpPushTestForce}
-                              onChange={(e) => setHttpPushTestForce(e.target.checked)}
-                              className="accent-accent-600"
-                            />
-                            强插
-                          </label>
-                          <button
-                            type="button"
-                            disabled={httpPushTesting}
-                            onClick={testHttpPush}
-                            className="xa-action secondary shrink-0"
-                          >
-                            {httpPushTesting ? '发送中...' : '测试推送'}
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <label className="flex items-center gap-1 text-xs text-slate-600 shrink-0 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={httpPushTestForce}
+                                onChange={(e) => setHttpPushTestForce(e.target.checked)}
+                                className="accent-accent-600"
+                              />
+                              强插
+                            </label>
+                            <button
+                              type="button"
+                              disabled={httpPushTesting}
+                              onClick={testHttpPush}
+                              className="xa-action secondary shrink-0"
+                            >
+                              {httpPushTesting ? '发送中...' : '测试推送'}
+                            </button>
+                          </div>
                         </div>
-                        <button onClick={saveHttpApi} className="xa-action ml-auto">保存 HTTP 接口配置</button>
+                        <button onClick={saveHttpApi} className="xa-action w-full sm:w-auto sm:ml-auto shrink-0">
+                          保存 HTTP 接口配置
+                        </button>
                       </div>
                     </div>
 
@@ -3300,48 +3265,50 @@ export default function App() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={serverLogQuery}
+                              onChange={(e) => setServerLogQuery(e.target.value)}
+                              placeholder="关键词筛选（设备 ID、技能名、URL...）"
+                              className="w-full sm:w-auto sm:flex-1 sm:min-w-[180px]"
+                            />
                             <select
                               value={serverLogLevel}
                               onChange={(e) => setServerLogLevel(e.target.value)}
-                              className="min-w-0"
+                              className="w-full sm:w-auto min-w-0"
                             >
                               <option value="DEBUG">DEBUG 及以上（含云端轮询）</option>
                               <option value="INFO">INFO 及以上</option>
                               <option value="WARN">WARN 及以上</option>
                               <option value="ERROR">仅 ERROR</option>
                             </select>
-                            <input
-                              type="text"
-                              value={serverLogQuery}
-                              onChange={(e) => setServerLogQuery(e.target.value)}
-                              placeholder="关键词筛选（设备 ID、技能名、URL、关键词...）"
-                              className="flex-1 min-w-[200px]"
-                            />
-                            <button
-                              onClick={() => setServerLogsAutoRefresh((v) => !v)}
-                              aria-pressed={serverLogsAutoRefresh}
-                              className="xa-action secondary xa-toggle"
-                            >
-                              {serverLogsAutoRefresh ? '● 自动刷新' : '○ 已暂停'}
-                            </button>
-                            <button
-                              onClick={fetchServerLogs}
-                              disabled={loadingServerLogs}
-                              className="xa-action secondary"
-                            >
-                              ↻ 刷新
-                            </button>
-                            <button
-                              onClick={clearServerLogs}
-                              className="xa-action danger"
-                            >
-                              清空
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                onClick={() => setServerLogsAutoRefresh((v) => !v)}
+                                aria-pressed={serverLogsAutoRefresh}
+                                className="xa-action secondary xa-toggle"
+                              >
+                                {serverLogsAutoRefresh ? '● 自动刷新' : '○ 已暂停'}
+                              </button>
+                              <button
+                                onClick={fetchServerLogs}
+                                disabled={loadingServerLogs}
+                                className="xa-action secondary"
+                              >
+                                ↻ 刷新
+                              </button>
+                              <button
+                                onClick={clearServerLogs}
+                                className="xa-action danger"
+                              >
+                                清空
+                              </button>
+                            </div>
                           </div>
                         </div>
 
                         {/* Log console */}
-                        <div className="flex-1 min-h-[320px] rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed space-y-1 overflow-y-auto">
+                        <div className="h-[52dvh] min-h-[280px] md:h-auto md:flex-1 md:min-h-0 rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed space-y-1 overflow-y-auto">
                           {serverLogs.length === 0 ? (
                             <div className="text-slate-500 text-center py-12">
                               当前筛选条件下暂无服务端日志（可尝试切换分类为「全部」或级别为「DEBUG 及以上」）。
@@ -3385,7 +3352,7 @@ export default function App() {
                         <div className="flex justify-end">
                           <button
                             onClick={() => setActivities([])}
-                            className="xa-action danger"
+                            className="xa-action danger w-full sm:w-auto"
                           >
                             清空记录
                           </button>
@@ -3443,10 +3410,10 @@ export default function App() {
           )}
           <aside
             style={drawerSkill ? ({ '--panel-w': `${panelPct}%` } as React.CSSProperties) : undefined}
-            className={`xa-panel shrink-0 bg-white shadow-lg flex flex-col overflow-hidden ${isDraggingPanel ? '' : 'transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
+            className={`xa-panel shrink-0 bg-white shadow-lg flex flex-col overflow-hidden absolute inset-0 z-20 w-full h-full pb-[calc(3.75rem+env(safe-area-inset-bottom))] md:static md:inset-auto md:z-auto md:pb-0 md:h-full ${isDraggingPanel ? '' : 'transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
               } ${drawerSkill
-                ? 'fixed inset-0 z-40 w-full h-[100dvh] md:static md:z-auto md:h-full md:w-[var(--panel-w)] opacity-100'
-                : 'hidden md:flex md:w-0 opacity-0 pointer-events-none'
+                ? 'translate-x-0 opacity-100 md:w-[var(--panel-w)]'
+                : 'translate-x-full opacity-0 pointer-events-none md:translate-x-0 md:w-0'
               }`}
           >
             {drawerSkill && (
@@ -3498,29 +3465,27 @@ export default function App() {
         {/* Mobile Bottom Navigation Bar */}
         <nav className="xa-sidebar md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-4 gap-1">
           {[
-            { key: 'devices' as const, label: '设备', count: onlineCount },
-            { key: 'skills' as const, label: '技能', count: runningSkillsCount },
-            { key: 'system' as const, label: '策略', count: undefined },
-            { key: 'activity' as const, label: '事件流', count: activities.length || undefined },
+            { key: 'devices' as const, label: '设备' },
+            { key: 'skills' as const, label: '技能' },
+            { key: 'system' as const, label: '策略' },
+            { key: 'activity' as const, label: '事件流' },
           ].map((item) => {
             const active = tab === item.key
             return (
               <button
                 key={item.key}
-                onClick={() => navigate(item.key)}
-                aria-current={active ? 'page' : undefined}
-                className={`py-2 px-1 rounded-md text-xs font-semibold transition flex flex-col items-center justify-center gap-0.5 cursor-pointer ${active
+                onClick={() => {
+                  setDrawerSkill(null)
+                  navigate(item.key)
+                }}
+                aria-current={active && !drawerSkill ? 'page' : undefined}
+                className={`py-2 px-1 rounded-md text-xs font-semibold transition flex flex-col items-center justify-center gap-1 cursor-pointer ${active && !drawerSkill
                   ? 'xa-nav-active'
                   : 'text-slate-600'
                   }`}
               >
                 <NavIcon name={item.key} />
                 <span>{item.label}</span>
-                {item.count !== undefined && (
-                  <span className={`text-[10px] ${active ? 'text-slate-600' : 'text-slate-400'}`}>
-                    {item.count}
-                  </span>
-                )}
               </button>
             )
           })}
@@ -3782,21 +3747,9 @@ export default function App() {
                     </div>
 
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="block text-xs font-semibold text-slate-700">
-                          xa-server 访问地址（局域网 IP 或域名）
-                        </label>
-                        {devices.some((d) => d.mode !== 'cloud' && d.online) && (
-                          <button
-                            onClick={migrateOnlineAgentsServerUrl}
-                            disabled={migratingServerUrl || isLocalhost}
-                            title="服务从 IP 切换为域名或更换地址后，一键推送新地址到所有在线音箱并自动重连"
-                            className="xa-action secondary"
-                          >
-                            {migratingServerUrl ? '推送中...' : '⇄ 推送新地址到在线音箱'}
-                          </button>
-                        )}
-                      </div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        xa-server 访问地址（局域网 IP 或域名）
+                      </label>
                       <input
                         value={agentServerUrl}
                         onChange={(e) => setAgentServerUrl(e.target.value)}
@@ -3834,7 +3787,7 @@ export default function App() {
                         {curlCmd}
                       </pre>
                       <p className="text-[11px] text-slate-500">
-                        命令执行完成后，音箱会自动反向连接上线并出现在设备列表中；若处于同局域网且为旧版 Agent，也会在上方自动扫描区出现，点击「添加」即可。后续若服务从 IP 改为域名，填写新地址后点击「⇄ 推送新地址到在线音箱」即可平滑迁移。
+                        命令执行完成后，音箱会自动反向连接上线并出现在设备列表中；若处于同局域网且为旧版 Agent，也会在上方自动扫描区出现，点击「添加」即可。后续若服务端更换 IP 或域名，重新执行上方安装命令即可覆盖配置。
                       </p>
                     </div>
                   </>

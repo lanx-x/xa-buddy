@@ -145,6 +145,12 @@ label.xa-action:not(:has(:disabled)):hover,
   gap: 8px;
 }
 .xa-actions > button { min-width: 80px; }
+@media (max-width: 640px) {
+  .xa-actions > button:only-child,
+  .xa-actions > .xa-action:only-child {
+    width: 100%;
+  }
+}
 .xa-shell button.xa-toggle[aria-pressed=true] {
   color: var(--field-ring);
   border-color: var(--field-ring);

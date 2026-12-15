@@ -4,7 +4,7 @@
 
 - **微内核 + 进程级插件隔离**：`xa-server` 仅负责硬件驱动抽象、设备接入与状态管理、音频播报仲裁（DND/优先级队列）、Skill 生命周期与日志托管、以及 Web 控制台内嵌托管；所有业务能力以独立子进程 Skill 形态热插拔运行，消除 ABI 风险并实现故障隔离。
 - **双接入通道并存**：
-  - **增强模式（`xa-agent`）**：静态编译的 Rust 常驻程序运行在开启 SSH 的小爱音箱（如 LX06）上，支持**反向 WebSocket 回连**（兼容 Docker / 跨网段 / 域名与远程平滑迁移）及局域网直连，内置 `LD_PRELOAD` 进程劫持（`xa-aivs-hook.so`）、原厂 AEC 音频上行（`xa-pns-hook.so`）与 `aplay` 低延迟 PCM 流播放。
+  - **增强模式（`xa-agent`）**：静态编译的 Rust 常驻程序运行在开启 SSH 的小爱音箱（如 LX06）上，支持**反向 WebSocket 回连**（兼容 Docker / 跨网段 / 域名）及局域网直连，内置 `LD_PRELOAD` 进程劫持（`xa-aivs-hook.so`）、原厂 AEC 音频上行（`xa-pns-hook.so`）与 `aplay` 低延迟 PCM 流播放。
   - **云端模式（`XiaomiCloudDriver`）**：免 SSH 扫码绑定一个或多个小米账号，通过小米云端 MiNA / MIoT 接口控制原厂音箱，并与增强模式同 SN 自动合并。
 - **前后端单二进制交付**：`packages/xa-web/`（React + TypeScript + Tailwind CSS + Vite）构建后通过 `rust-embed` 静态内嵌进 `xa-server`，零外部 Nginx 依赖。
 
@@ -50,9 +50,8 @@ xa-buddy/
   1. `xiaomi_aivs_hook`：内嵌 `xa-aivs-hook.so`（`LD_PRELOAD` 注入 `mico_aivs_lab`），在 JSON 解析层同步匹配触发词并丢弃官方响应，零漏音。
   2. `xiaomi_log_poll`：轮询 `/tmp/mico_aivs_lab/instruction.log` 配合 ALSA 静音与软打断。
   3. `xiaomi_aec_uplink`：内嵌 `xa-pns-hook.so` 捕获 `mipns-xiaomi` 的 16kHz 纯净 AEC 音频流上行至 `xa-voice` 独立识别。
-- **双通道连接与地址迁移**：
+- **反向 WebSocket 连接**：
   - 安装脚本默认配置 `[[remote_servers]]` 反向 WebSocket 回连至 `xa-server`（`/api/v1/agent/ws`），兼容 Docker bridge 与跨公网部署。
-  - 支持服务端下发 `UpdateRemoteServer` 指令热更新 `agent.toml` 并立即重连新地址（如 IP 切换为域名）。
 - **播放状态与断点保护**：通过 `ubus call mediaplayer player_get_play_status` 监测曲目进度，抑制唤醒/TTS 导致的误报 `PlaybackFinished`，并在播放器从 `0:00` 重启时自动 `seek_position` 恢复断点。
 
 ### 3.2 微内核服务端（`xa-server`）

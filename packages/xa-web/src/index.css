@@ -431,9 +431,9 @@ html[data-theme="dark"] .xa-workspace { background: #171c21; }
 html[data-theme="dark"] .xa-toolbar-title { color: #8dbfff; }
 html[data-theme="dark"] .xa-toolbar-status { color: #a6b5c5; }
 @media (max-width: 767px) {
+  :root { --control-h: 36px; }
   .xa-toolbar { height: 44px; padding-inline: 16px; }
   .xa-toolbar-status { font-size: 11px; }
-  .xa-shell .xa-action { min-height: 36px; }
 }
 
 /* Match the child document canvas while a skill iframe is navigating. */

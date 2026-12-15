@@ -1,5 +1,12 @@
+# Supports both prebuilt GHCR images and local source builds:
+#   Online image:  docker compose pull && docker compose up -d --no-build
+#   Pinned tag:    XA_VERSION=0.1.1 docker compose up -d --no-build
+#   Local build:   docker compose up -d --build
+#   With xa-voice: docker compose --profile all up -d --no-build
+
 services:
   xa-server:
+    image: ghcr.io/lanx-x/xa-buddy:${XA_VERSION:-latest}
     build:
       context: .
       dockerfile: Dockerfile
@@ -14,9 +21,10 @@ services:
       - TZ=Asia/Shanghai
 
   # Optional standalone voice engine (wake word + local ASR/VAD).
-  # Start with: docker compose --profile voice up -d
+  # Start with: docker compose --profile all up -d
   xa-voice:
     profiles: ["all"]
+    image: ghcr.io/lanx-x/xa-buddy-voice:${XA_VERSION:-latest}
     build:
       context: ./packages/xa-voice
       dockerfile: Dockerfile

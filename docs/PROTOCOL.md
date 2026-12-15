@@ -78,7 +78,6 @@
 - **`stream_end`**：`{ "stream_id": 1001 }`（关闭 `aplay` stdin 优雅播完）
 - **`stream_cancel`**：`{ "stream_id": 1001 }`（立即 `kill` `aplay` 进程）
 - **`self_update`**：`{ "url": "http://...", "sha256": "...", "version": "..." }`（远程下载校验并热重启 `xa-agent`）
-- **`update_remote_server`**：`{ "server_id": "primary", "url": "wss://.../api/v1/agent/ws", "allow_insecure_ws": false, "secret": "..." }`（热更新 `agent.toml` 并立即重连新服务端地址）
 
 ### 1.4 WebSocket Binary 帧（实时 PCM 音频流）
 为避免 Base64 与 JSON 编解码开销，流式音频直接走 Binary 帧：

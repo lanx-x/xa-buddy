@@ -63,10 +63,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/devices/{id}/mode", put(api_put_device_mode))
         .route("/api/v1/devices/{id}/hidden", put(api_put_device_hidden))
         .route("/api/v1/devices/{id}/update-agent", post(api_update_device_agent))
-        .route(
-            "/api/v1/devices/{id}/remote-server",
-            post(api_update_device_remote_server),
-        )
         // Xiaomi Cloud (QR login & MiNA API)
         .route("/api/v1/cloud/xiaomi/status", get(api_xiaomi_cloud_status))
         .route("/api/v1/cloud/xiaomi/qr/start", post(api_xiaomi_cloud_qr_start))
@@ -526,66 +522,6 @@ async fn api_agent_install_script(
         HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
     );
     resp
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateRemoteServerRequest {
-    server_url: String,
-    #[serde(default)]
-    server_id: Option<String>,
-    #[serde(default)]
-    secret: Option<String>,
-}
-
-async fn api_update_device_remote_server(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<UpdateRemoteServerRequest>,
-) -> Response {
-    if let Err(resp) = check_admin_auth(&state.config, &headers) {
-        return resp;
-    }
-    let Some(driver) = state.devices.get_driver(&id) else {
-        return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
-    };
-    let raw_url = req.server_url.trim();
-    if raw_url.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "server_url is required");
-    }
-    let (ws_url, allow_insecure_ws) = crate::agent_dist::derive_reverse_ws_url(raw_url);
-    let server_id = req
-        .server_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("primary")
-        .to_string();
-    let secret = req
-        .secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(state.config.agent_reverse_secret.as_deref())
-        .map(ToOwned::to_owned);
-
-    match driver
-        .update_remote_server(server_id.clone(), ws_url.clone(), allow_insecure_ws, secret)
-        .await
-    {
-        Ok(()) => {
-            info!(device_id = %id, %server_id, %ws_url, "pushed remote server URL migration to xa-agent");
-            Json(serde_json::json!({
-                "ok": true,
-                "device_id": id,
-                "server_id": server_id,
-                "ws_url": ws_url,
-                "allow_insecure_ws": allow_insecure_ws,
-            }))
-            .into_response()
-        }
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
-    }
 }
 
 async fn api_agent_info(

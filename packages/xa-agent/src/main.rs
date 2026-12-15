@@ -35,6 +35,9 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -42,8 +45,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config_path = cli.config.clone();
-    let cfg = match &config_path {
+    let cfg = match &cli.config {
         Some(path) => AgentConfig::load_from_file(path)?,
         None => {
             let default_cfg = AgentConfig::default();
@@ -100,8 +102,6 @@ async fn main() -> anyhow::Result<()> {
 
     let runtime = AgentRuntime {
         config: Arc::clone(&config),
-        config_path,
-        remote_targets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         device_info: device_info.clone(),
         platform: Arc::clone(&platform),
         inputs: inputs.clone(),

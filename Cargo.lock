@@ -2250,7 +2250,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xa-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2258,6 +2258,7 @@ dependencies = [
  "clap",
  "futures-util",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -2271,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "xa-driver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2289,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "xa-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2299,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "xa-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2327,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-llm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2346,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-music"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2365,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-radio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2383,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-schedule"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2401,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-sdk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2419,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-webhook"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2438,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-wol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2453,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skills-builtin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "tokio",
