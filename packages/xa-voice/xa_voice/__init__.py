@@ -1,1 +1,1 @@
-"""xa-voice: standalone multi-wake-word KWS + VAD + local ASR sidecar for xa-companion."""
+"""xa-voice: standalone multi-wake-word KWS + VAD + local ASR sidecar for xa-buddy."""

@@ -1,4 +1,4 @@
-# xa-companion 系统架构设计（ARCHITECTURE）
+# xa-buddy 系统架构设计（ARCHITECTURE）
 
 ## 1. 总体架构原则
 
@@ -13,7 +13,7 @@
 ## 2. 仓库目录结构
 
 ```text
-xa-companion/
+xa-buddy/
 ├── Cargo.toml                  # Rust Workspace 根配置
 ├── Makefile                    # 常用开发 / 构建 / 测试 / Docker 快捷命令
 ├── Dockerfile                  # 多阶段构建（最小运行镜像，不打包脚本运行时）

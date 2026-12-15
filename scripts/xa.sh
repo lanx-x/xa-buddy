@@ -21,7 +21,7 @@ mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
 
 usage() {
   cat <<'EOF'
-xa-companion 统一开发、构建与镜像发布脚本
+xa-buddy 统一开发、构建与镜像发布脚本
 
 Usage: ./scripts/xa.sh <command> [subcommand/options]
 
@@ -42,7 +42,7 @@ Commands:
       rust    构建前端 + Rust workspace（--release 可启用 Release）
       voice   准备 xa-voice Python 环境（.venv + 依赖安装 + 语法编译检查 + 模型下载）
       agent   交叉编译音箱端静态 xa-agent（--target aarch64-unknown-linux-musl | armv7-unknown-linux-musleabihf）
-      docker  本地构建 Docker 镜像（xa-companion 与 xa-companion-voice）
+      docker  本地构建 Docker 镜像（xa-buddy 与 xa-buddy-voice）
     Options:
       --release             Rust 使用 --release 模式
       --skip-models         build voice / all 时跳过预训练模型下载
@@ -265,12 +265,12 @@ do_build_docker() {
   fi
 
   if [[ "$only" == "all" || "$only" == "server" ]]; then
-    local img="ghcr.io/${owner}/xa-companion:${tag}"
+    local img="ghcr.io/${owner}/xa-buddy:${tag}"
     echo "==> Building Docker image: $img"
     docker build -t "$img" -f "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
   fi
   if [[ "$only" == "all" || "$only" == "voice" ]]; then
-    local img="ghcr.io/${owner}/xa-companion-voice:${tag}"
+    local img="ghcr.io/${owner}/xa-buddy-voice:${tag}"
     echo "==> Building Docker image: $img"
     docker build -t "$img" -f "$VOICE_DIR/Dockerfile" "$VOICE_DIR"
   fi
@@ -414,10 +414,10 @@ cmd_push_docker() {
   }
 
   if [[ "$only" == "all" || "$only" == "server" ]]; then
-    push_one "xa-companion" "$ROOT_DIR" "$ROOT_DIR/Dockerfile"
+    push_one "xa-buddy" "$ROOT_DIR" "$ROOT_DIR/Dockerfile"
   fi
   if [[ "$only" == "all" || "$only" == "voice" ]]; then
-    push_one "xa-companion-voice" "$VOICE_DIR" "$VOICE_DIR/Dockerfile"
+    push_one "xa-buddy-voice" "$VOICE_DIR" "$VOICE_DIR/Dockerfile"
   fi
   echo "==> Docker images pushed successfully."
 }

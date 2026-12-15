@@ -196,7 +196,7 @@ impl MediaClient {
             MediaProviderKind::Subsonic => {
                 let user = server.username.as_deref().unwrap_or("admin").trim();
                 Ok(format!(
-                    "{base}/rest/stream.view?id={item_id}&u={user}&p={key}&v=1.16.1&c=xa-companion"
+                    "{base}/rest/stream.view?id={item_id}&u={user}&p={key}&v=1.16.1&c=xa-buddy"
                 ))
             }
         }
@@ -231,7 +231,7 @@ impl MediaClient {
                     ("u", user),
                     ("p", key),
                     ("v", "1.16.1"),
-                    ("c", "xa-companion"),
+                    ("c", "xa-buddy"),
                 ])
             }
             MediaProviderKind::Fnos => unreachable!(),
@@ -250,7 +250,7 @@ impl MediaClient {
     fn jellyfin_auth(req: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
         let key = api_key.trim();
         let auth_val = format!(
-            "MediaBrowser Token=\"{key}\", Client=\"xa-companion\", Device=\"xa-server\", DeviceId=\"xa-skill-music\", Version=\"0.1.0\""
+            "MediaBrowser Token=\"{key}\", Client=\"xa-buddy\", Device=\"xa-server\", DeviceId=\"xa-skill-music\", Version=\"0.1.0\""
         );
         req.header("Authorization", auth_val)
             .header("X-Emby-Token", key)
@@ -693,7 +693,7 @@ impl MediaClient {
                 ("u", user),
                 ("p", pass),
                 ("v", "1.16.1"),
-                ("c", "xa-companion"),
+                ("c", "xa-buddy"),
                 ("f", "json"),
             ])
             .send()
@@ -719,7 +719,7 @@ impl MediaClient {
                 ("u", user),
                 ("p", pass),
                 ("v", "1.16.1"),
-                ("c", "xa-companion"),
+                ("c", "xa-buddy"),
                 ("f", "json"),
             ])
             .send()
@@ -769,7 +769,7 @@ impl MediaClient {
                     ("u", user.to_string()),
                     ("p", pass.to_string()),
                     ("v", "1.16.1".to_string()),
-                    ("c", "xa-companion".to_string()),
+                    ("c", "xa-buddy".to_string()),
                     ("f", "json".to_string()),
                 ],
             )
@@ -781,7 +781,7 @@ impl MediaClient {
                     ("u", user.to_string()),
                     ("p", pass.to_string()),
                     ("v", "1.16.1".to_string()),
-                    ("c", "xa-companion".to_string()),
+                    ("c", "xa-buddy".to_string()),
                     ("f", "json".to_string()),
                 ],
             )
@@ -837,7 +837,7 @@ impl MediaClient {
                 ("u", user),
                 ("p", pass),
                 ("v", "1.16.1"),
-                ("c", "xa-companion"),
+                ("c", "xa-buddy"),
                 ("f", "json"),
             ])
             .send()
@@ -893,7 +893,7 @@ impl MediaClient {
                 ("u", user),
                 ("p", pass),
                 ("v", "1.16.1"),
-                ("c", "xa-companion"),
+                ("c", "xa-buddy"),
                 ("f", "json"),
             ])
             .send()
@@ -977,7 +977,7 @@ impl MediaClient {
         let body_json = serde_json::json!({
             "username": user,
             "password": sha256_hex(pass),
-            "deviceId": md5_hex(&format!("xa-companion:{}", server.id)),
+            "deviceId": md5_hex(&format!("xa-buddy:{}", server.id)),
         });
         let body_str = serde_json::to_string(&body_json)?;
         let authx = fnos_sign_authx(&full_path, &body_str);

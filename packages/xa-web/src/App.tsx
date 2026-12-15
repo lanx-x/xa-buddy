@@ -584,7 +584,7 @@ export default function App() {
   }
 
   const testTts = async (id: string, customText?: string) => {
-    const text = (customText ?? '').trim() || '小爱伴侣控制台测试播报成功'
+    const text = (customText ?? '').trim() || '小爱搭子控制台测试播报成功'
     const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/test-tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1349,7 +1349,7 @@ export default function App() {
         <div className="shrink-0 px-4 py-1.5 text-xs bg-amber-50 text-amber-900 border-b border-amber-200/80 flex flex-wrap items-center justify-between gap-2 z-30">
           <span>当前为免服务器纯前端演示模式（本地模拟数据，可自由体验各项交互与技能面板）</span>
           <a
-            href="https://github.com/lanx-x/xa-companion"
+            href="https://github.com/lanx-x/xa-buddy"
             target="_blank"
             rel="noreferrer"
             className="font-semibold underline hover:opacity-80"
@@ -1372,7 +1372,7 @@ export default function App() {
           <div className="xa-brand w-8 h-8 rounded-md bg-accent-600 flex items-center justify-center text-white font-semibold text-xs shadow-sm">
             XA
           </div>
-          <span className="font-semibold text-sm text-slate-900">xa-companion</span>
+          <span className="font-semibold text-sm text-slate-900">xa-buddy</span>
         </div>
         <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-md">
           {THEMES.map((t) => (
@@ -1397,7 +1397,7 @@ export default function App() {
       <aside className="xa-sidebar hidden md:flex w-56 shrink-0 overflow-y-auto border-r border-slate-200/80 bg-white p-2 flex-col gap-0">
         <div className="-mx-2 -mt-2 px-5 h-[52px] mb-2 flex items-center gap-2 border-b border-slate-200 shrink-0">
           <img src={`${import.meta.env.BASE_URL}favicon.svg`} width="22" height="22" alt="" />
-          <h1 className="text-sm font-semibold leading-none">xa-companion</h1>
+          <h1 className="text-sm font-semibold leading-none">xa-buddy</h1>
           {import.meta.env.VITE_DEMO_MODE === 'true' && (
             <span className="ml-auto px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
               DEMO
@@ -3499,7 +3499,7 @@ export default function App() {
               <div>
                 <h3 id="title-device" className="font-semibold text-base text-slate-900">添加音箱</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  选择云端或本地方式将小爱音箱接入 xa-companion
+                  选择云端或本地方式将小爱音箱接入 xa-buddy
                 </p>
               </div>
             </div>
@@ -3992,7 +3992,7 @@ export default function App() {
       {showAddSkillModal && (() => {
         const customDir = skillPathsMeta?.custom_skills_dir || 'data/custom-skills'
         const guideUrl = `${window.location.origin}${import.meta.env.BASE_URL}skill-dev-guide.html`
-        const aiPrompt = `请使用rust语言开发一个 xa-companion 自定义技能，目录名为 gua-skill:
+        const aiPrompt = `请使用rust语言开发一个 xa-buddy 自定义技能，目录名为 gua-skill:
 1. 开发规范请严格参考：${guideUrl}
 2. 触发关键词：["这瓜保熟吗"]，优先级 50
 3. 回复 "我开水果摊的，能卖给你生瓜蛋子"`

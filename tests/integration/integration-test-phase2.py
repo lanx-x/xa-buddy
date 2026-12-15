@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Phase 2 End-to-End Integration Test for xa-companion.
+Phase 2 End-to-End Integration Test for xa-buddy.
 
 Launches:
   1. Mock LX06 xa-agent (UDP discovery responder + WebSocket server)

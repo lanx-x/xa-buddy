@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Phase 3 End-to-End Integration Test for xa-companion.
+Phase 3 End-to-End Integration Test for xa-buddy.
 
 Launches:
   1. Mock LX06 xa-agent (WebSocket server)
@@ -347,7 +347,7 @@ async def main():
         # 2. Verify embedded React Web shell & Skill UI mounts
         print("[2/5] Verifying rust-embed React Web Shell and Skill custom UIs...")
         st, _, html = await ahttp_raw("GET", f"{base}/")
-        assert st == 200 and b"xa-companion" in html and b"/assets/" in html, f"Embedded SPA check failed: {st}"
+        assert st == 200 and b"xa-buddy" in html and b"/assets/" in html, f"Embedded SPA check failed: {st}"
         st, _, jf_ui = await ahttp_raw("GET", f"{base}/skills/music/ui/")
         assert st == 200 and b"Jellyfin" in jf_ui and "飞牛音乐".encode("utf-8") in jf_ui
         st, _, sc_ui = await ahttp_raw("GET", f"{base}/skills/schedule/ui/")

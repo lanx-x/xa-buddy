@@ -1,8 +1,8 @@
-# xa-companion
+# xa-buddy
 
-小米音箱伴侣, 扩展小米音箱的使用场景，将小爱音箱打造成**低延迟、可编程、支持独立技能热插拔**的家庭语音交互与音频终端。
+小爱搭子，扩展小米音箱的使用场景，将小爱音箱打造成**低延迟、可编程、支持独立技能热插拔**的家庭语音交互与音频终端。
 
-> 🌐 **在线体验（免服务器纯前端 Demo）**：[https://lanx-x.github.io/xa-companion/](https://lanx-x.github.io/xa-companion/)  
+> 🌐 **在线体验（免服务器纯前端 Demo）**：[https://lanx-x.github.io/xa-buddy/](https://lanx-x.github.io/xa-buddy/)  
 > 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、6 个内置技能面板、全局静音策略与明暗主题切换。
 
 ## 核心特性
@@ -35,8 +35,8 @@
 只需下载编排文件即可直接拉取 GitHub Container Registry（GHCR）预构建镜像运行：
 
 ```bash
-mkdir -p xa-companion && cd xa-companion
-wget https://raw.githubusercontent.com/lanx-x/xa-companion/main/deploy/docker-compose.yml
+mkdir -p xa-buddy && cd xa-buddy
+wget https://raw.githubusercontent.com/lanx-x/xa-buddy/main/deploy/docker-compose.yml
 
 # 启动核心服务（端口 37890）
 docker compose up -d

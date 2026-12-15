@@ -126,7 +126,7 @@ impl RadioCnClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (compatible; xa-companion-radio/0.1)")
+            .user_agent("Mozilla/5.0 (compatible; xa-buddy-radio/0.1)")
             .build()
             .expect("build radio.cn http client");
         Self {

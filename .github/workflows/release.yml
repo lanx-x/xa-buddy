@@ -18,11 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: xa-companion
+          - name: xa-buddy
             context: .
             dockerfile: Dockerfile
             image_suffix: ""
-          - name: xa-companion-voice
+          - name: xa-buddy-voice
             context: ./packages/xa-voice
             dockerfile: ./packages/xa-voice/Dockerfile
             image_suffix: "-voice"

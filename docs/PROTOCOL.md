@@ -1,4 +1,4 @@
-# xa-companion 通信协议与 API 规范（PROTOCOL）
+# xa-buddy 通信协议与 API 规范（PROTOCOL）
 
 本文档定义系统内三组核心边界协议：
 1. **音箱 `xa-agent` ↔ 服务端 `xa-server`**（局域网发现 + WebSocket 控制与二进制音频流）
@@ -180,7 +180,7 @@ expr = "0 0 4 * * *"
 ```json
 {
   "name": "示例社区技能源",
-  "description": "社区维护的 xa-companion 技能集合",
+  "description": "社区维护的 xa-buddy 技能集合",
   "skills": [
     {
       "id": "weather",

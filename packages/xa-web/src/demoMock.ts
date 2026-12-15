@@ -392,7 +392,7 @@ export function installDemoMock() {
       oww_models: ['hey_jarvis'],
       oww_threshold: 0.5,
       asr_mode: 'local_sensevoice',
-      asr_extra_hotwords: ['小爱伴侣', '打开书房灯'],
+      asr_extra_hotwords: ['小爱搭子', '打开书房灯'],
       asr_remote_url: '',
       asr_remote_api_key: null,
       asr_remote_model: '',

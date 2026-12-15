@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 SSH_HOST="xiaoai"
-REMOTE_DIR="/data/xa-companion"
+REMOTE_DIR="/data/xa-buddy"
 TARGET="aarch64-unknown-linux-musl"
 SKIP_BUILD=false
 CLEANUP_ON_EXIT=false
@@ -16,12 +16,12 @@ usage() {
 Usage: scripts/integration-test-lx06.sh [OPTIONS]
 
 Build (optional), deploy xa-agent to Xiaomi AI Speaker Pro (LX06) via SSH,
-start xa-agent in /data/xa-companion, and launch local xa-server for Phase 1
+start xa-agent in /data/xa-buddy, and launch local xa-server for Phase 1
 end-to-end integration testing.
 
 Options:
   --host <ssh_host>       SSH host alias or user@ip (default: xiaoai)
-  --remote-dir <dir>      Remote install directory (default: /data/xa-companion)
+  --remote-dir <dir>      Remote install directory (default: /data/xa-buddy)
   --target <triple>       Cross-compile target: aarch64-unknown-linux-musl (default)
                           or armv7-unknown-linux-musleabihf
   --skip-build            Reuse existing release binary without rebuilding
@@ -116,7 +116,7 @@ ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "
   aplay -L 2>/dev/null | head -n 12 | sed 's/^/      /' || true
 "
 
-# 3. Deploy binary & config to /data/xa-companion and start xa-agent
+# 3. Deploy binary & config to /data/xa-buddy and start xa-agent
 echo "==> [4/5] Deploying xa-agent to ${SSH_HOST}:${REMOTE_DIR}..."
 ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "
   mkdir -p '${REMOTE_DIR}'

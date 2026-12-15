@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use xa_protocol::InterruptMode;
 
 #[derive(Debug, Parser)]
-#[command(name = "xa-server", about = "xa-companion microkernel server")]
+#[command(name = "xa-server", about = "xa-buddy microkernel server")]
 pub struct Cli {
     /// Optional path to server TOML config file
     #[arg(short, long)]

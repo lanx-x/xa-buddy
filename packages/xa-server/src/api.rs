@@ -364,7 +364,7 @@ struct TestTtsRequest {
 }
 
 fn default_test_tts() -> String {
-    "小爱伴侣测试语音播报正常".to_string()
+    "小爱搭子测试语音播报正常".to_string()
 }
 
 fn default_true() -> bool {

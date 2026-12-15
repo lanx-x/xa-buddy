@@ -26,7 +26,7 @@ use crate::platform::{InputRouter, InputSink};
 use crate::transport::{AgentRuntime, StandbyController};
 
 #[derive(Debug, Parser)]
-#[command(name = "xa-agent", about = "Lightweight speaker daemon for xa-companion")]
+#[command(name = "xa-agent", about = "Lightweight speaker daemon for xa-buddy")]
 struct Cli {
     /// Path to agent TOML configuration file
     #[arg(short, long)]

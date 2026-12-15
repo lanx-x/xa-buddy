@@ -1,10 +1,10 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in the `xa-companion` repository.
+Guidance for AI coding agents working in the `xa-buddy` repository.
 
 ## 1. Repository Overview
 
-`xa-companion` is a Rust + React + Python monorepo that turns Xiaomi XiaoAi smart speakers into programmable, low-latency home voice & audio terminals with hot-pluggable skill subprocesses.
+`xa-buddy` is a Rust + React + Python monorepo that turns Xiaomi XiaoAi smart speakers into programmable, low-latency home voice & audio terminals with hot-pluggable skill subprocesses.
 
 ### Workspace Layout
 
