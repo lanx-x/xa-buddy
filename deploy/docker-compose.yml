@@ -21,7 +21,7 @@ services:
       - TZ=Asia/Shanghai
 
   # Optional standalone voice engine (wake word + local ASR/VAD).
-  # Start with: docker compose --profile voice up -d
+  # Start with: docker compose --profile all up -d
   xa-voice:
     profiles: ["all"]
     image: ghcr.io/lanx-x/xa-buddy-voice:${XA_VERSION:-latest}
