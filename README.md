@@ -16,7 +16,6 @@
   - **原厂拾音 + 独立识别（`xiaomi_aec_uplink`）**：捕获音箱原生 AEC 纯净音频流上行至可选 `xa-voice` 引擎，支持自定义唤醒词（含 `alexa` / `hey_jarvis` 预训练模型）与本地 ASR。
 - **微内核 + 独立子进程 Skill 架构**
   - 所有业务能力以独立子进程运行，支持热启停、热重载配置、Web 实时日志查看（`stdout` / `stderr`）与一键热重启。
-  - 独立 `custom_skills_dir`（默认 `data/custom-skills`）支持直接运行或 Docker `-v` 挂载，不覆盖内置技能；支持 `.zip` 热安装。
 - **内置 5 个实用技能**
   - **大模型对话（`llm`）**：接入任意 OpenAI 兼容 API（OpenAI / DeepSeek / 通义千问 / Ollama 等），支持多 Provider 语音切换与网页独立对话面板。
   - **本地音乐库（`music`）**：对接 Jellyfin / Plex / Subsonic / 飞牛音乐，语音点歌、自动连播、断点保护与队列控制。
@@ -30,18 +29,16 @@
 
 ## 快速部署
 
-### 方式一：Docker Compose（推荐，无需克隆仓库）
-
 只需下载编排文件即可直接拉取 GitHub Container Registry（GHCR）预构建镜像运行：
 
 ```bash
 mkdir -p xa-buddy && cd xa-buddy
 wget https://raw.githubusercontent.com/lanx-x/xa-buddy/main/deploy/docker-compose.yml
 
-# 启动核心服务（端口 37890）
+# 启动核心服务
 docker compose up -d
 
-# 如需同时启用可选的独立语音引擎 xa-voice（端口 37900）
+# 如需同时启用可选的独立语音引擎 xa-voice
 docker compose --profile voice up -d
 ```
 
@@ -60,9 +57,8 @@ docker compose pull && docker compose up -d
    - 或选择 **「本地添加」**，复制一行安装命令在已开启 SSH 的小爱音箱上执行即可自动反向连接上线。
 2. 如需给音箱开启 SSH，可参考 [open-xiaoai 刷机教程](https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md)。
 
-### 方式二：源码本地开发 / 直接运行
 
-环境要求：Rust 1.80+、Node.js 20+。
+## 本地开发
 
 ```bash
 # 1. 构建服务、前端、agent并显示日志
@@ -100,7 +96,6 @@ make build
 
 - [系统架构设计（docs/ARCHITECTURE.md）](docs/ARCHITECTURE.md)
 - [通信协议与 API 规范（docs/PROTOCOL.md）](docs/PROTOCOL.md)
-- [待办清单（docs/TODO.md）](docs/TODO.md)
 - [xa-voice 独立语音引擎说明（packages/xa-voice/README.md）](packages/xa-voice/README.md)
 
 ## 致谢与参考

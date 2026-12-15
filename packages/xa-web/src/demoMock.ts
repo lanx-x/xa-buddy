@@ -341,24 +341,6 @@ export function installDemoMock() {
         events: [],
       },
     },
-    {
-      id: 'wol',
-      name: '局域网唤醒',
-      version: '0.1.0',
-      description: '通过语音或面板发送 Wake-on-LAN 魔术包一键唤醒局域网电脑',
-      icon: '⚡',
-      source: 'builtin',
-      enabled: true,
-      status: 'running',
-      ui_mount: `${base}skills/wol/ui/index.html`,
-      api_mount: '/skills/wol/api',
-      triggers: {
-        priority: 55,
-        keywords: ['打开电脑', '唤醒主机', '打开台式机'],
-        regex: [],
-        events: [],
-      },
-    },
   ]
 
   let dnd: DndPolicy = {
@@ -560,38 +542,154 @@ export function installDemoMock() {
     default_device_id: 'lx06-demo001' as string | null,
   }
 
+  const radioCatalog = [
+    {
+      contentId: '639',
+      title: '中国之声',
+      subtitle: '中央广播电视总台 · 新闻综合频率',
+      image: '',
+      provinceCode: '0',
+      categoryId: '1',
+    },
+    {
+      contentId: '640',
+      title: '经济之声',
+      subtitle: '中央广播电视总台 · 财经资讯',
+      image: '',
+      provinceCode: '0',
+      categoryId: '1',
+    },
+    {
+      contentId: '641',
+      title: '音乐之声',
+      subtitle: 'MusicRadio · 流行金曲 24 小时',
+      image: '',
+      provinceCode: '0',
+      categoryId: '2',
+    },
+    {
+      contentId: '642',
+      title: '经典音乐广播',
+      subtitle: 'FM101.8 · 古典与轻音乐精选',
+      image: '',
+      provinceCode: '0',
+      categoryId: '2',
+    },
+    {
+      contentId: '643',
+      title: '中国交通广播',
+      subtitle: '全国路况与出行伴侣',
+      image: '',
+      provinceCode: '0',
+      categoryId: '3',
+    },
+    {
+      contentId: '1101',
+      title: '北京新闻广播',
+      subtitle: 'FM94.5 · 北京权威新闻资讯',
+      image: '',
+      provinceCode: '110000',
+      categoryId: '1',
+    },
+    {
+      contentId: '1102',
+      title: '北京音乐广播',
+      subtitle: 'FM97.4 · 流行音乐与榜单',
+      image: '',
+      provinceCode: '110000',
+      categoryId: '2',
+    },
+    {
+      contentId: '1103',
+      title: '北京交通广播',
+      subtitle: 'FM103.9 · 实时路况与一路畅通',
+      image: '',
+      provinceCode: '110000',
+      categoryId: '3',
+    },
+    {
+      contentId: '3101',
+      title: '上海动感101',
+      subtitle: 'FM101.7 · 华语与欧美流行热歌',
+      image: '',
+      provinceCode: '310000',
+      categoryId: '2',
+    },
+    {
+      contentId: '3102',
+      title: '上海交通广播',
+      subtitle: 'FM105.7 · 申城出行服务',
+      image: '',
+      provinceCode: '310000',
+      categoryId: '3',
+    },
+    {
+      contentId: '4401',
+      title: '广东音乐之声',
+      subtitle: 'FM99.3 · 粤语与华语流行经典',
+      image: '',
+      provinceCode: '440000',
+      categoryId: '2',
+    },
+    {
+      contentId: '4402',
+      title: '羊城交通台',
+      subtitle: 'FM105.2 · 广州实时交通广播',
+      image: '',
+      provinceCode: '440000',
+      categoryId: '3',
+    },
+  ]
+
   let radioConfig = {
     default_device_id: 'lx06-demo001',
-    stream_mode: 'direct',
+    default_station_id: '639' as string | null,
+    proxy_stream: false,
     public_base_url: null as string | null,
-    favorites: [
+    stations: [
       {
-        id: '639',
+        content_id: '639',
         title: '中国之声',
-        subtitle: '中央广播电视总台中国之声',
+        province_code: '0',
+        province_name: '国家',
         image: '',
-        play_url: 'https://example.invalid/cnr1.m3u8',
         aliases: ['央广中国之声'],
       },
       {
-        id: '640',
-        title: '经济之声',
-        subtitle: '中央广播电视总台经济之声',
+        content_id: '641',
+        title: '音乐之声',
+        province_code: '0',
+        province_name: '国家',
         image: '',
-        play_url: 'https://example.invalid/cnr2.m3u8',
-        aliases: [],
+        aliases: ['央广音乐之声'],
       },
       {
-        id: '641',
-        title: '音乐之声',
-        subtitle: 'MusicRadio 音乐之声',
+        content_id: '3101',
+        title: '上海动感101',
+        province_code: '310000',
+        province_name: '上海',
         image: '',
-        play_url: 'https://example.invalid/cnr3.m3u8',
-        aliases: [],
+        aliases: ['动感101'],
       },
     ],
   }
-  let radioNowPlaying: Record<string, unknown> | null = null
+  let radioNowPlayingList: Array<{
+    device_id: string
+    content_id: string
+    title: string
+    subtitle: string
+    image: string
+    proxied: boolean
+  }> = [
+    {
+      device_id: 'lx06-demo001',
+      content_id: '639',
+      title: '中国之声',
+      subtitle: '中央广播电视总台 · 新闻综合频率',
+      image: '',
+      proxied: false,
+    },
+  ]
 
   let scheduleConfig = {
     ics_subscriptions: [
@@ -693,19 +791,6 @@ export function installDemoMock() {
         timeout_sec: 8,
         ignore_response: false,
         fixed_reply: '',
-      },
-    ],
-  }
-
-  let wolConfig = {
-    hosts: [
-      {
-        name: '书房台式机',
-        aliases: ['电脑', '主机', '台式机'],
-        mac: '00:11:22:33:44:55',
-        broadcast: '192.168.1.255',
-        port: 9,
-        via_device_id: null as string | null,
       },
     ],
   }
@@ -1026,41 +1111,69 @@ export function installDemoMock() {
         if (method === 'PUT') {
           const b = await readJsonBody(init)
           radioConfig = { ...radioConfig, ...(b as typeof radioConfig) }
+          pushLog('skill', 'xa_skill_radio', 'updated radio config (Demo)')
         }
         return jsonResp(radioConfig)
       }
-      if (sub === '/status') return jsonResp({ playing: radioNowPlaying })
+      if (sub === '/status') return jsonResp({ now_playing: radioNowPlayingList })
       if (sub === '/devices') return jsonResp({ devices })
       if (sub === '/catalog/provinces') {
         return jsonResp({
           provinces: [
-            { id: '0', name: '央广总台' },
-            { id: '110000', name: '北京' },
-            { id: '310000', name: '上海' },
-            { id: '440000', name: '广东' },
+            { provinceCode: '0', provinceName: '国家' },
+            { provinceCode: '110000', provinceName: '北京' },
+            { provinceCode: '310000', provinceName: '上海' },
+            { provinceCode: '440000', provinceName: '广东' },
           ],
         })
       }
       if (sub === '/catalog/categories') {
         return jsonResp({
           categories: [
-            { id: '0', name: '全部' },
-            { id: '1', name: '资讯' },
-            { id: '2', name: '音乐' },
-            { id: '3', name: '交通' },
+            { id: '0', categoryName: '全部' },
+            { id: '1', categoryName: '资讯' },
+            { id: '2', categoryName: '音乐' },
+            { id: '3', categoryName: '交通' },
           ],
         })
       }
       if (sub === '/catalog/stations') {
-        return jsonResp({ stations: radioConfig.favorites })
+        const prov = parsed.searchParams.get('province_code') || '0'
+        const cat = parsed.searchParams.get('category_id') || '0'
+        const matched = radioCatalog.filter(
+          (s) =>
+            (prov === '0' || s.provinceCode === prov) &&
+            (cat === '0' || s.categoryId === cat),
+        )
+        return jsonResp({ stations: matched })
       }
       if (sub === '/play' && method === 'POST') {
         const b = await readJsonBody(init)
-        radioNowPlaying = { title: String(b.title || '中国之声'), device_id: String(b.device_id || 'lx06-demo001') }
-        return jsonResp({ ok: true, playing: radioNowPlaying })
+        const devId = String(b.device_id || radioConfig.default_device_id || 'lx06-demo001')
+        const cid = String(b.content_id || '639')
+        const found = radioCatalog.find((s) => s.contentId === cid)
+        const item = {
+          device_id: devId,
+          content_id: cid,
+          title: String(b.title || found?.title || '中国之声'),
+          subtitle: found?.subtitle || '直播中',
+          image: found?.image || '',
+          proxied: !!radioConfig.proxy_stream,
+        }
+        radioNowPlayingList = [
+          ...radioNowPlayingList.filter((x) => x.device_id !== devId),
+          item,
+        ]
+        pushLog('playback', 'xa_skill_radio', `demo playing radio title=${item.title} device_id=${devId}`)
+        return jsonResp({ ok: true, now_playing: item })
       }
       if (sub === '/stop' && method === 'POST') {
-        radioNowPlaying = null
+        const b = await readJsonBody(init)
+        const devId = b.device_id ? String(b.device_id) : null
+        radioNowPlayingList = devId
+          ? radioNowPlayingList.filter((x) => x.device_id !== devId)
+          : []
+        pushLog('playback', 'xa_skill_radio', `demo stopped radio device_id=${devId ?? 'all'}`)
         return jsonResp({ ok: true })
       }
       return jsonResp({ ok: true })
@@ -1194,21 +1307,6 @@ export function installDemoMock() {
       }
       if (sub === '/test' && method === 'POST') {
         return jsonResp({ ok: true, status: 200, action: 'speak', reply: '（Demo）Webhook 测试请求已模拟触发成功' })
-      }
-      return jsonResp({ ok: true })
-    }
-
-    if (path.startsWith('/skills/wol/api')) {
-      const sub = path.slice('/skills/wol/api'.length)
-      if (sub === '/config') {
-        if (method === 'PUT') {
-          const b = await readJsonBody(init)
-          wolConfig = { ...wolConfig, ...(b as typeof wolConfig) }
-        }
-        return jsonResp(wolConfig)
-      }
-      if (sub.startsWith('/wake/') && method === 'POST') {
-        return jsonResp({ ok: true, via: 'server (demo)' })
       }
       return jsonResp({ ok: true })
     }
