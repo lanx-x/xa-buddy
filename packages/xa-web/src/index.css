@@ -225,6 +225,7 @@ html[data-theme="dark"] .text-emerald-700 {
   color: #6ee7b7 !important;
 }
 
+html[data-theme="dark"] .text-amber-900,
 html[data-theme="dark"] .text-amber-800,
 html[data-theme="dark"] .text-amber-700,
 html[data-theme="dark"] .text-amber-600 {
@@ -248,6 +249,11 @@ html[data-theme="dark"] .border-sky-200\/80,
 html[data-theme="dark"] .border-violet-200\/80,
 html[data-theme="dark"] .border-emerald-200\/80 {
   border-color: #303942 !important;
+}
+
+html[data-theme="dark"] .border-amber-200,
+html[data-theme="dark"] .border-amber-200\/80 {
+  border-color: rgba(245, 158, 11, 0.35) !important;
 }
 
 html[data-theme="dark"] code {
