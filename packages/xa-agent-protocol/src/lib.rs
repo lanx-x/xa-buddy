@@ -4,12 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub mod skill;
-pub mod wol;
-
 pub const PROTOCOL_VERSION: u8 = 1;
-pub const DISCOVER_DEFAULT_PORT: u16 = 19090;
-pub const AGENT_DEFAULT_WS_PORT: u16 = 9090;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -36,76 +31,7 @@ pub enum ProtocolError {
     Json(#[from] serde_json::Error),
 }
 
-// ============================================================================
-// 1. LAN UDP Discovery Protocol
-// ============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiscoverRequest {
-    #[serde(rename = "type")]
-    pub msg_type: String,
-    pub version: u8,
-    pub nonce: String,
-}
-
-impl DiscoverRequest {
-    pub const TYPE: &'static str = "xa_discover_req";
-
-    pub fn new() -> Self {
-        Self {
-            msg_type: Self::TYPE.to_string(),
-            version: PROTOCOL_VERSION,
-            nonce: Uuid::new_v4().to_string(),
-        }
-    }
-}
-
-impl Default for DiscoverRequest {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InputKind {
-    /// Produces raw microphone PCM audio stream -> forwarded to server / `xa-voice`.
-    AudioStream,
-    /// Produces already-transcribed text from a vendor/built-in ASR engine.
-    Transcript,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputCapability {
-    PcmStream,
-    MediaUrl,
-    NativeTts,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InputProviderDesc {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
-    pub kind: InputKind,
-    /// Optional self-contained animated SVG diagram provided by the platform/driver.
-    /// Uses theme CSS variables (`--sd-stroke`, `--sd-muted`, `--sd-box-fill`,
-    /// `--sd-box-stroke`, `--sd-text`, `--sd-sub`, `--sd-accent`, `--sd-warn`,
-    /// `--sd-amber`) so the Web UI remains completely vendor-agnostic.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagram_svg: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct SpeakerCapabilities {
-    #[serde(default)]
-    pub inputs: Vec<InputProviderDesc>,
-    #[serde(default)]
-    pub outputs: Vec<OutputCapability>,
-}
-
+pub use xa_speaker_types::*;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub device_id: String,
@@ -113,9 +39,7 @@ pub struct DeviceInfo {
     pub vendor: String,
     pub model: String,
     pub hostname: String,
-    pub ws_port: u16,
     pub agent_version: String,
-    pub capabilities: Vec<String>,
     #[serde(default)]
     pub speaker_caps: SpeakerCapabilities,
     #[serde(default)]
@@ -124,28 +48,6 @@ pub struct DeviceInfo {
     pub firmware_version: Option<String>,
     #[serde(default)]
     pub mic_muted: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiscoverResponse {
-    #[serde(rename = "type")]
-    pub msg_type: String,
-    pub version: u8,
-    pub nonce: String,
-    pub device: DeviceInfo,
-}
-
-impl DiscoverResponse {
-    pub const TYPE: &'static str = "xa_discover_resp";
-
-    pub fn new(nonce: impl Into<String>, device: DeviceInfo) -> Self {
-        Self {
-            msg_type: Self::TYPE.to_string(),
-            version: PROTOCOL_VERSION,
-            nonce: nonce.into(),
-            device,
-        }
-    }
 }
 
 // ============================================================================
@@ -172,21 +74,6 @@ impl<T> Envelope<T> {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum PlaybackStatus {
-    Playing,
-    Paused,
-    Idle,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PlaybackEvent {
-    StateChanged,
-    Finished,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum DialogPhase {
     Started,
     Finished,
@@ -207,6 +94,7 @@ pub enum AgentMessage {
         target_skill: Option<String>,
     },
     PlaybackState {
+        playback_id: Option<String>,
         status: PlaybackStatus,
         event: PlaybackEvent,
         #[serde(default)]
@@ -301,7 +189,7 @@ pub struct RoutingMeta {
     #[serde(default)]
     pub dialog_id: Option<String>,
     #[serde(default)]
-    pub server_id: Option<String>,
+    pub playback_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
 }
@@ -333,13 +221,7 @@ pub enum ServerMessage {
     PlaybackCtrl {
         action: PlaybackAction,
     },
-    SendWol {
-        mac: String,
-        #[serde(default = "default_wol_broadcast")]
-        broadcast: String,
-        #[serde(default = "default_wol_port")]
-        port: u16,
-    },
+    SendUdp(UdpDatagram),
     StreamStart {
         #[serde(flatten)]
         meta: RoutingMeta,
@@ -398,20 +280,11 @@ pub enum ServerMessage {
         #[serde(default)]
         version: Option<String>,
     },
-    /// Instruct `xa-agent` to enter zero-footprint standby mode: unmount all hooks,
-    /// stop voice inputs and playback pollers, and keep only the WS listener alive
-    /// so the speaker behaves 100% stock while in Cloud mode and can wake on reconnect.
+    Activate,
+    /// Unmount hooks and stop polling, retaining the outbound management connection.
     EnterStandby,
     Ping,
     Pong,
-}
-
-fn default_wol_broadcast() -> String {
-    "255.255.255.255".to_string()
-}
-
-fn default_wol_port() -> u16 {
-    9
 }
 
 // ============================================================================
@@ -551,15 +424,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discover_roundtrip() {
-        let req = DiscoverRequest::new();
-        let raw = serde_json::to_string(&req).unwrap();
-        let decoded: DiscoverRequest = serde_json::from_str(&raw).unwrap();
-        assert_eq!(req, decoded);
-        assert_eq!(decoded.msg_type, "xa_discover_req");
-    }
-
-    #[test]
     fn agent_voice_command_roundtrip() {
         let env = Envelope::new(
             AgentMessage::VoiceCommand {
@@ -583,7 +447,7 @@ mod tests {
             ServerMessage::Speak {
                 meta: RoutingMeta {
                     dialog_id: Some("dlg-001".into()),
-                    server_id: Some("srv-main".into()),
+                    playback_id: Some("p1".into()),
                     priority: 10,
                 },
                 text: "你好世界".into(),

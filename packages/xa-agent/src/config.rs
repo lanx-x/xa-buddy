@@ -1,19 +1,16 @@
-use std::net::SocketAddr;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use xa_protocol::{AGENT_DEFAULT_WS_PORT, DISCOVER_DEFAULT_PORT, InterruptMode};
+use xa_agent_protocol::InterruptMode;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub device_id: Option<String>,
     pub watcher: WatcherConfig,
     pub playback: PlaybackConfig,
-    pub listen: ListenConfig,
-    pub discovery: DiscoveryConfig,
-    pub remote_servers: Vec<RemoteServerConfig>,
+    pub server: ServerConfig,
 }
 
 impl AgentConfig {
@@ -27,19 +24,13 @@ impl AgentConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.listen.enabled {
-            self.listen.socket_addr()?;
-        }
-        for remote in &self.remote_servers {
-            let is_wss = remote.url.starts_with("wss://");
-            let is_ws = remote.url.starts_with("ws://");
-            if !is_wss && !(is_ws && remote.allow_insecure_ws) {
-                bail!(
-                    "remote server `{}` url `{}` must use `wss://` (set `allow_insecure_ws = true` to explicitly allow `ws://`)",
-                    remote.id,
-                    remote.url
-                );
-            }
+        let url = &self.server.url;
+        if !(url.starts_with("wss://")
+            || (url.starts_with("ws://") && self.server.allow_insecure_ws))
+        {
+            bail!(
+                "set server.url to wss://… or explicitly allow ws:// with server.allow_insecure_ws"
+            );
         }
         Ok(())
     }
@@ -90,66 +81,21 @@ impl Default for PlaybackConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ListenConfig {
-    pub enabled: bool,
-    pub bind_addr: String,
-    pub secret: Option<String>,
-}
-
-impl Default for ListenConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            bind_addr: format!("0.0.0.0:{AGENT_DEFAULT_WS_PORT}"),
-            secret: None,
-        }
-    }
-}
-
-impl ListenConfig {
-    pub fn socket_addr(&self) -> Result<SocketAddr> {
-        self.bind_addr
-            .parse::<SocketAddr>()
-            .with_context(|| format!("invalid listen.bind_addr `{}`", self.bind_addr))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DiscoveryConfig {
-    pub enabled: bool,
-    pub udp_port: u16,
-}
-
-impl Default for DiscoveryConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            udp_port: DISCOVER_DEFAULT_PORT,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RemoteServerConfig {
-    pub id: String,
+pub struct ServerConfig {
     pub url: String,
     #[serde(default)]
     pub secret: Option<String>,
     #[serde(default)]
     pub allow_insecure_ws: bool,
-    #[serde(default = "default_reconnect_initial_ms")]
-    pub reconnect_initial_ms: u64,
-    #[serde(default = "default_reconnect_max_ms")]
-    pub reconnect_max_ms: u64,
 }
-
-fn default_reconnect_initial_ms() -> u64 {
-    1000
-}
-
-fn default_reconnect_max_ms() -> u64 {
-    30_000
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            secret: None,
+            allow_insecure_ws: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,17 +105,11 @@ mod tests {
     #[test]
     fn rejects_insecure_remote_ws_unless_explicitly_allowed() {
         let mut cfg = AgentConfig::default();
-        cfg.remote_servers.push(RemoteServerConfig {
-            id: "s1".into(),
-            url: "ws://example.com/ws".into(),
-            secret: Some("tok".into()),
-            allow_insecure_ws: false,
-            reconnect_initial_ms: 1000,
-            reconnect_max_ms: 30_000,
-        });
         assert!(cfg.validate().is_err());
-
-        cfg.remote_servers[0].allow_insecure_ws = true;
-        assert!(cfg.validate().is_ok());
+        cfg.server.url = "ws://example.local/api/v1/agent/ws".into();
+        assert!(cfg.validate().is_err());
+        cfg.server.allow_insecure_ws = true;
+        cfg.validate().unwrap();
+        assert!(toml::from_str::<AgentConfig>("[[remote_servers]]").is_err());
     }
 }

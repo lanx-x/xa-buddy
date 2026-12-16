@@ -1,40 +1,41 @@
+pub mod agent;
 pub mod cloud;
-pub mod enhanced;
 
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
-use xa_protocol::skill::DriverMode;
-use xa_protocol::{
+use xa_agent_protocol::{
     DeviceInfo, DialogPhase, InterruptMode, PcmFrame, PlaybackAction, PlaybackEvent,
     PlaybackStatus, RoutingMeta, ServerMessage,
 };
+use xa_speaker_types::BackendKind;
 
+pub use agent::AgentBackend;
 pub use cloud::{
-    QrLoginSession, QrPollOutcome, XiaomiCloudClient, XiaomiCloudCredentials, XiaomiCloudDevice,
-    XiaomiCloudDriver,
+    QrLoginSession, QrPollOutcome, XiaomiCloudBackend, XiaomiCloudClient, XiaomiCloudCredentials,
+    XiaomiCloudDevice,
 };
-pub use enhanced::{EnhancedConfig, EnhancedDriver};
 
 #[derive(Debug, Error)]
-pub enum DriverError {
+pub enum BackendError {
     #[error("device `{0}` is offline")]
     Offline(String),
     #[error("command timed out after {0}ms")]
     Timeout(u64),
     #[error("agent rejected command: {0}")]
     CommandFailed(String),
-    #[error("capability unsupported by this driver: {0}")]
+    #[error("capability unsupported by this backend: {0}")]
     Unsupported(String),
     #[error("transport error: {0}")]
     Transport(String),
 }
 
-pub type DriverResult<T> = Result<T, DriverError>;
+pub type BackendResult<T> = Result<T, BackendError>;
 
 #[derive(Debug, Clone)]
-pub enum DriverEvent {
+pub enum BackendEvent {
     Connected {
+        source: BackendKind,
         device_id: String,
         info: DeviceInfo,
     },
@@ -50,6 +51,7 @@ pub enum DriverEvent {
         target_skill: Option<String>,
     },
     PlaybackState {
+        playback_id: Option<String>,
         device_id: String,
         status: PlaybackStatus,
         event: PlaybackEvent,
@@ -130,7 +132,7 @@ pub(crate) enum OutboundFrame {
     Binary(Vec<u8>),
 }
 
-/// Active PCM audio stream handle writing raw PCM chunks to a speaker driver.
+/// Active PCM audio stream handle writing raw PCM chunks to a speaker backend.
 pub struct PcmStreamHandle {
     stream_id: u32,
     out_tx: mpsc::Sender<OutboundFrame>,
@@ -150,44 +152,44 @@ impl PcmStreamHandle {
         self.stream_id
     }
 
-    pub async fn write_chunk(&self, pcm_bytes: Vec<u8>) -> DriverResult<()> {
+    pub async fn write_chunk(&self, pcm_bytes: Vec<u8>) -> BackendResult<()> {
         let encoded = PcmFrame::new(self.stream_id, pcm_bytes).encode();
         self.out_tx
             .send(OutboundFrame::Binary(encoded))
             .await
-            .map_err(|_| DriverError::Transport("stream session closed".into()))
+            .map_err(|_| BackendError::Transport("stream session closed".into()))
     }
 
-    pub async fn finish(mut self) -> DriverResult<()> {
-        let env = xa_protocol::Envelope::new(
+    pub async fn finish(mut self) -> BackendResult<()> {
+        let env = xa_agent_protocol::Envelope::new(
             ServerMessage::StreamEnd {
                 stream_id: self.stream_id,
             },
-            xa_protocol::now_ms(),
+            xa_agent_protocol::now_ms(),
         );
         let json = serde_json::to_string(&env)
-            .map_err(|e| DriverError::Transport(format!("serialize StreamEnd: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("serialize StreamEnd: {e}")))?;
         self.out_tx
             .send(OutboundFrame::Text(json))
             .await
-            .map_err(|_| DriverError::Transport("stream session closed".into()))?;
+            .map_err(|_| BackendError::Transport("stream session closed".into()))?;
         self.closed = true;
         Ok(())
     }
 
-    pub async fn cancel(mut self) -> DriverResult<()> {
-        let env = xa_protocol::Envelope::new(
+    pub async fn cancel(mut self) -> BackendResult<()> {
+        let env = xa_agent_protocol::Envelope::new(
             ServerMessage::StreamCancel {
                 stream_id: self.stream_id,
             },
-            xa_protocol::now_ms(),
+            xa_agent_protocol::now_ms(),
         );
         let json = serde_json::to_string(&env)
-            .map_err(|e| DriverError::Transport(format!("serialize StreamCancel: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("serialize StreamCancel: {e}")))?;
         self.out_tx
             .send(OutboundFrame::Text(json))
             .await
-            .map_err(|_| DriverError::Transport("stream session closed".into()))?;
+            .map_err(|_| BackendError::Transport("stream session closed".into()))?;
         self.closed = true;
         Ok(())
     }
@@ -196,11 +198,11 @@ impl PcmStreamHandle {
 impl Drop for PcmStreamHandle {
     fn drop(&mut self) {
         if !self.closed {
-            let env = xa_protocol::Envelope::new(
+            let env = xa_agent_protocol::Envelope::new(
                 ServerMessage::StreamCancel {
                     stream_id: self.stream_id,
                 },
-                xa_protocol::now_ms(),
+                xa_agent_protocol::now_ms(),
             );
             if let Ok(json) = serde_json::to_string(&env) {
                 if let Err(mpsc::error::TrySendError::Full(frame)) =
@@ -219,9 +221,12 @@ impl Drop for PcmStreamHandle {
 }
 
 #[async_trait]
-pub trait SpeakerDriver: Send + Sync {
+pub trait SpeakerBackend: Send + Sync {
     fn device_id(&self) -> &str;
-    fn mode(&self) -> DriverMode;
+    fn mode(&self) -> BackendKind;
+    async fn activate(&self) -> BackendResult<()> {
+        Err(BackendError::Unsupported("activate".into()))
+    }
     fn is_online(&self) -> bool;
     fn device_info(&self) -> Option<DeviceInfo>;
     fn playback_status(&self) -> PlaybackStatus;
@@ -229,43 +234,41 @@ pub trait SpeakerDriver: Send + Sync {
         None
     }
 
-    async fn speak(&self, cmd: SpeakCmd) -> DriverResult<()>;
-    async fn play_url(&self, cmd: PlayUrlCmd) -> DriverResult<()>;
-    async fn interrupt(
-        &self,
-        dialog_id: Option<String>,
-        mode: InterruptMode,
-    ) -> DriverResult<()>;
-    async fn playback_ctrl(&self, action: PlaybackAction) -> DriverResult<()>;
-    async fn send_wol(&self, mac: &str, broadcast: &str, port: u16) -> DriverResult<()>;
-    async fn open_pcm_stream(&self, params: PcmStreamParams) -> DriverResult<PcmStreamHandle>;
+    async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()>;
+    async fn play_url(&self, cmd: PlayUrlCmd) -> BackendResult<()>;
+    async fn interrupt(&self, dialog_id: Option<String>, mode: InterruptMode) -> BackendResult<()>;
+    async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()>;
+    async fn send_udp(&self, _packet: xa_speaker_types::UdpDatagram) -> BackendResult<()> {
+        Err(BackendError::Unsupported("send_udp".into()))
+    }
+    async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle>;
     async fn sync_voice_triggers(
         &self,
         _keywords: Vec<String>,
         _regex: Vec<String>,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         Ok(())
     }
-    async fn set_voice_capture(&self, _active: bool) -> DriverResult<()> {
+    async fn set_voice_capture(&self, _active: bool) -> BackendResult<()> {
         Ok(())
     }
-    async fn reopen_mic(&self) -> DriverResult<()> {
+    async fn reopen_mic(&self) -> BackendResult<()> {
+        Err(BackendError::Unsupported("reopen_mic".into()))
+    }
+    async fn dialog_claimed(&self, _dialog_id: String) -> BackendResult<()> {
         Ok(())
     }
-    async fn dialog_claimed(&self, _dialog_id: String) -> DriverResult<()> {
-        Ok(())
-    }
-    async fn dialog_finished(&self, _dialog_id: String, _handled: bool) -> DriverResult<()> {
+    async fn dialog_finished(&self, _dialog_id: String, _handled: bool) -> BackendResult<()> {
         Ok(())
     }
     async fn set_input_provider(
         &self,
         _provider_id: String,
         _params: serde_json::Value,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         Ok(())
     }
-    async fn set_indicator(&self, _state: xa_protocol::IndicatorState) -> DriverResult<()> {
+    async fn set_indicator(&self, _state: xa_agent_protocol::IndicatorState) -> BackendResult<()> {
         Ok(())
     }
     async fn self_update(
@@ -273,12 +276,12 @@ pub trait SpeakerDriver: Send + Sync {
         _url: String,
         _sha256: Option<String>,
         _version: Option<String>,
-    ) -> DriverResult<()> {
-        Err(DriverError::Unsupported(
-            "self_update is only supported by enhanced drivers".into(),
+    ) -> BackendResult<()> {
+        Err(BackendError::Unsupported(
+            "self_update is only supported by agent backends".into(),
         ))
     }
-    async fn enter_standby(&self) -> DriverResult<()> {
+    async fn enter_standby(&self) -> BackendResult<()> {
         Ok(())
     }
     fn shutdown(&self);

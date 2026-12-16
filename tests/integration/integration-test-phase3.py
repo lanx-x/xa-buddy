@@ -64,134 +64,7 @@ async def ahttp_raw(method, url, headers=None):
     return await asyncio.to_thread(http_req, method, url, None, headers)
 
 
-class MockAgentState:
-    def __init__(self, device_id, ws_port):
-        self.device_id = device_id
-        self.ws_port = ws_port
-        self.speaks = []
-        self.play_urls = []
-        self.ws_send_queue = asyncio.Queue()
-        self.connected = asyncio.Event()
-
-
-async def run_mock_agent_ws(state: MockAgentState):
-    async def send_text(writer, text):
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        n = len(payload)
-        if n < 126:
-            header.append(n)
-        elif n < 65536:
-            header.append(126)
-            header.extend(struct.pack("!H", n))
-        else:
-            header.append(127)
-            header.extend(struct.pack("!Q", n))
-        writer.write(bytes(header) + payload)
-        await writer.drain()
-
-    async def recv_frame(reader):
-        b1b2 = await reader.readexactly(2)
-        opcode = b1b2[0] & 0x0F
-        masked = (b1b2[1] & 0x80) != 0
-        length = b1b2[1] & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", await reader.readexactly(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", await reader.readexactly(8))[0]
-        mask_key = await reader.readexactly(4) if masked else b""
-        payload = bytearray(await reader.readexactly(length))
-        if masked:
-            for i in range(length):
-                payload[i] ^= mask_key[i % 4]
-        return opcode, bytes(payload)
-
-    async def handle(reader, writer):
-        try:
-            req_data = await reader.readuntil(b"\r\n\r\n")
-            headers = {}
-            for line in req_data.decode("utf-8", errors="ignore").split("\r\n")[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-            accept = base64.b64encode(
-                hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-            ).decode()
-            writer.write(
-                (
-                    "HTTP/1.1 101 Switching Protocols\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                ).encode()
-            )
-            await writer.drain()
-
-            await send_text(
-                writer,
-                json.dumps(
-                    {
-                        "msg_id": "hello-1",
-                        "ts_ms": int(time.time() * 1000),
-                        "kind": "hello",
-                        "payload": {
-                            "device_id": state.device_id,
-                            "model": "LX06",
-                            "hostname": "LX06-Phase3",
-                            "ws_port": state.ws_port,
-                            "agent_version": "0.1.0",
-                            "capabilities": ["tts", "play_url", "pcm_stream", "wol"],
-                        },
-                    }
-                ),
-            )
-            state.connected.set()
-
-            async def pump():
-                while True:
-                    msg = await state.ws_send_queue.get()
-                    await send_text(writer, json.dumps(msg))
-
-            pump_task = asyncio.create_task(pump())
-            try:
-                while True:
-                    opcode, payload = await recv_frame(reader)
-                    if opcode == 0x8:
-                        break
-                    if opcode == 0x1:
-                        env = json.loads(payload.decode("utf-8"))
-                        kind = env.get("kind")
-                        pl = env.get("payload", {})
-                        mid = env.get("msg_id", "")
-                        if kind == "ping":
-                            await send_text(
-                                writer,
-                                json.dumps({"msg_id": f"pong-{mid}", "ts_ms": int(time.time() * 1000), "kind": "pong"}),
-                            )
-                            continue
-                        if kind == "speak":
-                            state.speaks.append(pl.get("text", ""))
-                        elif kind == "play_url":
-                            state.play_urls.append(pl.get("url", ""))
-                        await send_text(
-                            writer,
-                            json.dumps(
-                                {
-                                    "msg_id": f"ack-{mid}",
-                                    "ts_ms": int(time.time() * 1000),
-                                    "kind": "command_ack",
-                                    "payload": {"reply_to": mid, "ok": True, "error": None},
-                                }
-                            ),
-                        )
-            finally:
-                pump_task.cancel()
-        except Exception:
-            pass
-        finally:
-            writer.close()
-
-    return await asyncio.start_server(handle, "127.0.0.1", state.ws_port)
+from mock_agent import MockAgentState, stage_skills
 
 
 async def run_mock_jellyfin_and_ics(port: int):
@@ -252,7 +125,7 @@ async def run_mock_jellyfin_and_ics(port: int):
                         "Name": "晴天",
                         "Artists": ["周杰伦"],
                         "Album": "叶惠美",
-                        "RunTimeTicks": 2690000000,
+                        "RunTimeTicks": 40000000,
                     },
                     {
                         "Id": "track-002",
@@ -291,22 +164,17 @@ async def run_mock_jellyfin_and_ics(port: int):
 
 
 async def main():
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parents[2]
     server_bin = repo_root / "target" / "debug" / "xa-server"
-    for name in ("xa-server", "xa-skill-wol", "xa-skill-webhook", "xa-skill-music", "xa-skill-schedule"):
-        if not (repo_root / "target" / "debug" / name).is_file():
-            print(f"ERROR: missing binary target/debug/{name}. Run `cargo build --workspace`.", file=sys.stderr)
-            return 1
-
     server_port = free_port()
-    agent_ws_port = free_port()
     mock_http_port = free_port()
     tmp_data = Path(tempfile.mkdtemp(prefix="xa-phase3-e2e-"))
 
-    agent_state = MockAgentState("lx06-phase3", agent_ws_port)
-    ws_server = await run_mock_agent_ws(agent_state)
+    agent_state = MockAgentState("lx06-phase3")
     mock_http = await run_mock_jellyfin_and_ics(mock_http_port)
 
+    agent_task = None
+    stage_skills(tmp_data, "wol", "webhook", "music", "schedule")
     proc = subprocess.Popen(
         [
             str(server_bin),
@@ -315,11 +183,10 @@ async def main():
             "--data-dir",
             str(tmp_data),
             "--skills-dir",
-            str(repo_root / "packages" / "xa-server" / "xa-skill"),
-            "--no-auto-discover",
+            str(tmp_data / "skills"),
         ],
         cwd=str(repo_root),
-        stdout=subprocess.PIPE,
+        stdout=None,
         stderr=subprocess.STDOUT,
         text=True,
     )
@@ -354,20 +221,7 @@ async def main():
         assert st == 200 and "日程管理".encode("utf-8") in sc_ui
         print("      OK: Embedded SPA + Music UI + Schedule UI served directly from xa-server.")
 
-        # Bind mock speaker
-        st, _ = await ahttp_json(
-            "POST",
-            f"{base}/api/v1/devices",
-            {
-                "device_id": "lx06-phase3",
-                "name": "客厅小爱",
-                "mode": "enhanced_lan",
-                "host": "127.0.0.1",
-                "ws_port": agent_ws_port,
-                "model": "LX06",
-            },
-        )
-        assert st == 201
+        agent_task = asyncio.create_task(agent_state.connect(server_port))
         await asyncio.wait_for(agent_state.connected.wait(), timeout=5.0)
 
         # 3. Music: add media library, test connection, proxy Range stream, voice play + playback_finished auto-advance
@@ -437,6 +291,8 @@ async def main():
         st, hdrs, chunk = await ahttp_raw("GET", first_stream_url, headers={"Range": "bytes=0-9"})
         assert st == 206 and chunk == b"0123456789", f"Range proxy failed: {st} {chunk}"
 
+        # Finish the four-second test track after the buffering grace window.
+        await asyncio.sleep(4)
         # Emit playback_finished -> auto-advance to 2nd track!
         await agent_state.ws_send_queue.put(
             {
@@ -494,7 +350,10 @@ async def main():
         # 5. Schedule summary obeys DND (accepted when off, skipped when DND active)
         print("[5/5] Testing schedule summary DND enforcement...")
         st, res = await ahttp_json("POST", f"{base}/skills/schedule/api/test-summary", {})
-        assert st == 200 and res.get("accepted") is True
+        assert st == 200 and res.get("accepted") is True, (st, res)
+        async with asyncio.timeout(5):
+            while len(agent_state.play_urls) < 3:
+                await asyncio.sleep(.05)
 
         st, _ = await ahttp_json(
             "PUT",
@@ -514,7 +373,8 @@ async def main():
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-        ws_server.close()
+        if agent_task:
+            agent_task.cancel()
         mock_http.close()
         shutil.rmtree(tmp_data, ignore_errors=True)
 

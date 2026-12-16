@@ -5,20 +5,19 @@ mod platform;
 mod platforms;
 mod suppress;
 mod transport;
+mod udp;
 mod watcher;
-mod wol;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use clap::Parser;
-use tokio::net::TcpListener;
+
 use tokio::sync::{broadcast, watch};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-use xa_protocol::AgentMessage;
+use xa_agent_protocol::AgentMessage;
 
 use crate::config::AgentConfig;
 use crate::hook_bridge::SharedDialogDedup;
@@ -30,7 +29,7 @@ use crate::transport::{AgentRuntime, StandbyController};
 struct Cli {
     /// Path to agent TOML configuration file
     #[arg(short, long)]
-    config: Option<PathBuf>,
+    config: PathBuf,
 }
 
 #[tokio::main]
@@ -45,37 +44,15 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let cfg = match &cli.config {
-        Some(path) => AgentConfig::load_from_file(path)?,
-        None => {
-            let default_cfg = AgentConfig::default();
-            default_cfg.validate()?;
-            default_cfg
-        }
-    };
-    let config = Arc::new(cfg);
-
-    let (ws_listener, actual_ws_port) = if config.listen.enabled {
-        let addr = config.listen.socket_addr()?;
-        let listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("failed to bind agent WebSocket listener on {addr}"))?;
-        let bound_port = listener.local_addr()?.port();
-        (Some(listener), bound_port)
-    } else {
-        (None, 0)
-    };
-
+    let config = Arc::new(AgentConfig::load_from_file(&cli.config)?);
     let platform = platforms::detect_platform(&config);
-    let device_info = platform
-        .device_info(actual_ws_port, config.device_id.as_deref())
-        .await;
+    let device_info = platform.device_info(config.device_id.as_deref()).await;
     info!(
         device_id = %device_info.device_id,
         vendor = %device_info.vendor,
         model = %device_info.model,
         hostname = %device_info.hostname,
-        ws_port = device_info.ws_port,
+
         inputs = device_info.speaker_caps.inputs.len(),
         "starting xa-agent"
     );
@@ -97,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Ensure no stale bind mounts or hook files remain from a previous crash on boot;
-    // xa-agent starts in zero-footprint standby and wakes automatically when xa-server connects.
+    // xa-agent starts in zero-footprint standby and waits for Activate.
     standby.enter_standby("initial startup standby").await;
 
     let runtime = AgentRuntime {
@@ -112,34 +89,14 @@ async fn main() -> anyhow::Result<()> {
         shutdown: shutdown_rx.clone(),
     };
 
-    let mut tasks = Vec::new();
-
-    // 1. Optional LAN WebSocket server (Listen mode)
-    if let Some(listener) = ws_listener {
-        tasks.push(transport::spawn_ws_listener(listener, runtime.clone()));
-    }
-
-    // 2. Optional outbound reverse-connect WebSocket sessions (1 speaker -> N servers)
-    for remote in &config.remote_servers {
-        tasks.push(transport::spawn_reverse_connector(
-            remote.clone(),
-            runtime.clone(),
-        ));
-    }
-
+    let task = transport::spawn_connector(config.server.clone(), runtime);
     wait_for_shutdown_signal(shutdown_rx.clone()).await;
-    info!("received shutdown signal, stopping listeners and cleaning up");
+    info!("received shutdown signal, disconnecting and cleaning up");
 
     let _ = shutdown_tx.send(true);
     standby.enter_standby("agent shutdown").await;
 
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        for handle in tasks {
-            let _ = handle.await;
-        }
-    })
-    .await;
-
+    let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     info!("xa-agent exited cleanly");
     Ok(())
 }
@@ -155,7 +112,7 @@ async fn wait_for_shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
 
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
             _ = internal_shutdown => {}

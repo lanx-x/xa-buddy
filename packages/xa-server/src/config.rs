@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use xa_protocol::InterruptMode;
+use xa_agent_protocol::InterruptMode;
 
 #[derive(Debug, Parser)]
 #[command(name = "xa-server", about = "xa-buddy microkernel server")]
@@ -27,18 +27,6 @@ pub struct Cli {
     /// Override user custom/mounted skills directory (env: XA_CUSTOM_SKILLS_DIR, default: <data_dir>/custom-skills)
     #[arg(long)]
     pub custom_skills_dir: Option<PathBuf>,
-
-    /// Optional speaker IP/hostname to probe & auto-bind on startup (e.g., xiaoai.lan)
-    #[arg(long)]
-    pub agent_ip: Option<String>,
-
-    /// Optional speaker WebSocket port used with --agent-ip (default: 9090)
-    #[arg(long, default_value_t = xa_protocol::AGENT_DEFAULT_WS_PORT)]
-    pub ws_port: u16,
-
-    /// Optional Bearer secret used with --agent-ip
-    #[arg(long)]
-    pub secret: Option<String>,
 
     /// Voice preemption interrupt mode when a skill claims a command ("soft" or "hard")
     #[arg(long)]
@@ -147,13 +135,7 @@ fn default_server_id() -> String {
 }
 
 fn default_bind_addr() -> String {
-    if cfg!(debug_assertions) {
-        // Development (`cargo run`) uses 37891 so it does not collide with
-        // an installed launchd/systemd production service on 37890.
-        "0.0.0.0:37891".to_string()
-    } else {
-        "0.0.0.0:37890".to_string()
-    }
+    "0.0.0.0:37890".to_string()
 }
 
 fn default_data_dir() -> PathBuf {

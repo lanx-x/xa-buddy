@@ -1,43 +1,110 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Result};
 use axum::extract::ws::WebSocket;
-use tokio::net::UdpSocket;
+
 use tokio::sync::broadcast;
 use tracing::{info, warn};
-use xa_driver::{
-    DriverEvent, EnhancedConfig, EnhancedDriver, SpeakerDriver, XiaomiCloudClient,
-    XiaomiCloudCredentials, XiaomiCloudDevice, XiaomiCloudDriver,
+
+use xa_backend::{
+    AgentBackend, BackendEvent, SpeakerBackend, XiaomiCloudBackend, XiaomiCloudClient,
+    XiaomiCloudCredentials, XiaomiCloudDevice,
 };
-use xa_protocol::skill::{CoreDeviceSummary, DriverMode};
-use xa_protocol::wol::{build_magic_packet, parse_mac};
+use xa_skill_protocol::{BackendKind, CoreDeviceSummary};
 
-use crate::store::{DeviceRecord, PersistentStore};
+use crate::store::{BackendBinding, PersistentStore, SpeakerConfig};
 
-struct ManagedDevice {
-    record: DeviceRecord,
-    driver: Arc<dyn SpeakerDriver>,
-    enhanced: Option<Arc<EnhancedDriver>>,
+// Provider-specific construction stays out of the actor and its scheduler.
+trait BackendProvider: Send + Sync {
+    fn kind(&self) -> BackendKind;
+    fn create(
+        &self,
+        cfg: &SpeakerConfig,
+        agent: Option<Arc<AgentBackend>>,
+        registry: &SpeakerRegistry,
+    ) -> Option<Arc<dyn SpeakerBackend>>;
+}
+struct AgentProvider;
+impl BackendProvider for AgentProvider {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Agent
+    }
+    fn create(
+        &self,
+        _: &SpeakerConfig,
+        agent: Option<Arc<AgentBackend>>,
+        _: &SpeakerRegistry,
+    ) -> Option<Arc<dyn SpeakerBackend>> {
+        Some(agent?)
+    }
+}
+struct XiaomiCloudProvider;
+impl BackendProvider for XiaomiCloudProvider {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cloud
+    }
+    fn create(
+        &self,
+        cfg: &SpeakerConfig,
+        _: Option<Arc<AgentBackend>>,
+        registry: &SpeakerRegistry,
+    ) -> Option<Arc<dyn SpeakerBackend>> {
+        if cfg.hidden {
+            return None;
+        }
+        let (account, dev) = cfg.cloud()?;
+        let creds = registry.resolve_cloud_creds(Some(account))?;
+        Some(XiaomiCloudBackend::spawn(
+            cfg.device_id.clone(),
+            dev.clone(),
+            registry.cloud_client.clone(),
+            creds,
+            registry.backend_event_tx.clone(),
+        ))
+    }
+}
+struct BackendRegistry(Vec<Box<dyn BackendProvider>>);
+impl BackendRegistry {
+    fn builtin() -> Self {
+        Self(vec![Box::new(AgentProvider), Box::new(XiaomiCloudProvider)])
+    }
+    fn create(
+        &self,
+        cfg: &SpeakerConfig,
+        agent: Option<Arc<AgentBackend>>,
+        registry: &SpeakerRegistry,
+    ) -> Option<Arc<dyn SpeakerBackend>> {
+        self.0
+            .iter()
+            .find(|p| p.kind() == cfg.mode)?
+            .create(cfg, agent, registry)
+    }
+}
+struct RegisteredSpeaker {
+    record: SpeakerConfig,
+    backend: Option<Arc<dyn SpeakerBackend>>,
+    agent: Option<Arc<AgentBackend>>,
     input_provider_active: Option<String>,
     input_provider_detail: Option<String>,
 }
 
-pub struct DeviceManager {
-    server_id: String,
+pub struct SpeakerRegistry {
+    providers: BackendRegistry,
+
     store: PersistentStore,
-    driver_event_tx: broadcast::Sender<DriverEvent>,
+    backend_event_tx: broadcast::Sender<BackendEvent>,
     cloud_client: Arc<XiaomiCloudClient>,
     cloud_creds: RwLock<HashMap<String, Arc<RwLock<XiaomiCloudCredentials>>>>,
-    devices: RwLock<HashMap<String, ManagedDevice>>,
+    devices: RwLock<HashMap<String, RegisteredSpeaker>>,
     mutate_lock: Mutex<()>,
+    switch_lock: tokio::sync::Mutex<()>,
 }
 
-impl DeviceManager {
+impl SpeakerRegistry {
     pub fn new(
-        server_id: String,
         store: PersistentStore,
-        driver_event_tx: broadcast::Sender<DriverEvent>,
+        backend_event_tx: broadcast::Sender<BackendEvent>,
     ) -> Result<Self> {
         let cloud_client = Arc::new(
             XiaomiCloudClient::new().map_err(|e| anyhow::anyhow!("init cloud client: {e}"))?,
@@ -49,13 +116,15 @@ impl DeviceManager {
         }
         let cloud_creds = RwLock::new(creds_map);
         let mgr = Self {
-            server_id,
+            providers: BackendRegistry::builtin(),
+
             store,
-            driver_event_tx,
+            backend_event_tx,
             cloud_client,
             cloud_creds,
             devices: RwLock::new(HashMap::new()),
             mutate_lock: Mutex::new(()),
+            switch_lock: tokio::sync::Mutex::new(()),
         };
         let saved = mgr.store.load_devices()?;
         for record in saved {
@@ -105,122 +174,44 @@ impl DeviceManager {
         }
     }
 
-    fn build_driver(&self, record: &DeviceRecord) -> (Arc<dyn SpeakerDriver>, Option<Arc<EnhancedDriver>>) {
-        match record.mode {
-            DriverMode::EnhancedLan => {
-                let drv = EnhancedDriver::spawn_lan(
-                    EnhancedConfig {
-                        device_id: record.device_id.clone(),
-                        server_id: self.server_id.clone(),
-                        host: record.host.clone(),
-                        ws_port: record.ws_port,
-                        secret: record.secret.clone(),
-                        mode: DriverMode::EnhancedLan,
-                        reconnect_initial_ms: 1000,
-                        reconnect_max_ms: 30_000,
-                    },
-                    self.driver_event_tx.clone(),
-                );
-                (drv.clone() as Arc<dyn SpeakerDriver>, Some(drv))
-            }
-            DriverMode::Cloud => {
-                let maybe_creds = self.resolve_cloud_creds(record.cloud_account_id.as_deref());
-                if !record.hidden {
-                    if let (Some(cloud_dev), Some(creds)) = (record.cloud_device.clone(), maybe_creds)
-                    {
-                        let drv = XiaomiCloudDriver::spawn(
-                            record.device_id.clone(),
-                            cloud_dev,
-                            self.cloud_client.clone(),
-                            creds,
-                            self.driver_event_tx.clone(),
-                        );
-                        return (drv as Arc<dyn SpeakerDriver>, None);
-                    }
-                }
-                let drv = EnhancedDriver::new_reverse(
-                    record.device_id.clone(),
-                    self.server_id.clone(),
-                    self.driver_event_tx.clone(),
-                );
-                (drv.clone() as Arc<dyn SpeakerDriver>, Some(drv))
-            }
-            DriverMode::EnhancedReverse => {
-                let drv = EnhancedDriver::new_reverse(
-                    record.device_id.clone(),
-                    self.server_id.clone(),
-                    self.driver_event_tx.clone(),
-                );
-                (drv.clone() as Arc<dyn SpeakerDriver>, Some(drv))
-            }
-        }
+    fn agent(&self, id: &str) -> Arc<AgentBackend> {
+        AgentBackend::new_reverse(id.to_owned(), self.backend_event_tx.clone())
     }
 
-    fn insert_and_start(&self, record: DeviceRecord) {
-        let new_is_cloud = record.mode == DriverMode::Cloud;
-        let (driver, enhanced) = self.build_driver(&record);
-
-        let old = {
-            let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                record.device_id.clone(),
-                ManagedDevice {
-                    record,
-                    driver,
-                    enhanced,
-                    input_provider_active: None,
-                    input_provider_detail: None,
-                },
-            )
-        };
+    fn insert_and_start(&self, record: SpeakerConfig) {
+        let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
+        let old = guard.remove(&record.device_id);
+        let agent = old.as_ref().and_then(|v| v.agent.clone()).or_else(|| {
+            (record.has_agent() || record.mode == BackendKind::Agent)
+                .then(|| self.agent(&record.device_id))
+        });
         if let Some(prev) = old {
-            if new_is_cloud && prev.record.mode != DriverMode::Cloud {
-                let dev_id = prev.record.device_id.clone();
-                tokio::spawn(async move {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        prev.driver.enter_standby(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {
-                            info!(device_id = %dev_id, "speaker xa-agent entered standby mode");
-                        }
-                        Ok(Err(err)) => {
-                            warn!(device_id = %dev_id, error = %err, "failed to send EnterStandby to xa-agent");
-                        }
-                        Err(_) => {
-                            warn!(device_id = %dev_id, "timed out waiting for xa-agent EnterStandby ack");
-                        }
-                    }
-                    prev.driver.shutdown();
-                });
-            } else {
-                prev.driver.shutdown();
+            if prev.record.mode == BackendKind::Cloud {
+                if let Some(cloud) = prev.backend {
+                    cloud.shutdown();
+                }
             }
         }
+        let backend = self.providers.create(&record, agent.clone(), self);
+        guard.insert(
+            record.device_id.clone(),
+            RegisteredSpeaker {
+                record,
+                backend,
+                agent,
+                input_provider_active: None,
+                input_provider_detail: None,
+            },
+        );
     }
 
-    pub fn bind_device(&self, record: DeviceRecord) -> Result<CoreDeviceSummary> {
-        if record.device_id.trim().is_empty() {
-            bail!("device_id must not be empty");
-        }
-        if record.mode == DriverMode::EnhancedLan
-            && record
-                .host
-                .as_deref()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-        {
-            bail!("host is required for enhanced_lan mode");
-        }
-
-        let _mutate_guard = self.mutate_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let device_id = record.device_id.clone();
-        self.insert_and_start(record);
-        self.persist()?;
-        self.get_summary(&device_id)
-            .ok_or_else(|| anyhow::anyhow!("device `{device_id}` disappeared after bind"))
+    pub fn get_agent(&self, id: &str) -> Option<Arc<AgentBackend>> {
+        self.devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)?
+            .agent
+            .clone()
     }
 
     pub fn unbind_device(&self, device_id: &str) -> Result<bool> {
@@ -230,7 +221,12 @@ impl DeviceManager {
             guard.remove(device_id)
         };
         if let Some(entry) = removed {
-            entry.driver.shutdown();
+            if let Some(d) = &entry.backend {
+                d.shutdown();
+            }
+            if let Some(a) = &entry.agent {
+                a.shutdown();
+            }
             self.persist()?;
             info!(%device_id, "unbound device");
             Ok(true)
@@ -239,25 +235,25 @@ impl DeviceManager {
         }
     }
 
-    pub fn get_driver(&self, device_id: &str) -> Option<Arc<dyn SpeakerDriver>> {
+    pub fn get_backend(&self, device_id: &str) -> Option<Arc<dyn SpeakerBackend>> {
         let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(device_id).map(|e| e.driver.clone())
+        guard.get(device_id).and_then(|e| e.backend.clone())
     }
 
     pub fn first_online_device_id(&self) -> Option<String> {
         let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
         guard
             .values()
-            .find(|e| e.driver.is_online())
+            .find(|e| e.backend.as_ref().is_some_and(|d| d.is_online()))
             .map(|e| e.record.device_id.clone())
     }
 
-    pub fn online_drivers(&self) -> Vec<Arc<dyn SpeakerDriver>> {
+    pub fn online_backends(&self) -> Vec<Arc<dyn SpeakerBackend>> {
         let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
         guard
             .values()
-            .filter(|e| e.driver.is_online())
-            .map(|e| e.driver.clone())
+            .filter(|e| e.backend.as_ref().is_some_and(|d| d.is_online()))
+            .filter_map(|e| e.backend.clone())
             .collect()
     }
 
@@ -271,11 +267,6 @@ impl DeviceManager {
         let mut items: Vec<CoreDeviceSummary> = guard.values().map(to_summary).collect();
         items.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         items
-    }
-
-    pub fn has_device(&self, device_id: &str) -> bool {
-        let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
-        guard.contains_key(device_id)
     }
 
     pub fn get_input_provider(&self, device_id: &str) -> Option<(String, serde_json::Value)> {
@@ -317,14 +308,14 @@ impl DeviceManager {
     }
 
     /// Atomically validates reverse-connection credentials and binds/resolves the exact
-    /// `EnhancedDriver` instance for `device_id`, preventing check-then-attach races.
+    /// `AgentBackend` instance for `device_id`, preventing check-then-attach races.
     pub fn authorize_and_prepare_reverse(
         &self,
         device_id: &str,
         bearer_token: Option<&str>,
         global_reverse_secret: Option<&str>,
         admin_token_configured: bool,
-    ) -> Result<Arc<EnhancedDriver>, (axum::http::StatusCode, &'static str)> {
+    ) -> Result<Arc<AgentBackend>, (axum::http::StatusCode, &'static str)> {
         if device_id.trim().is_empty() {
             return Err((
                 axum::http::StatusCode::BAD_REQUEST,
@@ -336,12 +327,7 @@ impl DeviceManager {
         let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
 
         if let Some(existing) = guard.get(device_id) {
-            if let Some(expected) = existing
-                .record
-                .secret
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(expected) = existing.record.agent_secret().filter(|s| !s.is_empty()) {
                 let provided = bearer_token.ok_or((
                     axum::http::StatusCode::UNAUTHORIZED,
                     "missing device bearer token",
@@ -361,90 +347,60 @@ impl DeviceManager {
                 )?;
             }
 
-            if existing.record.mode == DriverMode::EnhancedReverse {
-                let drv = existing.enhanced.clone().ok_or((
-                    axum::http::StatusCode::FORBIDDEN,
-                    "reverse driver unavailable",
-                ))?;
-                if !existing.record.has_reverse {
-                    if let Some(entry) = guard.get_mut(device_id) {
-                        entry.record.has_reverse = true;
-                    }
-                    drop(guard);
-                    let _ = self.persist();
-                }
-                return Ok(drv);
+            if let Some(agent) = existing.agent.clone() {
+                return Ok(agent);
             }
-
-            if existing.record.mode == DriverMode::Cloud && existing.record.has_reverse {
-                // User explicitly switched this reverse-connected speaker to Cloud mode;
-                // keep it in Cloud mode and let xa-agent remain in zero-footprint standby.
-                return Err((
-                    axum::http::StatusCode::CONFLICT,
-                    "device is in cloud mode; reverse agent kept in standby",
-                ));
-            }
-
-            // Gracefully upgrade a first-time Cloud device or a LAN device to EnhancedReverse while preserving metadata
-            let mut upgraded = existing.record.clone();
-            upgraded.mode = DriverMode::EnhancedReverse;
-            upgraded.has_reverse = true;
-            let (driver, enhanced) = self.build_driver(&upgraded);
-            if let Some(old) = guard.insert(
-                device_id.to_string(),
-                ManagedDevice {
-                    record: upgraded,
-                    driver,
-                    enhanced: enhanced.clone(),
-                    input_provider_active: None,
-                    input_provider_detail: None,
-                },
-            ) {
-                old.driver.shutdown();
-            }
+            let agent = self.agent(device_id);
+            let entry = guard.get_mut(device_id).unwrap();
+            entry.agent = Some(agent.clone());
+            entry.record.bindings.push(BackendBinding::Agent {
+                external_id: device_id.into(),
+                secret: None,
+            });
             drop(guard);
-            let _ = self.persist();
-            return enhanced.ok_or((
-                axum::http::StatusCode::FORBIDDEN,
-                "reverse driver unavailable",
-            ));
+            self.persist().map_err(|_| {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "cannot save binding",
+                )
+            })?;
+            return Ok(agent);
         }
 
         // New reverse device: validate global secret / fail-closed before inserting
-        validate_global_reverse_secret(bearer_token, global_reverse_secret, admin_token_configured)?;
+        validate_global_reverse_secret(
+            bearer_token,
+            global_reverse_secret,
+            admin_token_configured,
+        )?;
 
-        let record = DeviceRecord {
+        let record = SpeakerConfig {
             device_id: device_id.to_string(),
             name: device_id.to_string(),
-            mode: DriverMode::EnhancedReverse,
-            host: None,
-            ws_port: xa_protocol::AGENT_DEFAULT_WS_PORT,
-            secret: None,
+            mode: BackendKind::Agent,
+
             model: String::new(),
             input_provider_id: None,
             input_provider_params: serde_json::Value::Null,
             sn: None,
-            cloud_device: None,
-            cloud_account_id: None,
-            has_reverse: true,
+            bindings: vec![BackendBinding::Agent {
+                external_id: device_id.into(),
+                secret: None,
+            }],
             hidden: false,
         };
-        let drv = EnhancedDriver::new_reverse(
-            device_id.to_string(),
-            self.server_id.clone(),
-            self.driver_event_tx.clone(),
-        );
+        let drv = AgentBackend::new_reverse(device_id.to_string(), self.backend_event_tx.clone());
         guard.insert(
             device_id.to_string(),
-            ManagedDevice {
+            RegisteredSpeaker {
                 record,
-                driver: drv.clone() as Arc<dyn SpeakerDriver>,
-                enhanced: Some(drv.clone()),
+                backend: Some(drv.clone() as Arc<dyn SpeakerBackend>),
+                agent: Some(drv.clone()),
                 input_provider_active: None,
                 input_provider_detail: None,
             },
         );
-        let snapshot: Vec<DeviceRecord> = guard.values().map(|e| e.record.clone()).collect();
+        let snapshot: Vec<SpeakerConfig> = guard.values().map(|e| e.record.clone()).collect();
         drop(guard);
         if let Err(err) = self.store.save_devices(&snapshot) {
             warn!(%device_id, error = %err, "failed to persist reverse device");
@@ -452,82 +408,29 @@ impl DeviceManager {
         Ok(drv)
     }
 
-    /// Attaches an upgraded WebSocket to an already-authorized reverse driver only if that
-    /// exact driver instance is still the current registered driver for `device_id`.
+    /// Attaches an upgraded WebSocket to an already-authorized reverse backend only if that
+    /// exact backend instance is still the current registered backend for `device_id`.
     pub async fn run_authorized_reverse_connection(
         &self,
         device_id: String,
-        authorized_driver: Arc<EnhancedDriver>,
+        authorized_backend: Arc<AgentBackend>,
         socket: WebSocket,
     ) {
         let still_current = {
             let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(&device_id)
-                .and_then(|e| e.enhanced.as_ref())
-                .map(|e| Arc::ptr_eq(e, &authorized_driver))
+                .and_then(|e| e.agent.as_ref())
+                .map(|e| Arc::ptr_eq(e, &authorized_backend))
                 .unwrap_or(false)
         };
         if !still_current {
-            warn!(%device_id, "reverse driver was replaced before WebSocket upgrade completed; closing");
+            warn!(%device_id, "reverse backend was replaced before WebSocket upgrade completed; closing");
             return;
         }
         info!(%device_id, "remote xa-agent connected via reverse WebSocket");
-        authorized_driver.run_reverse_socket(socket).await;
+        authorized_backend.run_reverse_socket(socket).await;
         info!(%device_id, "remote xa-agent reverse WebSocket closed");
-    }
-
-    /// Sends a Wake-on-LAN magic packet. If `via_device_id` (or `device_id`) refers to an online
-    /// enhanced speaker, delegates to the speaker's built-in WoL sender; otherwise sends directly
-    /// from the server's LAN interface.
-    pub async fn send_wol(
-        &self,
-        device_id: &str,
-        mac: &str,
-        broadcast: &str,
-        port: u16,
-        via_device_id: Option<&str>,
-    ) -> Result<String> {
-        // Validate MAC upfront
-        let mac_bytes = parse_mac(mac).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        let delegate_id = via_device_id
-            .filter(|s| !s.is_empty() && *s != "server")
-            .or_else(|| {
-                if !device_id.is_empty() && device_id != "server" && device_id != "auto" {
-                    Some(device_id)
-                } else {
-                    None
-                }
-            });
-
-        if let Some(target_dev) = delegate_id {
-            if let Some(driver) = self.get_driver(target_dev) {
-                if driver.is_online() {
-                    driver
-                        .send_wol(mac, broadcast, port)
-                        .await
-                        .with_context(|| format!("speaker `{target_dev}` failed to send WoL"))?;
-                    return Ok(format!("agent:{target_dev}"));
-                }
-            }
-        }
-
-        // Direct server-side UDP magic packet
-        let packet = build_magic_packet(mac_bytes);
-        let socket = UdpSocket::bind("0.0.0.0:0")
-            .await
-            .context("failed to bind UDP socket for server-side WoL")?;
-        socket
-            .set_broadcast(true)
-            .context("failed to enable UDP broadcast for server-side WoL")?;
-        let target = format!("{broadcast}:{port}");
-        socket
-            .send_to(&packet, &target)
-            .await
-            .with_context(|| format!("failed to send WoL magic packet to {target}"))?;
-        info!(%mac, %target, "sent Wake-on-LAN magic packet directly from xa-server");
-        Ok("server".to_string())
     }
 
     pub fn sync_cloud_devices(
@@ -536,7 +439,7 @@ impl DeviceManager {
         cloud_devices: Vec<XiaomiCloudDevice>,
     ) -> Result<Vec<CoreDeviceSummary>> {
         let _mutate_guard = self.mutate_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut to_restart: Vec<DeviceRecord> = Vec::new();
+        let mut to_restart: Vec<SpeakerConfig> = Vec::new();
         {
             let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
             for cdev in cloud_devices {
@@ -553,19 +456,16 @@ impl DeviceManager {
                                 .sn
                                 .as_deref()
                                 .or_else(|| {
-                                    entry
-                                        .record
-                                        .cloud_device
-                                        .as_ref()
-                                        .map(|c| c.serial_number.as_str())
+                                    entry.record.cloud().map(|(_, c)| c.serial_number.as_str())
                                 })
                                 .map(|s| s.trim().to_ascii_lowercase());
                             if rec_sn.as_deref() == Some(sn_norm.as_str()) {
                                 return true;
                             }
                             if let Some(live_sn) = entry
-                                .driver
-                                .device_info()
+                                .backend
+                                .as_ref()
+                                .and_then(|d| d.device_info())
                                 .and_then(|i| i.sn)
                                 .map(|s| s.trim().to_ascii_lowercase())
                             {
@@ -580,44 +480,46 @@ impl DeviceManager {
 
                 if let Some(existing_id) = matched_id {
                     if let Some(entry) = guard.get_mut(&existing_id) {
-                        let prev_cloud = entry.record.cloud_device.clone();
-                        let prev_acct = entry.record.cloud_account_id.clone();
-                        entry.record.cloud_device = Some(cdev.clone());
-                        entry.record.cloud_account_id = Some(user_id.to_string());
+                        let changed = entry.record.cloud() != Some((user_id, &cdev));
+                        entry
+                            .record
+                            .bindings
+                            .retain(|b| !matches!(b, BackendBinding::XiaomiCloud { .. }));
+                        entry.record.bindings.push(BackendBinding::XiaomiCloud {
+                            account_id: user_id.into(),
+                            device: cdev.clone(),
+                        });
                         if !cdev.serial_number.is_empty() {
                             entry.record.sn = Some(cdev.serial_number.clone());
                         }
                         if entry.record.model.is_empty() {
                             entry.record.model = cdev.hardware.clone();
                         }
-                        // Restart driver only if currently running in Cloud mode and metadata/creds changed
-                        if entry.record.mode == DriverMode::Cloud
-                            && (prev_cloud.as_ref() != Some(&cdev)
-                                || prev_acct.as_deref() != Some(user_id)
-                                || !entry.driver.is_online())
+                        // Restart backend only if currently running in Cloud mode and metadata/creds changed
+                        if entry.record.mode == BackendKind::Cloud
+                            && (changed || !entry.backend.as_ref().is_some_and(|d| d.is_online()))
                         {
                             to_restart.push(entry.record.clone());
                         }
                     }
                 } else {
-                    let record = DeviceRecord {
+                    let record = SpeakerConfig {
                         device_id: canonical_id.clone(),
                         name: cdev.name.clone(),
-                        mode: DriverMode::Cloud,
-                        host: None,
-                        ws_port: xa_protocol::AGENT_DEFAULT_WS_PORT,
-                        secret: None,
+                        mode: BackendKind::Cloud,
+
                         model: cdev.hardware.clone(),
-                        input_provider_id: Some("xiaomi_cloud_poll".to_string()),
+                        input_provider_id: None,
                         input_provider_params: serde_json::Value::Null,
                         sn: if cdev.serial_number.is_empty() {
                             None
                         } else {
                             Some(cdev.serial_number.clone())
                         },
-                        cloud_device: Some(cdev),
-                        cloud_account_id: Some(user_id.to_string()),
-                        has_reverse: false,
+                        bindings: vec![BackendBinding::XiaomiCloud {
+                            account_id: user_id.into(),
+                            device: cdev,
+                        }],
                         hidden: false,
                     };
                     to_restart.push(record);
@@ -631,60 +533,56 @@ impl DeviceManager {
         Ok(self.list_devices())
     }
 
-    pub fn switch_device_mode(
+    pub async fn switch_device_mode(
         &self,
         device_id: &str,
-        target_mode: DriverMode,
+        target_mode: BackendKind,
     ) -> Result<CoreDeviceSummary> {
-        let _mutate_guard = self.mutate_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut updated_record = {
-            let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = guard.get(device_id) else {
-                bail!("device `{device_id}` not found");
-            };
-            entry.record.clone()
-        };
-
-        let mut final_mode = target_mode.clone();
+        let _switch = self.switch_lock.lock().await;
+        let mut updated_record = self
+            .devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .ok_or_else(|| anyhow::anyhow!("音箱不存在"))?
+            .record
+            .clone();
+        if updated_record.mode == target_mode {
+            return self
+                .get_summary(device_id)
+                .ok_or_else(|| anyhow::anyhow!("音箱不存在"));
+        }
+        let agent = self
+            .get_agent(device_id)
+            .ok_or_else(|| anyhow::anyhow!("音箱助手尚未关联"))?;
         match target_mode {
-            DriverMode::Cloud => {
-                if updated_record.cloud_device.is_none() {
-                    bail!("device `{device_id}` is not linked to a Xiaomi cloud speaker");
-                }
-                if self
-                    .resolve_cloud_creds(updated_record.cloud_account_id.as_deref())
+            BackendKind::Cloud => {
+                if updated_record
+                    .cloud()
+                    .and_then(|(uid, _)| self.resolve_cloud_creds(Some(uid)))
                     .is_none()
                 {
-                    bail!("Xiaomi cloud account is not bound");
+                    bail!("请先绑定小米账号")
                 }
-                if updated_record.mode == DriverMode::EnhancedReverse {
-                    updated_record.has_reverse = true;
-                }
-            }
-            DriverMode::EnhancedLan => {
-                if updated_record
-                    .host
-                    .as_deref()
-                    .map(|s| s.trim().is_empty())
-                    .unwrap_or(true)
-                {
-                    if updated_record.has_reverse {
-                        final_mode = DriverMode::EnhancedReverse;
-                    } else {
-                        bail!("device `{device_id}` has no LAN host configured for enhanced mode");
-                    }
+                if agent.is_online() {
+                    agent.enter_standby().await?;
                 }
             }
-            DriverMode::EnhancedReverse => {
-                if !updated_record.has_reverse && updated_record.mode != DriverMode::EnhancedReverse
-                {
-                    bail!("device `{device_id}` is not linked to a reverse xa-agent");
+            BackendKind::Agent => {
+                if !agent.is_online() {
+                    bail!("音箱助手暂未连接，请检查电源和网络连接")
                 }
-                updated_record.has_reverse = true;
+                agent.activate().await?;
             }
         }
-
-        updated_record.mode = final_mode;
+        let _guard = self.mutate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self
+            .get_agent(device_id)
+            .is_some_and(|a| Arc::ptr_eq(&a, &agent))
+        {
+            bail!("接入方式已变更，请重试")
+        }
+        updated_record.mode = target_mode;
         self.insert_and_start(updated_record);
         self.persist()?;
         self.get_summary(device_id)
@@ -701,7 +599,7 @@ impl DeviceManager {
             entry.record.hidden = hidden;
             entry.record.clone()
         };
-        if updated_record.mode == DriverMode::Cloud {
+        if updated_record.mode == BackendKind::Cloud {
             self.insert_and_start(updated_record);
         }
         self.persist()?;
@@ -716,32 +614,24 @@ impl DeviceManager {
         {
             let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
             for (id, entry) in guard.iter_mut() {
-                if entry.record.cloud_device.is_none() {
+                if entry.record.cloud().is_none() {
                     continue;
                 }
                 let matches_account = match user_id {
                     None => true,
-                    Some(uid) => entry.record.cloud_account_id.as_deref() == Some(uid),
+                    Some(uid) => entry.record.cloud().map(|(uid, _)| uid) == Some(uid),
                 };
                 if !matches_account {
                     continue;
                 }
-                entry.record.cloud_device = None;
-                entry.record.cloud_account_id = None;
-                let has_reverse =
-                    entry.record.has_reverse || entry.record.mode == DriverMode::EnhancedReverse;
-                let has_lan = entry
+                entry
                     .record
-                    .host
-                    .as_deref()
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                if entry.record.mode == DriverMode::Cloud {
-                    if has_reverse {
-                        entry.record.mode = DriverMode::EnhancedReverse;
-                        to_restart.push(entry.record.clone());
-                    } else if has_lan {
-                        entry.record.mode = DriverMode::EnhancedLan;
+                    .bindings
+                    .retain(|b| !matches!(b, BackendBinding::XiaomiCloud { .. }));
+                let has_agent = entry.record.has_agent() || entry.record.mode == BackendKind::Agent;
+                if entry.record.mode == BackendKind::Cloud {
+                    if has_agent {
+                        entry.record.mode = BackendKind::Agent;
                         to_restart.push(entry.record.clone());
                     } else {
                         to_remove.push(id.clone());
@@ -750,12 +640,24 @@ impl DeviceManager {
             }
             for id in &to_remove {
                 if let Some(removed) = guard.remove(id) {
-                    removed.driver.shutdown();
+                    if let Some(d) = removed.backend {
+                        d.shutdown();
+                    }
                 }
             }
         }
         for rec in to_restart {
+            let id = rec.device_id.clone();
             self.insert_and_start(rec);
+            if let Some(agent) = self.get_agent(&id).filter(|a| a.is_online()) {
+                if let Some(info) = agent.device_info() {
+                    let _ = self.backend_event_tx.send(BackendEvent::Connected {
+                        source: BackendKind::Agent,
+                        device_id: id,
+                        info,
+                    });
+                }
+            }
         }
         self.persist()?;
         Ok(())
@@ -764,12 +666,17 @@ impl DeviceManager {
     pub fn shutdown_all(&self) {
         let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
         for entry in guard.values() {
-            entry.driver.shutdown();
+            if let Some(d) = &entry.backend {
+                d.shutdown();
+            }
+            if let Some(a) = &entry.agent {
+                a.shutdown();
+            }
         }
     }
 
     fn persist(&self) -> Result<()> {
-        let records: Vec<DeviceRecord> = {
+        let records: Vec<SpeakerConfig> = {
             let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
             guard.values().map(|e| e.record.clone()).collect()
         };
@@ -777,8 +684,8 @@ impl DeviceManager {
     }
 }
 
-fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
-    let info = entry.driver.device_info();
+fn to_summary(entry: &RegisteredSpeaker) -> CoreDeviceSummary {
+    let info = entry.backend.as_ref().and_then(|d| d.device_info());
     let model = info
         .as_ref()
         .map(|i| i.model.clone())
@@ -788,7 +695,10 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
         .as_ref()
         .map(|i| i.hostname.clone())
         .filter(|h| !h.is_empty());
-    let agent_version = info
+    let agent_version = entry
+        .agent
+        .as_ref()
+        .and_then(|a| a.device_info())
         .as_ref()
         .map(|i| i.agent_version.clone())
         .filter(|v| !v.is_empty());
@@ -801,12 +711,6 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
         .as_ref()
         .and_then(|i| i.sn.clone())
         .filter(|s| !s.is_empty());
-    let ws_port = info
-        .as_ref()
-        .map(|i| i.ws_port)
-        .filter(|p| *p > 0)
-        .or(Some(entry.record.ws_port));
-    let capabilities = info.as_ref().map(|i| i.capabilities.clone()).unwrap_or_default();
 
     // Prefer real SN reported by xa-agent; fallback to `<model>-<sn>` suffix
     let sn = info_sn.or_else(|| {
@@ -822,13 +726,32 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
         device_id: entry.record.device_id.clone(),
         name: entry.record.name.clone(),
         model,
-        online: entry.driver.is_online(),
-        mode: entry.driver.mode(),
-        playback_status: entry.driver.playback_status(),
-        volume: entry.driver.volume(),
-        capabilities,
-        host: entry.record.host.clone(),
-        ws_port,
+        online: entry.backend.as_ref().is_some_and(|d| d.is_online()),
+        mode: entry.record.mode.clone(),
+        playback_status: entry
+            .backend
+            .as_ref()
+            .map_or(xa_agent_protocol::PlaybackStatus::Idle, |d| {
+                d.playback_status()
+            }),
+        volume: entry.backend.as_ref().and_then(|d| d.volume()),
+        activity: None,
+        turn_id: 0,
+        connection: if entry.backend.as_ref().is_some_and(|d| d.is_online()) {
+            "online"
+        } else if entry.record.mode == BackendKind::Cloud
+            && entry
+                .record
+                .cloud()
+                .and_then(|(_, c)| c.presence.as_deref())
+                != Some("offline")
+        {
+            "unknown"
+        } else {
+            "offline"
+        }
+        .into(),
+
         hostname,
         agent_version,
         firmware_version,
@@ -840,17 +763,16 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
             .as_ref()
             .map(|i| i.speaker_caps.clone())
             .unwrap_or_default(),
-        input_provider_id: entry.record.input_provider_id.clone(),
+        input_provider_id: if entry.record.mode == BackendKind::Cloud {
+            Some("xiaomi_cloud_poll".into())
+        } else {
+            entry.record.input_provider_id.clone()
+        },
         input_provider_active: entry.input_provider_active.clone(),
         input_provider_detail: entry.input_provider_detail.clone(),
-        has_lan: entry
-            .record
-            .host
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false),
-        has_reverse: entry.record.has_reverse || entry.record.mode == DriverMode::EnhancedReverse,
-        has_cloud: entry.record.cloud_device.is_some(),
+        agent_connected: entry.agent.as_ref().is_some_and(|d| d.is_online()),
+        has_agent: entry.record.has_agent() || entry.record.mode == BackendKind::Agent,
+        has_cloud: entry.record.cloud().is_some(),
         hidden: entry.record.hidden,
         active_media: None,
     }

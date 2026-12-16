@@ -75,7 +75,7 @@ export function installDemoMock() {
   <line x1="64" y1="32" x2="96" y2="32" stroke="var(--sd-stroke)" stroke-width="1.6"/>
   <circle r="3" cy="32" fill="var(--sd-stroke)"><animate attributeName="cx" values="67;93" dur="1.3s" repeatCount="indefinite"/></circle>
   <rect x="96" y="10" width="68" height="44" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.6"/>
-  <text x="130" y="29" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">进程劫持</text>
+  <text x="130" y="29" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">语音接管</text>
   <text x="130" y="43" text-anchor="middle" font-size="7.5" font-weight="600" fill="var(--sd-accent)">按规则过滤</text>
   <line x1="130" y1="54" x2="130" y2="65" stroke="var(--sd-warn)" stroke-width="1.4" stroke-dasharray="2 2"/>
   <circle cx="130" cy="64" r="5" fill="var(--sd-warn)" opacity="0.22"><animate attributeName="r" values="4;6.5;4" dur="1.6s" repeatCount="indefinite"/></circle>
@@ -161,40 +161,40 @@ export function installDemoMock() {
     inputs: [
       {
         id: 'xiaomi_aivs_hook',
-        label: '小米进程劫持',
-        description: '原厂拾音+识别, 结果返回音箱时, 根据规则丢弃官方响应',
+        label: '小爱语音接管',
+        description: '使用小爱的语音识别，匹配的指令由技能优先回答。',
         kind: 'transcript',
         diagram_svg: XIAOMI_AIVS_HOOK_SVG,
       },
       {
         id: 'xiaomi_log_poll',
-        label: '小米日志监听',
-        description: '原厂拾音+识别, 本地轮询日志获取语音内容, 官方响应和本地响应两者抢答',
+        label: '小爱语音监听',
+        description: '从音箱记录中读取指令。小爱和技能可能同时回答。',
         kind: 'transcript',
         diagram_svg: XIAOMI_LOG_POLL_SVG,
       },
       {
         id: 'xiaomi_aec_uplink',
-        label: '原厂拾音, 独立识别',
-        description: '原厂拾音, 发送给第三方语音引擎识别. 独立唤醒词及响应链路',
+        label: '独立语音识别',
+        description: '使用自建语音引擎，支持自定义唤醒词。',
         kind: 'audio_stream',
         diagram_svg: XIAOMI_AEC_UPLINK_SVG,
       },
     ],
-    outputs: ['pcm_stream', 'media_url', 'native_tts'],
+    reopen_mic:true,capture_all:true,send_udp:true, outputs: ['pcm_stream', 'media_url', 'native_tts'],
   }
 
   const cloudCaps: NonNullable<DeviceSummary['speaker_caps']> = {
     inputs: [
       {
         id: 'xiaomi_cloud_poll',
-        label: '小米云端轮询',
-        description: '通过小米官方云端 API 轮询对话记录, 无需刷改固件. 官方先回答, 本地再打断',
+        label: '小米云端识别',
+        description: '从小米云端获取语音指令，小爱可能先于技能回答。',
         kind: 'transcript',
         diagram_svg: XIAOMI_CLOUD_POLL_SVG,
       },
     ],
-    outputs: ['native_tts', 'media_url'],
+    reopen_mic:false,capture_all:false,send_udp:false, outputs: ['native_tts', 'media_url'],
   }
 
   const devices: DeviceSummary[] = [
@@ -203,20 +203,16 @@ export function installDemoMock() {
       name: '客厅小爱音箱 Pro',
       model: 'LX06',
       online: true,
-      mode: 'enhanced_lan',
+      mode: 'agent',connection:'online',agent_connected:true,
       playback_status: 'playing',
       volume: 42,
-      capabilities: ['tts', 'play_url', 'pcm_stream', 'wol'],
-      host: '192.168.1.88',
-      ws_port: 9090,
       hostname: 'mico-lx06-living',
       agent_version: '0.1.3',
       firmware_version: '1.94.13',
       mic_muted: false,
       sn: 'DEMO/00001',
       vendor: 'xiaomi',
-      has_lan: true,
-      has_reverse: true,
+      has_agent: true,
       has_cloud: true,
       hidden: false,
       input_provider_id: 'xiaomi_aivs_hook',
@@ -235,20 +231,16 @@ export function installDemoMock() {
       name: '卧室小爱 Play 增强版',
       model: 'L05B',
       online: true,
-      mode: 'cloud',
+      mode: 'cloud',connection:'online',agent_connected:false,
       playback_status: 'idle',
       volume: 30,
-      capabilities: ['tts', 'play_url'],
-      host: null,
-      ws_port: null,
       hostname: '小爱音箱 Play 增强版',
       agent_version: null,
       firmware_version: null,
       mic_muted: null,
       sn: 'DEMO/00002',
       vendor: 'xiaomi',
-      has_lan: false,
-      has_reverse: false,
+      has_agent: false,
       has_cloud: true,
       hidden: false,
       input_provider_id: 'xiaomi_cloud_poll',
@@ -374,15 +366,15 @@ export function installDemoMock() {
       id: 2,
       ts_ms: now - 285_000,
       level: 'INFO',
-      target: 'xa_driver::enhanced',
+      target: 'xa_backend::enhanced',
       category: 'device',
-      message: 'connected to xa-agent device_id=lx06-demo001 ws_url=ws://192.168.1.88:9090/ws',
+      message: '音箱助手已连接 · lx06-demo001',
     },
     {
       id: 3,
       ts_ms: now - 270_000,
       level: 'INFO',
-      target: 'xa_driver::cloud',
+      target: 'xa_backend::cloud',
       category: 'cloud',
       message: 'xiaomi cloud conversation poller started device_id=l05b-demo002 hardware=L05B interval_ms=1800',
     },
@@ -446,7 +438,7 @@ export function installDemoMock() {
       id: 11,
       ts_ms: now - 30_000,
       level: 'INFO',
-      target: 'xa_driver::cloud',
+      target: 'xa_backend::cloud',
       category: 'cloud',
       message: 'xiaomi cloud poller heartbeat device_id=l05b-demo002 status=ok',
     },
@@ -1116,8 +1108,7 @@ export function installDemoMock() {
       if (
         dev &&
         (body.mode === 'cloud' ||
-          body.mode === 'enhanced_lan' ||
-          body.mode === 'enhanced_reverse')
+          body.mode === 'agent')
       ) {
         dev.mode = body.mode
         if (body.mode === 'cloud') {
@@ -1132,7 +1123,7 @@ export function installDemoMock() {
           dev.input_provider_detail = 'embedded xa-aivs-hook.so active in mico_aivs_lab'
         }
       }
-      return jsonResp({ ok: true, device: dev })
+      return jsonResp(dev)
     }
     const devInputMatch = path.match(/^\/api\/v1\/devices\/([^/]+)\/input-provider$/)
     if (devInputMatch && method === 'PUT') {
@@ -1151,7 +1142,7 @@ export function installDemoMock() {
                 ? 'ALSA AEC PCM uplink -> xa-voice (16kHz)'
                 : 'Xiaomi MiNA cloud conversation poller'
       }
-      return jsonResp({ ok: true, device: dev })
+      return jsonResp(dev)
     }
     const devHideMatch = path.match(/^\/api\/v1\/devices\/([^/]+)\/hidden$/)
     if (devHideMatch && method === 'PUT') {
@@ -1159,7 +1150,7 @@ export function installDemoMock() {
       const body = await readJsonBody(init)
       const dev = devices.find((d) => d.device_id === id)
       if (dev) dev.hidden = Boolean(body.hidden)
-      return jsonResp({ ok: true, device: dev })
+      return jsonResp(dev)
     }
 
     // Skill lifecycle & logs
@@ -1484,14 +1475,19 @@ export function installDemoMock() {
       if (sub === '/config') {
         if (method === 'PUT') {
           const b = await readJsonBody(init)
-          webhookConfig = { ...webhookConfig, ...(b as typeof webhookConfig) }
+          webhookConfig = { rules: (b as typeof webhookConfig).rules ?? [] }
         }
         return jsonResp(webhookConfig)
       }
       if (sub === '/test' && method === 'POST') {
-        return jsonResp({ ok: true, status: 200, action: 'speak', reply: '（Demo）Webhook 测试请求已模拟触发成功' })
+        return jsonResp({ matched: true, ok: true, status: 200, content_type: 'application/json',
+          response_kind: 'json', actions: [{ type: 'speak', text: '模拟请求成功' }],
+          reply: null, parse_error: null, raw_body: '[请查看解析结果，原始动作可能包含鉴权信息]' })
       }
-      return jsonResp({ ok: true })
+      if (sub === '/status') {
+        return jsonResp({ rule_count: webhookConfig.rules.length, active_streams: 0, rules: webhookConfig.rules })
+      }
+      return jsonResp({ error: '未找到接口' }, 404)
     }
 
     if (path.startsWith('/skills/echo/api')) {

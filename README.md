@@ -1,19 +1,21 @@
 # xa-buddy
 
-小爱搭子，扩展小米音箱的使用场景，将小爱音箱打造成低延迟、可编程、支持独立技能热插拔的家庭语音交互与音频终端。
+**小爱搭子，让你的智能音箱拥有更多可能。**
+
+xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后，你可以用语音播放私人音乐、查询日程、与 AI 对话或控制家中的设备。目前支持小米小爱音箱。
 
 > 🌐 在线体验（免服务器纯前端 Demo）：<a href="https://lanx-x.github.io/xa-buddy/" target="_blank" rel="noopener noreferrer">https://lanx-x.github.io/xa-buddy/</a>  
-> 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、内置技能面板、官方技能仓库、全局静音策略与明暗主题切换。
+> 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、内置技能面板、官方技能仓库、勿扰策略与明暗主题切换。
 
 ## 核心特性
 
-- 双通道接入，兼容原厂与折腾玩家
-  - 云端添加（免 SSH）：扫码绑定一个或多个小米账号，自动同步账号下的原厂小爱音箱. 缺点是延迟较大
-  - 本地添加（需 SSH）：一行命令在音箱上部署轻量程序 `xa-agent`，调用本地程序来控制音箱
+- 两种接入方式
+  - **小米云端**。扫码绑定小米账号，无需 SSH。语音指令通过云端获取，响应会有延迟，连续对话需要再次唤醒。
+  - **音箱助手**。在已开启 SSH 的音箱上安装 xa-agent。助手主动连接唯一的服务器，支持免唤醒追问。切回小米云端后助手待机，保留管理连接。
 
 - 多种指令识别方案
   - 官方云端接口轮询
-  - 小米进程劫持（`xiaomi_aivs_hook`）：内嵌 `LD_PRELOAD` Hook 在 JSON 解析层同步匹配技能触发词并丢弃官方响应，零漏音抢答。
+  - 小爱语音接管（`xiaomi_aivs_hook`）：内嵌 `LD_PRELOAD` Hook 在 JSON 解析层同步匹配技能触发词并丢弃官方响应，零漏音抢答。
   - 小米日志监听（`xiaomi_log_poll`）：轮询原厂识别日志 + ALSA 静音抑制，作为通用兜底方案。
   - 原厂拾音 + 独立识别（`xiaomi_aec_uplink`）：捕获音箱原生 AEC 纯净音频流上行至可选 `xa-voice` 引擎，支持自定义唤醒词(但是唤醒成功率低于"小爱同学")
 - 微内核 + 独立子进程 Skill 架构
@@ -27,7 +29,7 @@
 主镜像默认内置 3 个轻量基础技能：
 
 - **日程管理（`schedule`）**：支持 `webcal://` / `.ics` 日历订阅（完整支持 `UNTIL` / `COUNT` / `EXDATE` / `RECURRENCE-ID` / `CANCELLED`）、按星期自定义早间播报时间与临近日程提前提醒。
-- **出站 Webhook（`webhook`）**：可视化配置语音关键词与正则捕获（`{{match.N}}`）转发外部 HTTP 服务，支持文本播报、音频流直推、JSON 动作协议与「仅触发不解析响应」模式，动态规则自动同步至音箱劫持层。
+- **出站 Webhook（`webhook`）**：可视化配置语音关键词与正则捕获（`{{match.N}}`）转发外部 HTTP 服务，支持文本播报、服务端中转音频、按顺序执行的 [JSON 动作](docs/SKILL_DEV_GUIDE.md#远端响应格式按-content-type-自动分发)与「仅触发不解析响应」模式，动态规则自动同步至音箱劫持层。
 - **固定回复（`echo`）**：添加多条自定义关键词规则，命中任意一条即回复预设的固定语音内容，动态触发词自动同步至音箱劫持层。
 
 更多扩展技能托管于独立仓库 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 与官方索引 [xa-buddy-registry](https://github.com/lanx-x/xa-buddy-registry)，可在 Web 控制台「技能中心 → 官方技能仓库」按当前架构一键安装、停用与卸载：
@@ -65,23 +67,30 @@ docker compose pull && docker compose up -d
 - 可选语音模型目录：`./voice-models`（启用 `voice` profile 时挂载至 `/models`）
 
 启动后浏览器访问 `http://<服务器IP>:37890`：
-1. 点击「设备中心 → + 添加音箱」：
-   - 选择「云端添加」扫码绑定小米账号（支持多账号）；
-   - 或选择「本地添加」，复制一行安装命令在已开启 SSH 的小爱音箱上执行即可自动反向连接上线。
+1. 点击「音箱管理 → + 添加音箱」：
+   - 选择「小米云端」扫码绑定小米账号（支持多账号）；
+   - 或选择「安装音箱助手」，复制一行安装命令在已开启 SSH 的小爱音箱上执行即可自动连接服务器。
 2. 如需给音箱开启 SSH，可参考 [open-xiaoai 刷机教程](https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md)。
 
 ## 本地开发
 
+安装 Docker Compose、Rust（rustup）、Zig、cargo-zigbuild、Node.js、npm 和 curl。在仓库根目录运行以下命令。
+
 ```bash
-# 1. 构建服务、前端、agent 并显示日志
-make dev
-
-# 2. 交叉编译小米音箱端 xa-agent（需安装 cargo-zigbuild 与 zig）
-make build-agent
-
-# 3. 生产发布构建（前端 + xa-server + 全部内置 Skill）
-make build
+make dev          # 增量编译并启动，访问 http://127.0.0.1:37890
+make dev-logs     # 跟踪服务日志
+make dev-shell    # 进入容器
+make dev-stop     # 停止开发容器，保留数据
 ```
+
+开发与部署都使用 **37890** 和 **./data**。同一时间只运行一个服务实例。切换前先停止原有服务，避免两边同时写入配置。旧镜像若为 `/app/data/custom-skills` 创建过独立卷，请先检查卷里的技能，开发容器直接使用 `./data/custom-skills`，不会自动合并旧卷。
+
+首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端和内置技能，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
+
+- 修改内置技能面板后刷新页面即可。只改 React 前端时运行 `make dev-web`，无需重启容器。
+- 音箱助手按需构建。运行 `make dev-agent` 生成 aarch64 版本，或运行 `XA_AGENT_TARGET=armv7-unknown-linux-musleabihf make dev-agent` 生成 armv7 版本。已有产物在启动时自动挂载。
+- 音频中转默认尝试从宿主机路由推断地址。多网卡或 VPN 环境可在根目录 `.env` 设置 `XA_AUDIO_BASE_URL=http://192.168.1.100:37890`，换成音箱可访问的地址后重新运行 `make dev`。
+- 需要原生调试时，先运行 `make dev-stop`，再运行 `make dev-native`。使用 `make dev-native-stop` 停止原生服务。
 
 ---
 
@@ -115,3 +124,11 @@ make build
 ## License
 
 [MIT](LICENSE)
+
+## 升级与部署
+
+本次开发版更改了配置和通信协议。请先备份数据，用同一版本的 Server、助手和技能重新部署。在控制台选择「添加音箱 → 安装音箱助手」生成新的安装命令。旧的监听配置和多服务器列表已移除。原有持久化音箱记录需要重新绑定，请使用新的数据目录进行验证。
+
+在 Docker、反向代理或多网卡环境中，将环境变量 `XA_AUDIO_BASE_URL` 设置为音箱可访问的服务器地址，例如 `http://192.168.1.100:37890`。容器端口映射、域名和防火墙需允许音箱访问这个地址。默认自动推断本机地址和实际监听端口。
+
+参阅 [架构](docs/ARCHITECTURE.md)、[通信协议](docs/PROTOCOL.md) 和 [技能开发指南](docs/SKILL_DEV_GUIDE.md)。

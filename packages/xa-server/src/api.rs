@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
@@ -15,48 +15,50 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
-use xa_driver::PcmStreamParams;
-use xa_protocol::skill::{
-    CoreControlAction, CoreControlRequest, CoreDynamicTriggersRequest, CoreMediaPlayRequest,
-    CoreMediaStopRequest, CorePlayUrlRequest, CoreSpeakRequest, CoreWolRequest, DriverMode,
-    SkillTriggers, priority,
+use xa_agent_protocol::{PlaybackAction, RoutingMeta};
+use xa_backend::{PcmStreamParams, SpeakerBackend};
+use xa_skill_protocol::{
+    priority, BackendKind, CoreControlAction, CoreControlRequest, CoreDynamicTriggersRequest,
+    CoreMediaPlayRequest, CoreMediaStopRequest, CorePlayUrlRequest, CoreSpeakRequest,
+    SkillTriggers, UdpDatagram,
 };
-use xa_protocol::{PlaybackAction, RoutingMeta};
 
-use crate::arbiter::{AudioAction, AudioArbiter, TriggerSource};
 use crate::config::ServerConfig;
-use crate::devices::DeviceManager;
+use crate::devices::SpeakerRegistry;
 use crate::events::SseEvent;
 use crate::playback::PlaybackCoordinator;
-use crate::skills::{SkillManager, VoiceSessionManager};
-use crate::store::{DeviceRecord, DndPolicy, HttpApiConfig, PersistentStore};
+use crate::skills::SkillManager;
+use crate::speaker::{AudioAction, SpeakerRuntime, TriggerSource};
+use crate::store::{DndPolicy, HttpApiConfig, PersistentStore};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub audio_proxy: crate::audio_proxy::AudioProxy,
     pub config: Arc<ServerConfig>,
     pub store: Arc<PersistentStore>,
-    pub devices: Arc<DeviceManager>,
-    pub arbiter: Arc<AudioArbiter>,
-    pub playback: Arc<PlaybackCoordinator>,
+    pub devices: Arc<SpeakerRegistry>,
+    pub speaker_runtime: Arc<SpeakerRuntime>,
+
     pub skills: Arc<SkillManager>,
-    pub voice_sessions: Arc<VoiceSessionManager>,
+
     pub voice_engine: Arc<crate::voice_engine::VoiceEngineBridge>,
     pub xiaomi_cloud: Arc<crate::xiaomi_cloud::XiaomiCloudManager>,
     pub log_hub: crate::log_hub::ServerLogHub,
-    pub driver_event_tx: broadcast::Sender<xa_driver::DriverEvent>,
+    pub backend_event_tx: broadcast::Sender<xa_backend::BackendEvent>,
     pub sse_tx: broadcast::Sender<SseEvent>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/audio/reply/{token}", get(crate::audio_proxy::relay))
         // Health & Public Management REST API
         .route("/api/v1/health", get(api_health))
         .route(
             "/api/v1/logs",
             get(api_get_server_logs).delete(api_clear_server_logs),
         )
-        .route("/api/v1/devices", get(api_list_devices).post(api_bind_device))
+        .route("/api/v1/devices", get(api_list_devices))
         .route("/api/v1/devices/{id}", delete(api_unbind_device))
         .route("/api/v1/devices/{id}/test-tts", post(api_test_tts))
         .route("/api/v1/devices/{id}/control", post(api_device_control))
@@ -66,13 +68,25 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/devices/{id}/mode", put(api_put_device_mode))
         .route("/api/v1/devices/{id}/hidden", put(api_put_device_hidden))
-        .route("/api/v1/devices/{id}/update-agent", post(api_update_device_agent))
+        .route(
+            "/api/v1/devices/{id}/update-agent",
+            post(api_update_device_agent),
+        )
         // Xiaomi Cloud (QR login & MiNA API)
         .route("/api/v1/cloud/xiaomi/status", get(api_xiaomi_cloud_status))
-        .route("/api/v1/cloud/xiaomi/qr/start", post(api_xiaomi_cloud_qr_start))
-        .route("/api/v1/cloud/xiaomi/qr/status", get(api_xiaomi_cloud_qr_status))
+        .route(
+            "/api/v1/cloud/xiaomi/qr/start",
+            post(api_xiaomi_cloud_qr_start),
+        )
+        .route(
+            "/api/v1/cloud/xiaomi/qr/status",
+            get(api_xiaomi_cloud_qr_status),
+        )
         .route("/api/v1/cloud/xiaomi/sync", post(api_xiaomi_cloud_sync))
-        .route("/api/v1/cloud/xiaomi/unbind", delete(api_xiaomi_cloud_unbind))
+        .route(
+            "/api/v1/cloud/xiaomi/unbind",
+            delete(api_xiaomi_cloud_unbind),
+        )
         // Agent distribution & one-line install script
         .route("/api/v1/agent/install.sh", get(api_agent_install_script))
         .route("/api/v1/agent/info", get(api_agent_info))
@@ -116,13 +130,19 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/skill-sources",
             get(api_list_skill_sources).post(api_upsert_skill_source),
         )
-        .route("/api/v1/skill-sources/{id}", delete(api_delete_skill_source))
-        .route("/api/v1/skill-sources/catalog", get(api_skill_sources_catalog))
-        .route("/api/v1/skill-sources/install", post(api_install_remote_skill))
         .route(
-            "/api/v1/system/dnd",
-            get(api_get_dnd).put(api_put_dnd),
+            "/api/v1/skill-sources/{id}",
+            delete(api_delete_skill_source),
         )
+        .route(
+            "/api/v1/skill-sources/catalog",
+            get(api_skill_sources_catalog),
+        )
+        .route(
+            "/api/v1/skill-sources/install",
+            post(api_install_remote_skill),
+        )
+        .route("/api/v1/system/dnd", get(api_get_dnd).put(api_put_dnd))
         .route(
             "/api/v1/system/http-api",
             get(api_get_http_api).put(api_put_http_api),
@@ -156,7 +176,7 @@ pub fn build_router(state: AppState) -> Router {
             "/internal/v1/speaker/{device_id}/control",
             post(internal_control),
         )
-        .route("/internal/v1/speaker/{device_id}/wol", post(internal_wol))
+        .route("/internal/v1/speaker/{device_id}/udp", post(internal_udp))
         .route(
             "/internal/v1/speaker/{device_id}/stream",
             get(internal_pcm_stream),
@@ -249,74 +269,39 @@ async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn api_list_devices(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = check_admin_auth(&state.config, &headers) {
-        return resp;
-    }
+fn speaker_snapshots(state: &AppState) -> Vec<xa_skill_protocol::CoreDeviceSummary> {
     let mut list = state.devices.list_devices();
     for dev in &mut list {
-        dev.active_media = state.playback.active_media_summary(&dev.device_id);
+        let h = state.speaker_runtime.speaker(&dev.device_id);
+        let snapshot = h.snapshot.borrow();
+        dev.turn_id = snapshot.turn_id;
+        dev.active_media = h
+            .focus
+            .as_ref()
+            .and_then(|f| f.active_media_summary(&dev.device_id));
+        dev.activity = if !dev.online {
+            None
+        } else if snapshot.active && snapshot.processing {
+            Some("answering".into())
+        } else if snapshot.processing {
+            Some("processing".into())
+        } else if h.conversation.active_skill(&dev.device_id).is_some() {
+            Some("awaiting_follow_up".into())
+        } else if snapshot.active {
+            Some("announcing".into())
+        } else {
+            None
+        };
     }
-    Json(list).into_response()
+    list
 }
 
-#[derive(Debug, Deserialize)]
-struct BindDeviceRequest {
-    device_id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default = "default_lan_mode")]
-    mode: DriverMode,
-    #[serde(default)]
-    host: Option<String>,
-    #[serde(default = "default_ws_port")]
-    ws_port: u16,
-    #[serde(default)]
-    secret: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-}
-
-fn default_lan_mode() -> DriverMode {
-    DriverMode::EnhancedLan
-}
-
-fn default_ws_port() -> u16 {
-    xa_protocol::AGENT_DEFAULT_WS_PORT
-}
-
-async fn api_bind_device(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<BindDeviceRequest>,
-) -> Response {
+async fn api_list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let has_reverse = req.mode == DriverMode::EnhancedReverse;
-    let record = DeviceRecord {
-        name: req.name.unwrap_or_else(|| req.device_id.clone()),
-        device_id: req.device_id,
-        mode: req.mode,
-        host: req.host,
-        ws_port: req.ws_port,
-        secret: req.secret,
-        model: req.model.unwrap_or_default(),
-        input_provider_id: None,
-        input_provider_params: serde_json::Value::Null,
-        sn: None,
-        cloud_device: None,
-        cloud_account_id: None,
-        has_reverse,
-        hidden: false,
-    };
-    match state.devices.bind_device(record) {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
+    let list = speaker_snapshots(&state);
+    Json(list).into_response()
 }
 
 async fn api_unbind_device(
@@ -328,7 +313,10 @@ async fn api_unbind_device(
         return resp;
     }
     match state.devices.unbind_device(&id) {
-        Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(true) => {
+            state.speaker_runtime.remove(&id).await;
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
         Ok(false) => json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found")),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -354,19 +342,20 @@ async fn api_put_device_input_provider(
     if provider_id.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "provider_id must not be empty");
     }
-    if let Err(err) = state
-        .devices
-        .update_input_provider(&id, provider_id.clone(), req.params.clone())
+    if let Err(err) =
+        state
+            .devices
+            .update_input_provider(&id, provider_id.clone(), req.params.clone())
     {
         return json_error(StatusCode::NOT_FOUND, err.to_string());
     }
-    if let Some(driver) = state.devices.get_driver(&id) {
-        if driver.is_online() {
-            if let Err(err) = driver.set_input_provider(provider_id, req.params).await {
+    if let Some(backend) = state.devices.get_backend(&id) {
+        if backend.is_online() {
+            if let Err(err) = backend.set_input_provider(provider_id, req.params).await {
                 warn!(device_id = %id, error = %err, "failed to push SetInputProvider to online speaker");
             }
             let (keywords, regex) = state.skills.collect_specific_preempt_triggers().await;
-            let _ = driver.sync_voice_triggers(keywords, regex).await;
+            let _ = backend.sync_voice_triggers(keywords, regex).await;
         }
     }
     match state.devices.get_summary(&id) {
@@ -400,7 +389,7 @@ async fn api_test_tts(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let Some(driver) = state.devices.get_driver(&id) else {
+    let Some(backend) = state.devices.get_backend(&id) else {
         return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
     };
     let req = body.map(|b| b.0).unwrap_or(TestTtsRequest {
@@ -408,9 +397,9 @@ async fn api_test_tts(
         force: true,
     });
     match state
-        .arbiter
+        .speaker_runtime
         .submit(
-            driver,
+            backend,
             AudioAction::Speak {
                 text: req.text,
                 dialog_id: None,
@@ -436,9 +425,17 @@ async fn api_device_control(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let Some(driver) = state.devices.get_driver(&id) else {
+    let Some(backend) = state.devices.get_backend(&id) else {
         return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
     };
+    control_speaker(&state, backend, req).await
+}
+
+async fn control_speaker(
+    state: &AppState,
+    backend: Arc<dyn xa_backend::SpeakerBackend>,
+    req: CoreControlRequest,
+) -> Response {
     let action = match req.action {
         CoreControlAction::Play => PlaybackAction::Play,
         CoreControlAction::Pause => PlaybackAction::Pause,
@@ -447,19 +444,35 @@ async fn api_device_control(
             let Some(v) = req.value else {
                 return json_error(StatusCode::BAD_REQUEST, "volume value (0-100) is required");
             };
-            PlaybackAction::SetVolume {
-                volume: v.min(100),
-            }
+            PlaybackAction::SetVolume { volume: v.min(100) }
         }
     };
-    match driver.playback_ctrl(action).await {
+    let target = backend.clone();
+    let focus = state.speaker_runtime.focus(backend.device_id());
+    match state
+        .speaker_runtime
+        .run(
+            backend.device_id(),
+            TriggerSource::Voice,
+            priority::VOICE,
+            async move {
+                target
+                    .playback_ctrl(action)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                match req.action {
+                    CoreControlAction::Pause => focus.user_pause(target.device_id()),
+                    CoreControlAction::Play => focus.user_resume(target.device_id()),
+                    _ => {}
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await
+        .and_then(|r| r)
+    {
         Ok(()) => {
-            match req.action {
-                CoreControlAction::Pause => state.playback.user_pause(driver.device_id()),
-                CoreControlAction::Play => state.playback.user_resume(driver.device_id()),
-                _ => {}
-            }
-            Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response()
+            Json(serde_json::json!({ "ok": true, "volume": backend.volume() })).into_response()
         }
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
@@ -473,10 +486,6 @@ async fn api_device_control(
 struct AgentInstallQuery {
     #[serde(default)]
     server_url: Option<String>,
-    #[serde(default)]
-    ws_port: Option<u16>,
-    #[serde(default)]
-    secret: Option<String>,
     #[serde(default)]
     device_id: Option<String>,
 }
@@ -522,19 +531,14 @@ async fn api_agent_install_script(
     Query(q): Query<AgentInstallQuery>,
 ) -> Response {
     let base = infer_server_base_url(&headers, q.server_url.as_deref());
-    let ws_port = q.ws_port.unwrap_or(xa_protocol::AGENT_DEFAULT_WS_PORT);
-    let effective_secret = q
-        .secret
+
+    let requires_secret = state
+        .config
+        .agent_reverse_secret
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(state.config.agent_reverse_secret.as_deref());
-    let script = crate::agent_dist::render_install_script(
-        &base,
-        ws_port,
-        effective_secret,
-        q.device_id.as_deref(),
-    );
+        .is_some_and(|v| !v.is_empty());
+    let script =
+        crate::agent_dist::render_install_script(&base, requires_secret, q.device_id.as_deref());
     let mut resp = Response::new(axum::body::Body::from(script));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -617,10 +621,10 @@ async fn api_update_device_agent(
         return resp;
     }
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let Some(driver) = state.devices.get_driver(&id) else {
+    let Some(backend) = state.devices.get_agent(&id) else {
         return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
     };
-    if !driver.is_online() {
+    if !backend.is_online() {
         return json_error(StatusCode::BAD_REQUEST, format!("device `{id}` is offline"));
     }
 
@@ -634,8 +638,12 @@ async fn api_update_device_agent(
 
     let base = infer_server_base_url(&headers, req.server_url.as_deref());
     let download_url = format!("{base}/api/v1/agent/binary?arch={}", info.arch);
-    match driver
-        .self_update(download_url.clone(), info.sha256.clone(), Some(info.version.clone()))
+    match backend
+        .self_update(
+            download_url.clone(),
+            info.sha256.clone(),
+            Some(info.version.clone()),
+        )
         .await
     {
         Ok(()) => Json(serde_json::json!({
@@ -680,7 +688,10 @@ async fn api_deploy_skill_zip(
         return resp;
     }
     if body.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "request body must be a .zip skill package");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "request body must be a .zip skill package",
+        );
     }
     match state.skills.install_zip_package(&body).await {
         Ok(list) => Json(serde_json::json!({
@@ -927,7 +938,7 @@ async fn api_get_dnd(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    Json(state.arbiter.get_dnd()).into_response()
+    Json(state.speaker_runtime.get_dnd()).into_response()
 }
 
 async fn api_put_dnd(
@@ -938,7 +949,7 @@ async fn api_put_dnd(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    match state.arbiter.set_dnd(policy) {
+    match state.speaker_runtime.set_dnd(policy) {
         Ok(saved) => Json(saved).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
@@ -1028,11 +1039,11 @@ async fn api_http_push(
         .or(cfg.default_device_id)
         .unwrap_or_else(|| "default".to_string());
 
-    let driver = match resolve_device_driver(&state.devices, &target_id) {
+    let backend = match resolve_device_backend(&state.devices, &target_id) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let resolved_device_id = driver.device_id().to_string();
+    let resolved_device_id = backend.device_id().to_string();
 
     if let Some(text) = req.text.filter(|s| !s.trim().is_empty()) {
         let prio = req.priority.unwrap_or(if req.force {
@@ -1042,9 +1053,9 @@ async fn api_http_push(
         });
         info!(device_id = %resolved_device_id, force = req.force, prio, "http api speak request");
         return match state
-            .arbiter
+            .speaker_runtime
             .submit(
-                driver,
+                backend,
                 AudioAction::Speak {
                     text,
                     dialog_id: None,
@@ -1076,10 +1087,11 @@ async fn api_http_push(
         });
         info!(device_id = %resolved_device_id, force = req.force, prio, "http api play_url request");
         return match state
-            .arbiter
+            .speaker_runtime
             .submit(
-                driver,
+                backend,
                 AudioAction::PlayUrl {
+                    relay: None,
                     url,
                     dialog_id: None,
                     interrupt_first: false,
@@ -1112,7 +1124,7 @@ async fn api_get_queue(State(state): State<AppState>, headers: HeaderMap) -> Res
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    Json(state.arbiter.queue_snapshot()).into_response()
+    Json(state.speaker_runtime.queue_snapshot()).into_response()
 }
 
 async fn api_get_voice_engine(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1164,14 +1176,16 @@ async fn api_inject_voice(
         .dialog_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("inject-{}", uuid::Uuid::new_v4()));
-    let _ = state.driver_event_tx.send(xa_driver::DriverEvent::VoiceCommand {
-        device_id: req.device_id,
-        dialog_id: dialog_id.clone(),
-        text,
-        voiceprint_name: String::new(),
-        wake_word: req.wake_word,
-        target_skill: req.target_skill,
-    });
+    let _ = state
+        .backend_event_tx
+        .send(xa_backend::BackendEvent::VoiceCommand {
+            device_id: req.device_id,
+            dialog_id: dialog_id.clone(),
+            text,
+            voiceprint_name: String::new(),
+            wake_word: req.wake_word,
+            target_skill: req.target_skill,
+        });
     Json(serde_json::json!({ "accepted": true, "dialog_id": dialog_id })).into_response()
 }
 
@@ -1221,7 +1235,7 @@ async fn api_agent_reverse_ws(
         .map(|s| !s.is_empty())
         .unwrap_or(false);
 
-    let authorized_driver = match state.devices.authorize_and_prepare_reverse(
+    let authorized_backend = match state.devices.authorize_and_prepare_reverse(
         &device_id,
         extract_bearer(&headers),
         state.config.agent_reverse_secret.as_deref(),
@@ -1234,7 +1248,7 @@ async fn api_agent_reverse_ws(
     let devices = state.devices.clone();
     ws.on_upgrade(move |socket| async move {
         devices
-            .run_authorized_reverse_connection(device_id, authorized_driver, socket)
+            .run_authorized_reverse_connection(device_id, authorized_backend, socket)
             .await;
     })
 }
@@ -1243,14 +1257,11 @@ async fn api_agent_reverse_ws(
 // Internal Skill -> Core API Handlers (`/internal/v1/*`)
 // ============================================================================
 
-async fn internal_list_devices(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn internal_list_devices(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_internal_skill_auth(&state.skills, &headers).await {
         return resp;
     }
-    Json(state.devices.list_devices()).into_response()
+    Json(speaker_snapshots(&state)).into_response()
 }
 
 async fn internal_update_triggers(
@@ -1278,10 +1289,10 @@ async fn internal_update_triggers(
     }
 }
 
-fn resolve_device_driver(
-    devices: &DeviceManager,
+fn resolve_device_backend(
+    devices: &SpeakerRegistry,
     device_id: &str,
-) -> Result<Arc<dyn xa_driver::SpeakerDriver>, Response> {
+) -> Result<Arc<dyn xa_backend::SpeakerBackend>, Response> {
     let target_id = if device_id == "default" || device_id == "auto" {
         devices
             .first_online_device_id()
@@ -1290,9 +1301,12 @@ fn resolve_device_driver(
         device_id.to_string()
     };
 
-    devices
-        .get_driver(&target_id)
-        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, format!("device `{target_id}` not found")))
+    devices.get_backend(&target_id).ok_or_else(|| {
+        json_error(
+            StatusCode::NOT_FOUND,
+            format!("device `{target_id}` not found"),
+        )
+    })
 }
 
 async fn internal_speak(
@@ -1305,7 +1319,7 @@ async fn internal_speak(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let driver = match resolve_device_driver(&state.devices, &device_id) {
+    let backend = match resolve_device_backend(&state.devices, &device_id) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
@@ -1322,15 +1336,15 @@ async fn internal_speak(
         priority::REMINDER
     });
 
-    let dev_id = driver.device_id().to_string();
-    let mode = driver.mode();
+    let dev_id = backend.device_id().to_string();
+    let mode = backend.mode();
     let text_preview: String = req.text.chars().take(120).collect();
     info!(%skill_id, device_id = %dev_id, ?mode, force = req.force, prio, text = %text_preview, "internal speak request");
 
     match state
-        .arbiter
+        .speaker_runtime
         .submit(
-            driver,
+            backend,
             AudioAction::Speak {
                 text: req.text,
                 dialog_id: req.dialog_id,
@@ -1417,7 +1431,7 @@ async fn internal_play_url(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let driver = match resolve_device_driver(&state.devices, &device_id) {
+    let backend = match resolve_device_backend(&state.devices, &device_id) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
@@ -1432,16 +1446,21 @@ async fn internal_play_url(
         priority::MUSIC
     });
 
-    let safe_url = redact_url_for_log(&req.url);
-    let dev_id = driver.device_id().to_string();
-    let mode = driver.mode();
+    let safe_url = if req.direct {
+        redact_url_for_log(&req.url)
+    } else {
+        "[relay]".into()
+    };
+    let dev_id = backend.device_id().to_string();
+    let mode = backend.mode();
     info!(%skill_id, device_id = %dev_id, ?mode, force = req.force, prio, url = %safe_url, "internal play_url request");
 
     match state
-        .arbiter
+        .speaker_runtime
         .submit(
-            driver,
+            backend,
             AudioAction::PlayUrl {
+                relay: (!req.direct).then(|| state.audio_proxy.clone()),
                 url: req.url,
                 dialog_id: req.dialog_id,
                 interrupt_first: req.interrupt_first.unwrap_or(false),
@@ -1488,7 +1507,10 @@ fn redact_url_for_log(url: &str) -> String {
         .map(|pair| {
             if let Some((k, _)) = pair.split_once('=') {
                 let kl = k.to_ascii_lowercase();
-                if matches!(kl.as_str(), "api_key" | "x-plex-token" | "p" | "token" | "t") {
+                if matches!(
+                    kl.as_str(),
+                    "api_key" | "x-plex-token" | "p" | "token" | "t"
+                ) {
                     return format!("{k}=***");
                 }
             }
@@ -1507,13 +1529,39 @@ async fn internal_media_play(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let driver = match resolve_device_driver(&state.devices, &req.device_id) {
+    let backend = match resolve_device_backend(&state.devices, &req.device_id) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let dev_id = driver.device_id().to_string();
+    let dev_id = backend.device_id().to_string();
     let safe_url = redact_url_for_log(&req.url);
-    match state.playback.play_media(&skill_id, driver, req).await {
+    let coord = state.speaker_runtime.focus(&dev_id);
+    let owner = skill_id.clone();
+    let source = if req.dialog_id.is_some() {
+        TriggerSource::Voice
+    } else {
+        TriggerSource::Proactive
+    };
+    if source == TriggerSource::Proactive
+        && !req.force
+        && state.speaker_runtime.queue_snapshot().dnd_active_now
+    {
+        return Json(xa_skill_protocol::CoreMediaPlayOutcome {
+            accepted: false,
+            session_id: req.session_id,
+            skipped_reason: Some("dnd_active".into()),
+        })
+        .into_response();
+    }
+    match state
+        .speaker_runtime
+        .run(&dev_id, source, priority::MUSIC, async move {
+            coord.play_media(&owner, backend, req).await
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|r| r)
+    {
         Ok(outcome) => {
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
@@ -1540,12 +1588,22 @@ async fn internal_media_stop(
     if let Err(resp) = check_internal_skill_auth(&state.skills, &headers).await {
         return resp;
     }
-    let driver = resolve_device_driver(&state.devices, &req.device_id).ok();
-    let dev_id = driver
+    let backend = resolve_device_backend(&state.devices, &req.device_id).ok();
+    let dev_id = backend
         .as_ref()
         .map(|d| d.device_id().to_string())
         .unwrap_or_else(|| req.device_id.clone());
-    state.playback.stop_media(&dev_id, req, driver).await;
+    let coord = state.speaker_runtime.focus(&dev_id);
+    let id = dev_id.clone();
+    if let Err(e) = state
+        .speaker_runtime
+        .run(&dev_id, TriggerSource::Voice, priority::VOICE, async move {
+            coord.stop_media(&id, req, backend).await
+        })
+        .await
+    {
+        return json_error(StatusCode::CONFLICT, e.to_string());
+    }
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1558,62 +1616,48 @@ async fn internal_control(
     if let Err(resp) = check_internal_skill_auth(&state.skills, &headers).await {
         return resp;
     }
-    let driver = match resolve_device_driver(&state.devices, &device_id) {
+    let backend = match resolve_device_backend(&state.devices, &device_id) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let action = match req.action {
-        CoreControlAction::Play => PlaybackAction::Play,
-        CoreControlAction::Pause => PlaybackAction::Pause,
-        CoreControlAction::GetStatus => PlaybackAction::GetStatus,
-        CoreControlAction::Volume => {
-            let Some(v) = req.value else {
-                return json_error(StatusCode::BAD_REQUEST, "volume value (0-100) is required");
-            };
-            PlaybackAction::SetVolume {
-                volume: v.min(100),
-            }
-        }
-    };
-    match driver.playback_ctrl(action).await {
-        Ok(()) => {
-            match req.action {
-                CoreControlAction::Pause => state.playback.user_pause(driver.device_id()),
-                CoreControlAction::Play => state.playback.user_resume(driver.device_id()),
-                _ => {}
-            }
-            Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response()
-        }
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
-    }
+    control_speaker(&state, backend, req).await
 }
 
-async fn internal_wol(
+async fn internal_udp(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(device_id): Path<String>,
-    Json(req): Json<CoreWolRequest>,
+    Json(req): Json<UdpDatagram>,
 ) -> Response {
     let skill_id = match check_internal_skill_auth(&state.skills, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    match state
-        .devices
-        .send_wol(
-            &device_id,
-            &req.mac,
-            &req.broadcast,
-            req.port,
-            req.via_device_id.as_deref(),
-        )
-        .await
+    if let Err(message) = req.validate() {
+        return json_error(StatusCode::BAD_REQUEST, message);
+    }
+    let Some(backend) = state.devices.get_backend(&device_id) else {
+        return json_error(StatusCode::NOT_FOUND, "音箱不存在");
+    };
+    if !backend.is_online() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "音箱未连接");
+    }
+    if !backend
+        .device_info()
+        .is_some_and(|d| d.speaker_caps.send_udp)
     {
-        Ok(via) => {
-            info!(%skill_id, mac = %req.mac, %via, "sent WoL packet");
-            Json(serde_json::json!({ "ok": true, "via": via })).into_response()
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "当前接入方式不支持局域网发包",
+        );
+    }
+    let bytes = req.payload.len();
+    match backend.send_udp(req).await {
+        Ok(()) => {
+            info!(%skill_id, %device_id, bytes, "sent UDP datagram");
+            Json(serde_json::json!({ "ok": true })).into_response()
         }
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
 
@@ -1646,19 +1690,19 @@ async fn internal_pcm_stream(
     if let Err(resp) = check_internal_skill_auth(&state.skills, &headers).await {
         return resp;
     }
-    let driver = match resolve_device_driver(&state.devices, &device_id) {
+    let backend = match resolve_device_backend(&state.devices, &device_id) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
-    let arbiter = state.arbiter.clone();
-    let playback = state.playback.clone();
-    ws.on_upgrade(move |socket| handle_internal_pcm_ws(arbiter, playback, driver, socket))
+    let speaker_runtime = state.speaker_runtime.clone();
+    let playback = state.speaker_runtime.focus(backend.device_id());
+    ws.on_upgrade(move |socket| handle_internal_pcm_ws(speaker_runtime, playback, backend, socket))
 }
 
 async fn handle_internal_pcm_ws(
-    arbiter: Arc<AudioArbiter>,
+    speaker_runtime: Arc<SpeakerRuntime>,
     playback: Arc<PlaybackCoordinator>,
-    driver: Arc<dyn xa_driver::SpeakerDriver>,
+    backend: Arc<dyn xa_backend::SpeakerBackend>,
     mut socket: WebSocket,
 ) {
     // First message must be JSON StreamStartFrame
@@ -1687,8 +1731,8 @@ async fn handle_internal_pcm_ws(
     });
 
     // Enforce DND and exclusive device arbitration for the entire stream lifetime.
-    let _lease = match arbiter
-        .acquire_stream_lease(driver.device_id(), source, start.force)
+    let mut lease = match speaker_runtime
+        .acquire_stream_lease(backend.device_id(), source, start.force)
         .await
     {
         Ok(Some(lease)) => lease,
@@ -1703,19 +1747,19 @@ async fn handle_internal_pcm_ws(
             return;
         }
         Err(err) => {
-            warn!(error = %err, "failed to acquire audio arbiter lease for PCM stream");
+            warn!(error = %err, "failed to acquire speaker lease for PCM stream");
             return;
         }
     };
 
-    let handle = match driver
+    let handle = match backend
         .open_pcm_stream(PcmStreamParams {
             sample_rate: start.sample_rate,
             channels: start.channels,
             format: start.format,
             meta: RoutingMeta {
                 dialog_id: start.dialog_id,
-                server_id: None,
+                playback_id: None,
                 priority: prio,
             },
             interrupt_first: start.interrupt_first,
@@ -1730,17 +1774,18 @@ async fn handle_internal_pcm_ws(
     };
 
     let stream_id = handle.stream_id();
-    let dev_id = driver.device_id().to_string();
+    let dev_id = backend.device_id().to_string();
     playback
-        .begin_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+        .begin_pcm_stream(&dev_id, stream_id, Some(backend.clone()))
         .await;
 
-    while let Some(msg) = socket.recv().await {
+    while let Some(msg) = tokio::select! {msg=socket.recv()=>msg,_=&mut lease.cancelled=>{let _=handle.cancel().await;playback.end_pcm_stream(&dev_id,stream_id,Some(backend.clone())).await;return}}
+    {
         match msg {
             Ok(WsMsg::Binary(bytes)) => {
                 if handle.write_chunk(bytes.to_vec()).await.is_err() {
                     playback
-                        .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+                        .end_pcm_stream(&dev_id, stream_id, Some(backend.clone()))
                         .await;
                     return;
                 }
@@ -1748,7 +1793,7 @@ async fn handle_internal_pcm_ws(
             Ok(WsMsg::Close(_)) => {
                 let _ = handle.finish().await;
                 playback
-                    .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+                    .end_pcm_stream(&dev_id, stream_id, Some(backend.clone()))
                     .await;
                 return;
             }
@@ -1756,7 +1801,7 @@ async fn handle_internal_pcm_ws(
             Err(_) => {
                 let _ = handle.cancel().await;
                 playback
-                    .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+                    .end_pcm_stream(&dev_id, stream_id, Some(backend.clone()))
                     .await;
                 return;
             }
@@ -1764,7 +1809,7 @@ async fn handle_internal_pcm_ws(
     }
     let _ = handle.finish().await;
     playback
-        .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+        .end_pcm_stream(&dev_id, stream_id, Some(backend.clone()))
         .await;
 }
 
@@ -1791,10 +1836,7 @@ struct InstallRemoteSkillReq {
     sha256: Option<String>,
 }
 
-async fn api_list_skill_sources(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn api_list_skill_sources(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
@@ -1832,10 +1874,7 @@ async fn api_delete_skill_source(
     )
 }
 
-async fn api_skill_sources_catalog(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn api_skill_sources_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
@@ -1863,7 +1902,11 @@ async fn api_install_remote_skill(
         .install_from_url(&req.download_url, req.sha256.as_deref())
         .await
     {
-        Ok(skills) => (StatusCode::CREATED, Json(serde_json::json!({ "skills": skills }))).into_response(),
+        Ok(skills) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "skills": skills })),
+        )
+            .into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -1951,8 +1994,7 @@ async fn skill_api_proxy(
 
 fn is_public_skill_endpoint(skill_id: &str, path: &str) -> bool {
     let trimmed = path.trim_matches('/');
-    matches!(skill_id, "webhook" | "music" | "jellyfin" | "radio")
-        && trimmed.starts_with("stream/")
+    matches!(skill_id, "webhook" | "music" | "jellyfin" | "radio") && trimmed.starts_with("stream/")
 }
 
 async fn proxy_inner(
@@ -1990,7 +2032,7 @@ async fn proxy_inner(
 
 #[derive(Debug, Deserialize)]
 struct SetDeviceModeRequest {
-    mode: DriverMode,
+    mode: BackendKind,
 }
 
 async fn api_put_device_mode(
@@ -2002,8 +2044,27 @@ async fn api_put_device_mode(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    match state.devices.switch_device_mode(&id, req.mode) {
-        Ok(summary) => Json(summary).into_response(),
+    if let Some(current) = state
+        .devices
+        .get_summary(&id)
+        .filter(|d| d.mode == req.mode)
+    {
+        return Json(current).into_response();
+    }
+    match state.devices.switch_device_mode(&id, req.mode).await {
+        Ok(summary) => {
+            state.speaker_runtime.remove(&id).await;
+            if summary.mode == BackendKind::Agent {
+                if let Some(d) = state.devices.get_agent(&id) {
+                    if let Some((name, params)) = state.devices.get_input_provider(&id) {
+                        let _ = d.set_input_provider(name, params).await;
+                    }
+                    let (kw, re) = state.skills.collect_specific_preempt_triggers().await;
+                    let _ = d.sync_voice_triggers(kw, re).await;
+                }
+            }
+            Json(summary).into_response()
+        }
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -2028,20 +2089,14 @@ async fn api_put_device_hidden(
     }
 }
 
-async fn api_xiaomi_cloud_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn api_xiaomi_cloud_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
     Json(state.xiaomi_cloud.status()).into_response()
 }
 
-async fn api_xiaomi_cloud_qr_start(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn api_xiaomi_cloud_qr_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
@@ -2081,11 +2136,15 @@ async fn api_xiaomi_cloud_sync(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let uid = q.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let uid = q
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match state.xiaomi_cloud.sync_devices(uid).await {
         Ok(count) => Json(serde_json::json!({
             "synced": count,
-            "devices": state.devices.list_devices(),
+            "devices": speaker_snapshots(&state),
         }))
         .into_response(),
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
@@ -2100,7 +2159,11 @@ async fn api_xiaomi_cloud_unbind(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let uid = q.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let uid = q
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match state.xiaomi_cloud.unbind(uid) {
         Ok(()) => Json(serde_json::json!({ "unbound": true })).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),

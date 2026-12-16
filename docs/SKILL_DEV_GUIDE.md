@@ -14,29 +14,39 @@
 
 ### 远端响应格式（按 `Content-Type` 自动分发）
 
+Webhook 的音频回复和 JSON `audio` 动作都由 xa-server 中转。跨网段或容器部署时，只需在服务端设置 `XA_AUDIO_BASE_URL` 为音箱能访问的地址。需要鉴权的 `audio` 动作可提供 `headers`，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。
+
+响应长度已知且不超过 32 MiB 时，技能缓存音频并支持 Range。其他响应按一次性流处理，HEAD 不消耗流，GET 仅可读取一次。持续直播请使用媒体技能。
+
 | 响应 `Content-Type` | 行为说明 |
 | :--- | :--- |
 | `text/plain` | 直接将响应纯文本交给音箱 TTS 播报 |
-| `audio/*` | 直接将音频流推送给音箱播放（支持直连、实时流代理与 Range 缓存） |
+| `audio/*`、`application/octet-stream` | 以 `reply_audio` 回复，音箱从服务端获取音频。GET 和 POST 均使用原始响应，不重新请求。 |
 | `application/json` | 按下方动作协议执行单条或多条组合指令（播报 / 播放 URL / 播放与音量控制） |
 | `204 No Content` | 视为触发成功；若配置了兜底播报则播报兜底文本 |
 
+单个动作直接返回对象，例如 `{"type":"speak","text":"当前客厅温度 24 度"}`。组合动作使用 `actions` 数组，例如先调音量，再播报并播放短音频。
+
 ```json
-// 1) 单动作：语音播报
-{"type": "speak", "text": "当前客厅温度 24 度"}
-
-// 2) 单动作：播放音频（proxy=true 时由服务端代为拉流并转发给音箱）
-{"type": "play", "url": "http://192.168.1.50:8080/news.mp3", "proxy": false}
-
-// 3) 组合动作：先调音量，再播报并播放音频
 {
   "actions": [
-    {"type": "control", "action": "volume", "value": 45},
-    {"type": "speak", "text": "为你播放早间新闻"},
-    {"type": "play", "url": "http://192.168.1.50:8080/morning.mp3"}
+    {"type":"set_volume","value":45},
+    {"type":"speak","text":"为你播放早间新闻"},
+    {"type":"audio","url":"https://example.local/news.mp3","headers":{"Authorization":"Bearer xxx"}}
   ]
 }
 ```
+
+| 动作 | 参数与效果 |
+| --- | --- |
+| `speak` | `text` 为非空播报文字。 |
+| `audio` | `url` 为 HTTP(S) 短音频地址。仅 Webhook 支持附加 `headers`。 |
+| `set_volume` | `value` 为 0 到 100 的整数，设置绝对音量。 |
+| `pause` | 暂停媒体，保留播放任务。 |
+| `resume` | 恢复播放。音乐或电台由原技能恢复，其他情况向音箱发送播放命令。只能放在最后。 |
+| `stop` | 停止播放并结束当前媒体任务，只能放在最后。 |
+
+每组 1 到 16 个动作。整组先校验，格式不合法时整组都不执行。执行中断或失败时跳过后续动作，已完成的操作不会回滚。每段短音频等待对应的播放结束事件，最多等待 300 秒。音箱助手等待文字播报确认，小米云端在下一步前按文字估算等待时间。
 
 ## 快速开始：AI Prompt 模板
 
@@ -134,7 +144,9 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | :--- | :--- | :--- | :--- |
 | `handled` | bool | 是 | `true` 表示已接管本次指令；`false` 表示放弃，交由下一优先级技能或官方小爱处理 |
 | `reply` | string \| null | 否 | 非空时由 Core 自动通过音箱 TTS 播报；若技能自行调用了播放接口可设为 `null` |
-| `continue_session` | bool | 否 | 设为 `true` 开启/续期该设备的多轮语音会话（默认 `false`）：底座自动托管免前缀追问，并在支持的设备上播报完 `reply` 后自动开麦进入免唤醒追问；用户说全局停止词、切换至其他技能触发词、技能返回 `false` 或超时后自动退出 |
+| `actions` | array | 否 | 使用上方动作格式，不能与 `reply` 或 `reply_audio` 同时返回。Rust SDK 提供 `VoiceInvokeResponse::sequence(vec![VoiceAction::SetVolume { value: 45 }, VoiceAction::Speak { text: "早上好".into() }])`，返回校验结果。 |
+| `reply_audio` | object | 否 | 音频回复，含 `url` 与可选 `direct`。提供有效音频时优先播放，`reply` 可作为文字记录。 |
+| `continue_session` | bool | 否 | 设为 `true` 开启/续期该设备的多轮语音会话（默认 `false`）：底座自动托管免前缀追问，并在支持的设备上播放完回复 后自动开麦进入免唤醒追问；用户说全局停止词、切换至其他技能触发词、技能返回 `false` 或超时后自动退出 |
 | `session_timeout_secs` | u64 \| null | 否 | 多轮会话空闲超时秒数（`5..=300`，默认 `60`） |
 
 ```json
@@ -148,6 +160,26 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 {"handled": true, "reply": "日本首都是东京。", "continue_session": true, "session_timeout_secs": 60}
 ```
 
+#### 两轮音频问答
+
+首次命中触发词，技能返回以下 JSON。音频可由技能自己的本地 HTTP 服务提供。
+
+```json
+{"handled":true,"reply_audio":{"url":"http://127.0.0.1:19001/question.mp3"},"continue_session":true}
+```
+
+服务端生成短期中转地址，音箱从服务端拉取音频。音箱可以直接访问原始 HTTP(S) 地址时，可在 `reply_audio` 内设置 `"direct":true`。技能不要再调用 `play_url` 播放同一个回复，也无需提供音频时长。保持音频地址可读，支持播放器重复请求。
+
+收到本次播放结束事件后，支持开麦且未静音的音箱助手会打开麦克风。小米云端需要用户再次唤醒。下一次回调的 `in_session` 为 `true`，无需再次命中关键词。技能自行保存答题进度，例如按 `device_id` 区分音箱。全局停止、其他技能明确命中或会话超时会中断问答。
+
+第二次回调返回以下 JSON。省略 `continue_session` 即结束会话，播放完毕后不会再开麦。
+
+```json
+{"handled":true,"reply_audio":{"url":"http://127.0.0.1:19001/answer.mp3"}}
+```
+
+Rust 技能可以直接返回 `VoiceInvokeResponse::audio(url).continue_session()` 或 `VoiceInvokeResponse::audio(url)`。SDK 位于 `sdk/rust/xa-skill-sdk`，已重新导出 `xa-skill-protocol` 的公开类型。其他语言只需实现 HTTP 协议。
+
 ### 4.3 `POST /invoke/media`（持久媒体技能必填 · 媒体焦点定向回调）
 
 **仅定向发送给当前持有（或刚刚失去）该设备媒体焦点的技能**，不向无关技能广播。技能收到后返回 `200 OK`（如 `{"ok": true}`）即可。
@@ -155,7 +187,7 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | 公共字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `device_id` | string | 发生事件的音箱 ID |
-| `session_id` | string | 由 `POST /media/play` 颁发的单调递增会话 ID（如 `ms-1`）。处理前**务必校验**是否与本地记录的当前 `session_id` 一致，防止乱序或旧会话误操作 |
+| `session_id` | string | 由 `POST /media/play` 颁发的不透明会话 ID（格式为 `ms-<UUID>`）。处理前**务必校验**是否与本地记录的当前 `session_id` 一致，防止乱序或旧会话误操作 |
 | `event` | string | 事件类型：`"track_finished"` \| `"resume_requested"` \| `"focus_lost"` |
 
 ```json
@@ -212,10 +244,13 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
     "name": "客厅小爱音箱 Pro",
     "model": "LX06",
     "online": true,
-    "mode": "enhanced_reverse",          // "enhanced_lan" | "enhanced_reverse" | "cloud"
+    "mode": "agent",                     // "agent" | "cloud"
+    "agent_connected": true,
+    "connection": "online",             // online、offline、unknown
+    "activity": null,
     "playback_status": "playing",        // "playing" | "paused" | "idle"
     "volume": 35,
-    "capabilities": ["tts", "play_url", "pcm_stream", "wol"],
+    "speaker_caps": {"outputs":["native_tts","media_url","pcm_stream"],"reopen_mic":true,"capture_all":true,"send_udp":true},
     "active_media": {                    // 当前持久媒体焦点，空闲时为 null
       "owner_kind": "skill",             // "skill" | "factory"
       "owner_id": "music",               // owner_kind="factory" 时为 null
@@ -250,12 +285,15 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 
 ### 5.3 `POST /speaker/{device_id}/play_url`（前景瞬时音频 URL）
 
-用于播放**短音效、外部 TTS 语音、Webhook 短音频**等瞬时前景音频。**不抢占全局持久媒体焦点**：播放期间自动挂起背景音乐/电台，短音频播完后自动恢复原背景媒体。
+Rust 技能可在 `SkillHandler::audio_router` 下注册 `/{token}` 路由，使用 `ctx.audio_url(&token)` 获取本机地址。该路由挂在技能进程的 `/audio` 下，不经公开的技能面板接口。为每个来源生成随机令牌并限制有效期。直接回答用户时返回 `VoiceInvokeResponse::audio(ctx.audio_url(&token))`，需要在动作中播放时使用下方接口。两者选其一。
+
+用于播放**短音效、外部 TTS 语音**等瞬时前景音频。**不抢占全局持久媒体焦点**：播放期间自动挂起背景音乐/电台，短音频播完后自动恢复原背景媒体。
 
 | 请求字段 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `url` | string | 是 | — | 音箱可直接访问的 HTTP(S) 音频 URL |
-| `priority` | i32 | 否 | `20` | 仲裁优先级 |
+| `url` | string | 是 | — | 服务端可访问的 HTTP(S) 音频 URL |
+| `direct` | bool | 否 | `false` | 默认由服务端中转。仅音箱可直接访问时才设为 true |
+| `priority` | i32 | 否 | `25` | 仲裁优先级 |
 | `force` | bool | 否 | `false` | 是否绕过全局 DND 静音时段 |
 | `dialog_id` | string | 否 | `null` | 关联语音对话 ID |
 | `interrupt_first` | bool | 否 | `false` | 是否先软中断当前播放 |
@@ -327,7 +365,7 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 {"ok": true}
 ```
 
-### 5.6 `POST /speaker/{device_id}/control`、`POST /speaker/{device_id}/wol` 与 `PUT /triggers`
+### 5.6 `POST /speaker/{device_id}/control`、`POST /speaker/{device_id}/udp` 与 `PUT /triggers`
 
 - **`POST /speaker/{device_id}/control`**：播放暂停/恢复/音量控制（调用 `pause` 会将媒体标记为 `PausedByUser`，后续播报或对话不会误触发自动恢复）：
 
@@ -338,14 +376,19 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 {"ok": true, "volume": 45}
 ```
 
-- **`POST /speaker/{device_id}/wol`**：发送 Wake-on-LAN 魔术包：
+<a id="udp"></a>
+
+**通过音箱发送局域网 UDP 数据报**
+
+先检查目标音箱的 `online` 和 `speaker_caps.send_udp`。用实际音箱 ID 调用 `POST /speaker/{device_id}/udp`。Rust SDK 对应 `CoreClient::send_udp(device_id, &UdpDatagram)`。
 
 ```json
-// Request
-{"mac": "AA:BB:CC:DD:EE:FF", "broadcast": "255.255.255.255", "port": 9, "via_device_id": null}
-// Response (200 OK)
-{"ok": true, "via": "lx06-a9zh56770"}
+{"address":"192.168.1.255","port":9000,"payload":[1,2,255]}
 ```
+
+- `address` 支持私有 IPv4、链路本地地址及全局广播地址 `255.255.255.255`。端口为 1–65535。每次发送一份 1–1400 字节的数据报，`payload` 为字节数组。
+- 成功返回 `{"ok":true}`，仅表示音箱已将数据交给系统发送，不保证目标收到。音箱离线或不支持时返回错误，不会自动改由服务器发送。
+- 技能负责组装业务数据。以局域网唤醒为例，技能解析 MAC、构造唤醒包，再选择本地 UDP 套接字直发或音箱代发。小米云端不支持代发。
 
 - **`PUT /triggers`**：动态上报技能的关键词与正则，实时同步至所有在线音箱的边缘劫持层：
 

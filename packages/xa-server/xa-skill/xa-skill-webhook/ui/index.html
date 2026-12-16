@@ -112,24 +112,32 @@
     <!-- 协议速查 -->
     <div class="card">
       <details>
-        <summary>外部服务返回协议速查（v2 标准）</summary>
+        <summary>外部服务可以返回什么？</summary>
         <pre class="result" style="margin-top: 10px;">1) 直接返回音频流（Content-Type: audio/* 或 application/octet-stream）
-   - GET 请求：实时透传代理给音箱（支持直播电台、内网/鉴权流）
-   - POST 分块流（无 Content-Length）：LivePipe 边收边播（流式 TTS 零等待）
-   - POST 有限长度（&lt;= 32MB）：短时缓存 + Range 206 支持
+   - 服务器会将音频转发给音箱，无需为 Webhook 单独配置地址。
+   - 短音频支持分段读取，分块音频可以边收边播。
 
 2) 返回标准 JSON 动作协议（Content-Type: application/json）
    // 单动作：
    { "type": "speak", "text": "当前室内温度 24 度" }
-   { "type": "play", "url": "https://example.com/live.mp3", "proxy": true, "headers": { "Authorization": "Bearer xxx" } }
-   { "type": "control", "action": "volume", "value": 45 }
+   { "type": "audio", "url": "https://example.com/clip.mp3", "headers": { "Authorization": "Bearer xxx" } }
+   { "type": "set_volume", "value": 45 }
 
-   // 多动作（按顺序执行）：
+   { "type": "pause" }   暂停，保留当前播放任务
+   { "type": "resume" }  恢复播放
+   { "type": "stop" }    停止并结束当前播放任务
+
+   音量范围为 0 到 100。音频地址支持 HTTP 和 HTTPS，按需填写 headers。
+   一次可返回 1 到 16 个动作，恢复或停止只能放在最后。
+   整组检查通过后按顺序执行，短音频播完再继续。
+   使用小米云端时，文字播报时长由服务器估算。
+
+   // 组合示例
    {
      "actions": [
-       { "type": "control", "action": "volume", "value": 45 },
+       { "type": "set_volume", "value": 45 },
        { "type": "speak", "text": "即将为你播放早间新闻" },
-       { "type": "play", "url": "https://example.com/news.mp3", "proxy": true }
+       { "type": "audio", "url": "https://example.com/news.mp3" }
      ]
    }
 
@@ -214,21 +222,7 @@
       </div>
     </div>
 
-    <!-- 3. 代理流基地址设置 -->
-    <div class="card">
-      <h3>代理音频流设置</h3>
-      <div class="row">
-        <label class="field" style="flex: 1; min-width: 260px;">
-          代理推流基地址（Docker / 跨网段场景必填，如 http://10.0.0.5:37890；留空自动探测局域网 IP）
-          <input id="cfgPublicBase" class="mono" placeholder="http://10.0.0.5:37890" />
-        </label>
-      </div>
-      <div class="xa-actions" style="margin-top: 12px;">
-        <button onclick="saveGlobalSettings()">保存设置</button>
-      </div>
-    </div>
-
-    <!-- 4. 在线测试 -->
+    <!-- 3. 在线测试 -->
     <div class="card">
       <h3>规则匹配与联调测试</h3>
       <div class="row">
@@ -242,7 +236,7 @@
 
   <script>
     const API = '/skills/webhook/api';
-    let config = { public_base_url: null, rules: [] };
+    let config = { rules: [] };
     let editingId = null;
 
     function esc(s) {
@@ -290,7 +284,6 @@
         const res = await fetch(`${API}/config`);
         config = await res.json();
         config.rules = config.rules || [];
-        document.getElementById('cfgPublicBase').value = config.public_base_url || '';
         renderRules();
       } catch (err) {
         showToast('加载配置失败：' + err.message, true);
@@ -429,11 +422,6 @@
       const nextRules = config.rules.filter(r => r.id !== id);
       const saved = await persistConfig({ ...config, rules: nextRules }, `规则 ${id} 已删除`);
       if (saved && editingId === id) resetForm();
-    }
-
-    async function saveGlobalSettings() {
-      const base = document.getElementById('cfgPublicBase').value.trim() || null;
-      await persistConfig({ ...config, public_base_url: base }, '代理流基地址已保存');
     }
 
     async function runTest(dryRun) {

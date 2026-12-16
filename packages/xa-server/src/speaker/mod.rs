@@ -1,18 +1,17 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::collections::HashMap;
+
 use std::sync::{Arc, Mutex, RwLock};
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use chrono::{Datelike, Local, NaiveTime, Weekday};
 use serde::Serialize;
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, oneshot};
-use tracing::{debug, info, warn};
-use xa_driver::{PlayUrlCmd, SpeakCmd, SpeakerDriver};
-use xa_protocol::skill::ArbiterOutcome;
-use xa_protocol::RoutingMeta;
+use tokio::sync::oneshot;
+use tracing::{info, warn};
+use xa_agent_protocol::RoutingMeta;
+use xa_backend::{PlayUrlCmd, SpeakCmd, SpeakerBackend};
+use xa_skill_protocol::ArbiterOutcome;
 
 use crate::playback::PlaybackCoordinator;
 use crate::store::{DndDaySlot, DndPolicy, PersistentStore};
@@ -25,14 +24,18 @@ pub enum TriggerSource {
     Proactive,
 }
 
-#[derive(Debug, Clone)]
 pub enum AudioAction {
     Speak {
         text: String,
         dialog_id: Option<String>,
         interrupt_first: bool,
     },
+    DialogAudio {
+        url: String,
+        dialog_id: String,
+    },
     PlayUrl {
+        relay: Option<crate::audio_proxy::AudioProxy>,
         url: String,
         dialog_id: Option<String>,
         interrupt_first: bool,
@@ -55,132 +58,24 @@ pub struct QueueSnapshot {
 
 /// Exclusive lease held for the lifetime of an arbitrated real-time PCM stream.
 pub struct StreamLease {
-    _guard: OwnedMutexGuard<()>,
+    _release: oneshot::Sender<()>,
+    pub cancelled: oneshot::Receiver<()>,
 }
 
 struct QueuedItem {
     priority: i32,
-    seq: u64,
+
     source: TriggerSource,
     force: bool,
     action: AudioAction,
-    driver: Arc<dyn SpeakerDriver>,
+    backend: Arc<dyn SpeakerBackend>,
     done_tx: oneshot::Sender<Result<ArbiterOutcome>>,
     eval_time_override: Option<NaiveTime>,
 }
 
-impl PartialEq for QueuedItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.seq == other.seq
-    }
-}
-
-impl Eq for QueuedItem {}
-
-impl PartialOrd for QueuedItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for QueuedItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Higher priority first; for ties, lower seq (earlier submission) first.
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
-struct DeviceQueue {
-    heap: Mutex<BinaryHeap<QueuedItem>>,
-    active: Mutex<bool>,
-    notify: Notify,
-    exec_lock: Arc<AsyncMutex<()>>,
-    last_seq: Arc<AtomicU64>,
-}
-
-impl DeviceQueue {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            heap: Mutex::new(BinaryHeap::new()),
-            active: Mutex::new(false),
-            notify: Notify::new(),
-            exec_lock: Arc::new(AsyncMutex::new(())),
-            last_seq: Arc::new(AtomicU64::new(0)),
-        })
-    }
-
-    fn spawn_worker(
-        self: &Arc<Self>,
-        device_id: String,
-        dnd: Arc<RwLock<DndPolicy>>,
-        playback: Option<Arc<PlaybackCoordinator>>,
-    ) {
-        let queue = self.clone();
-        tokio::spawn(async move {
-            loop {
-                let next_item = {
-                    let mut heap = queue.heap.lock().unwrap_or_else(|e| e.into_inner());
-                    heap.pop()
-                };
-
-                let Some(item) = next_item else {
-                    queue.notify.notified().await;
-                    continue;
-                };
-
-                // Discard requests whose caller already timed out or disconnected.
-                if item.done_tx.is_closed() {
-                    debug!(%device_id, seq = item.seq, "discarding canceled queued audio request");
-                    continue;
-                }
-
-                // Serialize with any active PCM stream lease on this device.
-                let _exec_guard = queue.exec_lock.lock().await;
-
-                // Re-check cancellation and DND immediately before execution.
-                if item.done_tx.is_closed() {
-                    continue;
-                }
-                let policy = dnd.read().unwrap_or_else(|e| e.into_inner()).clone();
-                let eval_time = item.eval_time_override.unwrap_or_else(|| Local::now().time());
-                if policy.enabled
-                    && is_in_dnd_window(&policy, eval_time)
-                    && !item.force
-                    && item.source != TriggerSource::Voice
-                {
-                    info!(%device_id, "skipped queued proactive playback after DND became active");
-                    let _ = item.done_tx.send(Ok(ArbiterOutcome {
-                        accepted: false,
-                        skipped_reason: Some("dnd_active".to_string()),
-                    }));
-                    continue;
-                }
-
-                {
-                    let mut act = queue.active.lock().unwrap_or_else(|e| e.into_inner());
-                    *act = true;
-                }
-                queue.last_seq.store(item.seq, AtomicOrdering::Release);
-
-                let res = execute_audio_item(&device_id, &item, playback.as_ref())
-                    .await
-                    .map(|()| ArbiterOutcome {
-                        accepted: true,
-                        skipped_reason: None,
-                    });
-                let _ = item.done_tx.send(res);
-
-                {
-                    let mut act = queue.active.lock().unwrap_or_else(|e| e.into_inner());
-                    *act = false;
-                }
-            }
-        });
-    }
-}
-
+mod actor;
+pub mod conversation;
+use actor::{SpeakerHandle, Work};
 fn estimate_tts_duration(text: &str) -> Duration {
     let chars = text.chars().filter(|c| !c.is_whitespace()).count() as u64;
     let ms = (chars.saturating_mul(260) + 2_500).clamp(3_000, 30_000);
@@ -195,11 +90,23 @@ async fn execute_audio_item(
     let is_proactive_foreground = item.source == TriggerSource::Proactive;
     let wait_for_eof = matches!(item.action, AudioAction::PlayUrl { .. });
 
+    // Register only once the item leaves the queue. The speaker fetches it after ACK.
+    let relayed = match &item.action {
+        AudioAction::PlayUrl {
+            relay: Some(proxy),
+            url,
+            ..
+        } => Some(proxy.register(xa_skill_protocol::VoiceReplyAudio {
+            url: url.clone(),
+            direct: false,
+        })?),
+        _ => None,
+    };
     let announcement_seq = if is_proactive_foreground {
         if let Some(coord) = playback {
             Some(
                 coord
-                    .begin_announcement(device_id, item.driver.clone(), wait_for_eof)
+                    .begin_announcement(device_id, item.backend.clone(), wait_for_eof)
                     .await,
             )
         } else {
@@ -215,30 +122,69 @@ async fn execute_audio_item(
             dialog_id,
             interrupt_first,
         } => {
-            item.driver
+            item.backend
                 .speak(SpeakCmd {
                     text: text.clone(),
                     meta: RoutingMeta {
                         dialog_id: dialog_id.clone(),
-                        server_id: None,
+                        playback_id: None,
                         priority: item.priority,
                     },
                     interrupt_first: *interrupt_first,
                 })
                 .await
         }
+        AudioAction::DialogAudio { url, dialog_id } => {
+            let id = format!("reply-{}", uuid::Uuid::new_v4());
+            let Some(finished) = playback
+                .and_then(|coord| coord.watch_dialog_audio(device_id, dialog_id, id.clone()))
+            else {
+                bail!("audio reply dialog no longer active");
+            };
+            item.backend
+                .play_url(PlayUrlCmd {
+                    url: url.clone(),
+                    meta: RoutingMeta {
+                        dialog_id: Some(dialog_id.clone()),
+                        playback_id: Some(id),
+                        priority: item.priority,
+                    },
+                    interrupt_first: item.backend.mode() == xa_skill_protocol::BackendKind::Cloud,
+                    seek_ms: None,
+                })
+                .await?;
+            // PlayUrl ACK only confirms dispatch. Keep the queue leased through EOF.
+            match tokio::time::timeout(Duration::from_secs(300), finished).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => bail!("audio reply dialog interrupted"),
+                Err(_) => {
+                    let _ = item
+                        .backend
+                        .playback_ctrl(xa_agent_protocol::PlaybackAction::GetStatus)
+                        .await;
+                    bail!("unconfirmed playback completion");
+                }
+            }
+            Ok(())
+        }
         AudioAction::PlayUrl {
             url,
             dialog_id,
             interrupt_first,
+            ..
         } => {
+            let id = format!("reply-{}", uuid::Uuid::new_v4());
+            let (url, lease) = relayed.unwrap_or_else(|| (url.clone(), None));
+            if let Some(coord) = playback {
+                coord.start_clip(id.clone(), lease);
+            }
             let res = item
-                .driver
+                .backend
                 .play_url(PlayUrlCmd {
                     url: url.clone(),
                     meta: RoutingMeta {
                         dialog_id: dialog_id.clone(),
-                        server_id: None,
+                        playback_id: Some(id.clone()),
                         priority: item.priority,
                     },
                     interrupt_first: *interrupt_first,
@@ -246,19 +192,30 @@ async fn execute_audio_item(
                 })
                 .await;
             if let Err(ref err) = res {
-                warn!(%device_id, mode = ?item.driver.mode(), error = %err, "driver play_url execution failed");
+                if let Some(coord) = playback {
+                    coord.cancel_clip(&id);
+                }
+                warn!(%device_id, mode = ?item.backend.mode(), error = %err, "backend play_url execution failed");
             }
             res
         }
     };
 
     if let (Some(coord), Some(seq)) = (playback, announcement_seq) {
-        if !wait_for_eof || exec_res.is_err() {
+        if wait_for_eof && exec_res.is_ok() {
+            let coord = coord.clone();
+            let id = device_id.to_owned();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                coord.end_announcement(&id, seq, None, None).await;
+            });
+        } else {
             // Enhanced `xa-agent` waits for `play_status_broadcast_event` (status 1 -> 0)
             // before ACKing `Speak`, so TTS has already finished. Cloud MiNA returns
             // asynchronously and falls back to `estimate_tts_duration`.
-            let delayed_resume =
-                if exec_res.is_ok() && item.driver.mode() == xa_protocol::skill::DriverMode::Cloud {
+            let delayed_resume = if exec_res.is_ok()
+                && item.backend.mode() == xa_skill_protocol::BackendKind::Cloud
+            {
                 match &item.action {
                     AudioAction::Speak { text, .. } => Some(estimate_tts_duration(text)),
                     _ => None,
@@ -267,7 +224,7 @@ async fn execute_audio_item(
                 None
             };
             coord
-                .end_announcement(device_id, seq, Some(item.driver.clone()), delayed_resume)
+                .end_announcement(device_id, seq, Some(item.backend.clone()), delayed_resume)
                 .await;
         }
     }
@@ -275,16 +232,16 @@ async fn execute_audio_item(
     exec_res.map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-pub struct AudioArbiter {
+pub struct SpeakerRuntime {
     store: PersistentStore,
     dnd: Arc<RwLock<DndPolicy>>,
     dnd_write_lock: Mutex<()>,
-    queues: Mutex<HashMap<String, Arc<DeviceQueue>>>,
-    seq: AtomicU64,
+    queues: Mutex<HashMap<String, Arc<SpeakerHandle>>>,
+
     playback: Option<Arc<PlaybackCoordinator>>,
 }
 
-impl AudioArbiter {
+impl SpeakerRuntime {
     #[allow(dead_code)]
     pub fn new(store: PersistentStore) -> Result<Self> {
         Self::with_playback(store, None)
@@ -304,7 +261,7 @@ impl AudioArbiter {
             dnd: Arc::new(RwLock::new(dnd)),
             dnd_write_lock: Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
-            seq: AtomicU64::new(1),
+
             playback,
         })
     }
@@ -323,7 +280,10 @@ impl AudioArbiter {
             validate_hhmm(&slot.end_time)
                 .map_err(|e| anyhow::anyhow!("day {day} end_time invalid: {e}"))?;
         }
-        let _write_guard = self.dnd_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _write_guard = self
+            .dnd_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.store.save_dnd(&policy)?;
         {
             let mut guard = self.dnd.write().unwrap_or_else(|e| e.into_inner());
@@ -331,6 +291,11 @@ impl AudioArbiter {
         }
         if let Some(ref coord) = self.playback {
             coord.set_resume_after_interrupt(policy.resume_music_after_interrupt);
+            for h in self.queues.lock().unwrap().values() {
+                if let Some(f) = &h.focus {
+                    f.set_resume_after_interrupt(policy.resume_music_after_interrupt)
+                }
+            }
         }
         info!(
             enabled = policy.enabled,
@@ -347,8 +312,9 @@ impl AudioArbiter {
         let mut devices: Vec<QueueDeviceSnapshot> = queues
             .iter()
             .map(|(device_id, q)| {
-                let pending_count = q.heap.lock().unwrap_or_else(|e| e.into_inner()).len();
-                let active = *q.active.lock().unwrap_or_else(|e| e.into_inner());
+                let snapshot = q.snapshot.borrow();
+                let pending_count = snapshot.pending;
+                let active = snapshot.active;
                 QueueDeviceSnapshot {
                     device_id: device_id.clone(),
                     active,
@@ -364,21 +330,71 @@ impl AudioArbiter {
         }
     }
 
-    fn get_or_create_queue(&self, device_id: &str) -> Arc<DeviceQueue> {
-        let mut map = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(device_id.to_string())
+    pub(crate) fn speaker(&self, id: &str) -> Arc<SpeakerHandle> {
+        self.queues
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
             .or_insert_with(|| {
-                let q = DeviceQueue::new();
-                q.spawn_worker(
-                    device_id.to_string(),
-                    self.dnd.clone(),
-                    self.playback.clone(),
-                );
-                q
+                SpeakerHandle::start(
+                    id.to_owned(),
+                    self.playback.as_ref().map(|p| p.for_speaker()),
+                )
             })
             .clone()
     }
-
+    pub fn focus(&self, id: &str) -> Arc<PlaybackCoordinator> {
+        self.speaker(id).focus.clone().expect("playback runtime")
+    }
+    pub async fn clear_for_skill(&self, skill: &str, devices: &crate::devices::SpeakerRegistry) {
+        let speakers: Vec<_> = self
+            .queues
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, h)| (id.clone(), h.clone()))
+            .collect();
+        for (id, h) in speakers {
+            if h.conversation.active_skill(&id).as_deref() == Some(skill) {
+                h.reset().await;
+                h.conversation.clear(&id, devices.get_backend(&id)).await;
+                if let Some(p) = &h.focus {
+                    p.end_foreground_dialog(&id, "", devices.get_backend(&id));
+                }
+            }
+        }
+    }
+    pub async fn remove(&self, id: &str) {
+        let handle = self.queues.lock().unwrap().remove(id);
+        if let Some(h) = handle {
+            h.reset().await;
+            h.conversation.clear(id, None).await;
+            if let Some(p) = &h.focus {
+                p.on_device_offline(id).await
+            }
+        }
+    }
+    pub async fn run<T: Send + 'static>(
+        &self,
+        id: &str,
+        source: TriggerSource,
+        priority: i32,
+        task: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.speaker(id)
+            .request(Work {
+                source,
+                priority,
+                run: Box::pin(async move {
+                    if !tx.is_closed() {
+                        let _ = tx.send(task.await);
+                    }
+                }),
+            })
+            .await?;
+        Ok(rx.await?)
+    }
     /// Evaluates DND and acquires an exclusive device lease for a real-time PCM stream.
     /// Returns `Ok(None)` if skipped due to DND.
     pub async fn acquire_stream_lease(
@@ -397,51 +413,147 @@ impl AudioArbiter {
             return Ok(None);
         }
 
-        let queue = self.get_or_create_queue(device_id);
-        let guard = queue.exec_lock.clone().lock_owned().await;
+        let (release, wait) = oneshot::channel();
+        let (grant, ready) = oneshot::channel();
+        let (cancel, cancelled) = oneshot::channel();
+        self.speaker(device_id)
+            .request(Work {
+                source,
+                priority: xa_skill_protocol::priority::VOICE,
+                run: Box::pin(async move {
+                    let _cancel = cancel;
+                    if grant.send(()).is_ok() {
+                        let _ = wait.await;
+                    }
+                }),
+            })
+            .await?;
+        ready.await?;
+        Ok(Some(StreamLease {
+            _release: release,
+            cancelled,
+        }))
+    }
 
-        // Re-check DND after acquiring lease
-        let policy_after = self.get_dnd();
-        if policy_after.enabled
-            && is_in_dnd_window(&policy_after, Local::now().time())
-            && !force
-            && source != TriggerSource::Voice
-        {
-            return Ok(None);
+    /// Run as part of the cancellable voice turn. Never hold a queue slot while
+    /// waiting to submit the next step.
+    pub async fn deliver_sequence(
+        &self,
+        backend: Arc<dyn SpeakerBackend>,
+        dialog_id: &str,
+        actions: Vec<xa_skill_protocol::VoiceAction>,
+        proxy: &crate::audio_proxy::AudioProxy,
+    ) -> Result<()> {
+        use xa_agent_protocol::PlaybackAction;
+        use xa_skill_protocol::{priority::VOICE, VoiceAction as Step};
+        Step::validate_sequence(&actions).map_err(anyhow::Error::msg)?;
+        for step in &actions {
+            if let Step::Audio { url } = step {
+                crate::audio_proxy::validate(url)?;
+            }
         }
-
-        Ok(Some(StreamLease { _guard: guard }))
+        let id = backend.device_id();
+        let total = actions.len();
+        for (index, step) in actions.into_iter().enumerate() {
+            match step {
+                Step::Speak { text } => {
+                    let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
+                    let wait = cloud && index + 1 < total;
+                    let duration = estimate_tts_duration(&text);
+                    self.submit(
+                        backend.clone(),
+                        AudioAction::Speak {
+                            text,
+                            dialog_id: Some(dialog_id.into()),
+                            interrupt_first: cloud,
+                        },
+                        VOICE,
+                        TriggerSource::Voice,
+                        false,
+                    )
+                    .await?;
+                    if wait {
+                        tokio::time::sleep(duration).await;
+                    }
+                }
+                Step::Audio { url } => {
+                    let (url, _lease) = proxy
+                        .register(xa_skill_protocol::VoiceReplyAudio { url, direct: false })?;
+                    self.submit(
+                        backend.clone(),
+                        AudioAction::DialogAudio {
+                            url,
+                            dialog_id: dialog_id.into(),
+                        },
+                        VOICE,
+                        TriggerSource::Voice,
+                        false,
+                    )
+                    .await?;
+                }
+                // The owning skill can call back into this speaker to restore its
+                // stream. Keep the audio queue available during that round trip.
+                Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
+                other => {
+                    let focus = self.focus(id);
+                    let target = backend.clone();
+                    self.run(id, TriggerSource::Voice, VOICE, async move {
+                        let id = target.device_id();
+                        match other {
+                            Step::SetVolume { value } => {
+                                target
+                                    .playback_ctrl(PlaybackAction::SetVolume { volume: value })
+                                    .await?
+                            }
+                            Step::Pause {} => {
+                                target.playback_ctrl(PlaybackAction::Pause).await?;
+                                focus.user_pause(id);
+                            }
+                            Step::Resume {} => {
+                                target.playback_ctrl(PlaybackAction::Play).await?;
+                                focus.user_resume(id);
+                            }
+                            Step::Stop {} => focus.on_global_stop(id, Some(target.clone())).await,
+                            _ => unreachable!(),
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn submit(
         &self,
-        driver: Arc<dyn SpeakerDriver>,
+        backend: Arc<dyn SpeakerBackend>,
         action: AudioAction,
         priority_val: i32,
         source: TriggerSource,
         force: bool,
     ) -> Result<ArbiterOutcome> {
-        self.submit_inner(driver, action, priority_val, source, force, None)
+        self.submit_inner(backend, action, priority_val, source, force, None)
             .await
     }
 
     #[cfg(test)]
     pub async fn submit_at(
         &self,
-        driver: Arc<dyn SpeakerDriver>,
+        backend: Arc<dyn SpeakerBackend>,
         action: AudioAction,
         priority_val: i32,
         source: TriggerSource,
         force: bool,
         now_time: NaiveTime,
     ) -> Result<ArbiterOutcome> {
-        self.submit_inner(driver, action, priority_val, source, force, Some(now_time))
+        self.submit_inner(backend, action, priority_val, source, force, Some(now_time))
             .await
     }
 
     async fn submit_inner(
         &self,
-        driver: Arc<dyn SpeakerDriver>,
+        backend: Arc<dyn SpeakerBackend>,
         action: AudioAction,
         priority_val: i32,
         source: TriggerSource,
@@ -456,7 +568,7 @@ impl AudioArbiter {
             && source != TriggerSource::Voice
         {
             info!(
-                device_id = %driver.device_id(),
+                device_id = %backend.device_id(),
                 "skipped proactive playback because global DND is active"
             );
             return Ok(ArbiterOutcome {
@@ -465,33 +577,56 @@ impl AudioArbiter {
             });
         }
 
-        let device_id = driver.device_id().to_string();
-        let queue = self.get_or_create_queue(&device_id);
-
+        let device_id = backend.device_id().to_string();
         let (done_tx, done_rx) = oneshot::channel();
-        let seq = self.seq.fetch_add(1, AtomicOrdering::Relaxed);
-        {
-            let mut heap = queue.heap.lock().unwrap_or_else(|e| e.into_inner());
-            if heap.len() >= MAX_QUEUE_DEPTH {
-                bail!("audio queue for device `{device_id}` is full (max {MAX_QUEUE_DEPTH})");
-            }
-            heap.push(QueuedItem {
-                priority: priority_val,
-                seq,
+        let item = QueuedItem {
+            priority: priority_val,
+            source,
+            force,
+            action,
+            backend,
+            done_tx,
+            eval_time_override,
+        };
+        let policy = self.dnd.clone();
+        let playback = self.speaker(&device_id).focus.clone();
+        self.speaker(&device_id)
+            .request(Work {
                 source,
-                force,
-                action,
-                driver,
-                done_tx,
-                eval_time_override,
-            });
-        }
-        queue.notify.notify_one();
-
+                priority: priority_val,
+                run: Box::pin(async move {
+                    if item.done_tx.is_closed() {
+                        return;
+                    }
+                    let dnd = policy.read().unwrap().clone();
+                    let time = item
+                        .eval_time_override
+                        .unwrap_or_else(|| Local::now().time());
+                    let result = if dnd.enabled
+                        && is_in_dnd_window(&dnd, time)
+                        && !item.force
+                        && item.source != TriggerSource::Voice
+                    {
+                        Ok(ArbiterOutcome {
+                            accepted: false,
+                            skipped_reason: Some("dnd_active".into()),
+                        })
+                    } else {
+                        execute_audio_item(&device_id, &item, playback.as_ref())
+                            .await
+                            .map(|_| ArbiterOutcome {
+                                accepted: true,
+                                skipped_reason: None,
+                            })
+                    };
+                    let _ = item.done_tx.send(result);
+                }),
+            })
+            .await?;
         match done_rx.await {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(err)) => Err(err),
-            Err(_) => bail!("audio arbiter worker dropped request"),
+            Err(_) => bail!("speaker request cancelled or queue full"),
         }
     }
 }
@@ -535,11 +670,15 @@ pub fn is_in_dnd_window_at(policy: &DndPolicy, weekday: Weekday, now: NaiveTime)
     let prev_num = weekday.pred().number_from_monday() as u8;
 
     let slot_for = |day: u8| -> DndDaySlot {
-        policy.schedule.get(&day).cloned().unwrap_or_else(|| DndDaySlot {
-            enabled: true,
-            start_time: policy.start_time.clone(),
-            end_time: policy.end_time.clone(),
-        })
+        policy
+            .schedule
+            .get(&day)
+            .cloned()
+            .unwrap_or_else(|| DndDaySlot {
+                enabled: true,
+                start_time: policy.start_time.clone(),
+                end_time: policy.end_time.clone(),
+            })
     };
 
     // 1. Check today's window
@@ -549,7 +688,10 @@ pub fn is_in_dnd_window_at(policy: &DndPolicy, weekday: Weekday, now: NaiveTime)
             validate_hhmm(&today_slot.start_time),
             validate_hhmm(&today_slot.end_time),
         ) {
-            if start == end || (start < end && now >= start && now < end) || (start > end && now >= start) {
+            if start == end
+                || (start < end && now >= start && now < end)
+                || (start > end && now >= start)
+            {
                 return true;
             }
         }
@@ -578,29 +720,29 @@ pub fn is_in_dnd_window(policy: &DndPolicy, now: NaiveTime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xa_protocol::skill::priority;
-    use xa_protocol::{PlaybackAction, PlaybackStatus};
     use crate::store::default_dnd_schedule;
     use async_trait::async_trait;
     use std::sync::atomic::AtomicBool;
-    use xa_driver::{DriverResult, PcmStreamHandle, PcmStreamParams};
-    use xa_protocol::skill::DriverMode;
-    use xa_protocol::{DeviceInfo, InterruptMode};
+    use xa_agent_protocol::{DeviceInfo, InterruptMode};
+    use xa_agent_protocol::{PlaybackAction, PlaybackStatus};
+    use xa_backend::{BackendResult, PcmStreamHandle, PcmStreamParams};
+    use xa_skill_protocol::priority;
+    use xa_skill_protocol::BackendKind;
 
-    struct MockDriver {
+    struct MockBackend {
         id: String,
-        mode: DriverMode,
+        mode: BackendKind,
         status: RwLock<PlaybackStatus>,
         log: Mutex<Vec<String>>,
         online: AtomicBool,
     }
 
-    impl MockDriver {
+    impl MockBackend {
         fn new(id: &str, status: PlaybackStatus) -> Arc<Self> {
-            Self::with_mode(id, DriverMode::EnhancedLan, status)
+            Self::with_mode(id, BackendKind::Agent, status)
         }
 
-        fn with_mode(id: &str, mode: DriverMode, status: PlaybackStatus) -> Arc<Self> {
+        fn with_mode(id: &str, mode: BackendKind, status: PlaybackStatus) -> Arc<Self> {
             Arc::new(Self {
                 id: id.into(),
                 mode,
@@ -616,15 +758,15 @@ mod tests {
     }
 
     #[async_trait]
-    impl SpeakerDriver for MockDriver {
+    impl SpeakerBackend for MockBackend {
         fn device_id(&self) -> &str {
             &self.id
         }
-        fn mode(&self) -> DriverMode {
+        fn mode(&self) -> BackendKind {
             self.mode.clone()
         }
         fn is_online(&self) -> bool {
-            self.online.load(AtomicOrdering::Relaxed)
+            self.online.load(std::sync::atomic::Ordering::Relaxed)
         }
         fn device_info(&self) -> Option<DeviceInfo> {
             None
@@ -632,26 +774,26 @@ mod tests {
         fn playback_status(&self) -> PlaybackStatus {
             *self.status.read().unwrap()
         }
-        async fn speak(&self, cmd: SpeakCmd) -> DriverResult<()> {
+        async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()> {
             self.log.lock().unwrap().push(format!("speak:{}", cmd.text));
             Ok(())
         }
-        async fn play_url(&self, cmd: PlayUrlCmd) -> DriverResult<()> {
-            self.log.lock().unwrap().push(format!("play_url:{}", cmd.url));
+        async fn play_url(&self, cmd: PlayUrlCmd) -> BackendResult<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("play_url:{}", cmd.url));
             Ok(())
         }
-        async fn interrupt(&self, _: Option<String>, _: InterruptMode) -> DriverResult<()> {
+        async fn interrupt(&self, _: Option<String>, _: InterruptMode) -> BackendResult<()> {
             Ok(())
         }
-        async fn playback_ctrl(&self, action: PlaybackAction) -> DriverResult<()> {
+        async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
             self.log.lock().unwrap().push(format!("ctrl:{action:?}"));
             Ok(())
         }
-        async fn send_wol(&self, _: &str, _: &str, _: u16) -> DriverResult<()> {
-            Ok(())
-        }
-        async fn open_pcm_stream(&self, _: PcmStreamParams) -> DriverResult<PcmStreamHandle> {
-            Err(xa_driver::DriverError::Unsupported("mock".into()))
+        async fn open_pcm_stream(&self, _: PcmStreamParams) -> BackendResult<PcmStreamHandle> {
+            Err(xa_backend::BackendError::Unsupported("mock".into()))
         }
         fn shutdown(&self) {}
     }
@@ -769,11 +911,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn arbiter_respects_dnd_force_voice_and_music_resume() {
-        let tmp = std::env::temp_dir().join(format!("xa-arbiter-test-{}", uuid::Uuid::new_v4()));
+    async fn speaker_runtime_respects_dnd_force_voice_and_music_resume() {
+        let tmp =
+            std::env::temp_dir().join(format!("xa-speaker_runtime-test-{}", uuid::Uuid::new_v4()));
         let store = PersistentStore::new(tmp.clone()).unwrap();
-        let arbiter = AudioArbiter::new(store).unwrap();
-        arbiter
+        let speaker_runtime = SpeakerRuntime::new(store).unwrap();
+        speaker_runtime
             .set_dnd(DndPolicy {
                 enabled: true,
                 start_time: "23:00".into(),
@@ -783,13 +926,13 @@ mod tests {
             })
             .unwrap();
 
-        let driver = MockDriver::new("spk-1", PlaybackStatus::Playing);
+        let backend = MockBackend::new("spk-1", PlaybackStatus::Playing);
         let night = NaiveTime::from_hms_opt(23, 30, 0).unwrap();
 
         // 1. Proactive during DND without force -> skipped
-        let out = arbiter
+        let out = speaker_runtime
             .submit_at(
-                driver.clone(),
+                backend.clone(),
                 AudioAction::Speak {
                     text: "skipped".into(),
                     dialog_id: None,
@@ -806,9 +949,9 @@ mod tests {
         assert_eq!(out.skipped_reason.as_deref(), Some("dnd_active"));
 
         // 2. Proactive during DND WITH force -> accepted + pauses & resumes music
-        let out = arbiter
+        let out = speaker_runtime
             .submit_at(
-                driver.clone(),
+                backend.clone(),
                 AudioAction::Speak {
                     text: "urgent".into(),
                     dialog_id: None,
@@ -824,9 +967,9 @@ mod tests {
         assert!(out.accepted);
 
         // 3. Voice during DND without force -> accepted
-        let out = arbiter
+        let out = speaker_runtime
             .submit_at(
-                driver.clone(),
+                backend.clone(),
                 AudioAction::Speak {
                     text: "voice-reply".into(),
                     dialog_id: Some("dlg-1".into()),
@@ -841,23 +984,18 @@ mod tests {
             .unwrap();
         assert!(out.accepted);
 
-        assert_eq!(
-            driver.events(),
-            vec![
-                "speak:urgent",
-                "speak:voice-reply",
-            ]
-        );
+        assert_eq!(backend.events(), vec!["speak:urgent", "speak:voice-reply",]);
 
         let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
-    async fn cloud_driver_skips_pause_resume_around_speak() {
-        let tmp = std::env::temp_dir().join(format!("xa-arbiter-cloud-{}", uuid::Uuid::new_v4()));
+    async fn cloud_backend_skips_pause_resume_around_speak() {
+        let tmp =
+            std::env::temp_dir().join(format!("xa-speaker_runtime-cloud-{}", uuid::Uuid::new_v4()));
         let store = PersistentStore::new(tmp.clone()).unwrap();
-        let arbiter = AudioArbiter::new(store).unwrap();
-        arbiter
+        let speaker_runtime = SpeakerRuntime::new(store).unwrap();
+        speaker_runtime
             .set_dnd(DndPolicy {
                 enabled: false,
                 start_time: "23:00".into(),
@@ -867,10 +1005,11 @@ mod tests {
             })
             .unwrap();
 
-        let driver = MockDriver::with_mode("spk-cloud", DriverMode::Cloud, PlaybackStatus::Playing);
-        let out = arbiter
+        let backend =
+            MockBackend::with_mode("spk-cloud", BackendKind::Cloud, PlaybackStatus::Playing);
+        let out = speaker_runtime
             .submit(
-                driver.clone(),
+                backend.clone(),
                 AudioAction::Speak {
                     text: "今天共有1项安排".into(),
                     dialog_id: Some("cloud-1".into()),
@@ -883,13 +1022,13 @@ mod tests {
             .await
             .unwrap();
         assert!(out.accepted);
-        assert_eq!(driver.events(), vec!["speak:今天共有1项安排"]);
+        assert_eq!(backend.events(), vec!["speak:今天共有1项安排"]);
 
-        // Without a PlaybackCoordinator attached, AudioArbiter never blindly sends Pause/Play
+        // Without a PlaybackCoordinator attached, SpeakerRuntime never blindly sends Pause/Play
         // (focus suspension & resume are owned exclusively by PlaybackCoordinator).
-        let out2 = arbiter
+        let out2 = speaker_runtime
             .submit(
-                driver.clone(),
+                backend.clone(),
                 AudioAction::Speak {
                     text: "日程提醒：马上开会".into(),
                     dialog_id: None,
@@ -903,13 +1042,12 @@ mod tests {
             .unwrap();
         assert!(out2.accepted);
         assert_eq!(
-            driver.events(),
-            vec![
-                "speak:今天共有1项安排",
-                "speak:日程提醒：马上开会",
-            ]
+            backend.events(),
+            vec!["speak:今天共有1项安排", "speak:日程提醒：马上开会",]
         );
-        assert!(estimate_tts_duration("日程提醒：30分钟后，8点30分将开始少年宫作文课").as_secs() >= 8);
+        assert!(
+            estimate_tts_duration("日程提醒：30分钟后，8点30分将开始少年宫作文课").as_secs() >= 8
+        );
 
         let _ = std::fs::remove_dir_all(tmp);
     }

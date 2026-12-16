@@ -1,13 +1,13 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
+use tracing_subscriber::Layer;
 
 const MAX_SERVER_LOG_ENTRIES: usize = 2000;
 
@@ -44,7 +44,7 @@ impl ServerLogHub {
         let category = classify_category(target, &message).to_string();
         let entry = ServerLogEntry {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            ts_ms: xa_protocol::now_ms(),
+            ts_ms: xa_agent_protocol::now_ms(),
             level: level.as_str().to_string(),
             target: target.to_string(),
             category,
@@ -65,7 +65,9 @@ impl ServerLogHub {
         keyword: Option<&str>,
     ) -> Vec<ServerLogEntry> {
         let limit = tail.clamp(1, MAX_SERVER_LOG_ENTRIES);
-        let cat = category.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let cat = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
         let min_rank = min_level.and_then(level_rank).unwrap_or(0);
         let kw = keyword
             .map(|s| s.trim().to_ascii_lowercase())
@@ -115,7 +117,7 @@ impl<S: Subscriber> Layer<S> for ServerLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
         let target = meta.target();
-        if !(target.starts_with("xa_server") || target.starts_with("xa_driver")) {
+        if !(target.starts_with("xa_server") || target.starts_with("xa_backend")) {
             return;
         }
         let mut visitor = FieldFormatter::default();
@@ -205,7 +207,7 @@ fn classify_category(target: &str, message: &str) -> &'static str {
     if target.contains("cloud") || m.contains("xiaomi cloud") || m.contains("mina") {
         return "cloud";
     }
-    if target.contains("arbiter")
+    if target.contains("::speaker")
         || m.contains("play_url")
         || m.contains("speak")
         || m.contains("playback")
@@ -218,7 +220,7 @@ fn classify_category(target: &str, message: &str) -> &'static str {
     if target.contains("voice") || m.contains("voice command") || m.contains("wake") {
         return "voice";
     }
-    if target.contains("enhanced")
+    if target.contains("xa_backend::agent")
         || target.contains("agent_dist")
         || target.contains("devices")
     {

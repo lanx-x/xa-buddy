@@ -7,13 +7,13 @@ use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use xa_driver::DriverEvent;
+use xa_backend::BackendEvent;
 
-use crate::devices::DeviceManager;
+use crate::devices::SpeakerRegistry;
 use crate::events::SseEvent;
 use crate::store::{PersistentStore, VoiceEngineSettings};
 
@@ -109,16 +109,16 @@ pub struct VoiceEngineBridge {
     available_oww_models: RwLock<Vec<String>>,
     out_tx: RwLock<Option<mpsc::Sender<VoiceOutbound>>>,
     reload_tx: watch::Sender<u64>,
-    devices: Arc<DeviceManager>,
-    driver_event_tx: broadcast::Sender<DriverEvent>,
+    devices: Arc<SpeakerRegistry>,
+    backend_event_tx: broadcast::Sender<BackendEvent>,
     sse_tx: broadcast::Sender<SseEvent>,
 }
 
 impl VoiceEngineBridge {
     pub fn new(
         store: PersistentStore,
-        devices: Arc<DeviceManager>,
-        driver_event_tx: broadcast::Sender<DriverEvent>,
+        devices: Arc<SpeakerRegistry>,
+        backend_event_tx: broadcast::Sender<BackendEvent>,
         sse_tx: broadcast::Sender<SseEvent>,
     ) -> Result<Arc<Self>> {
         let settings = store.load_voice_engine()?;
@@ -135,7 +135,7 @@ impl VoiceEngineBridge {
             out_tx: RwLock::new(None),
             reload_tx,
             devices,
-            driver_event_tx,
+            backend_event_tx,
             sse_tx,
         }))
     }
@@ -503,7 +503,10 @@ impl VoiceEngineBridge {
             Ok(VoiceEngineInbound::EngineInfo {
                 available_oww_models,
             }) => {
-                info!(?available_oww_models, "xa-voice reported available openWakeWord models");
+                info!(
+                    ?available_oww_models,
+                    "xa-voice reported available openWakeWord models"
+                );
                 *self
                     .available_oww_models
                     .write()
@@ -527,12 +530,12 @@ impl VoiceEngineBridge {
                     name: "WakeWord".to_string(),
                     detail,
                 });
-                if let Some(driver) = self.devices.get_driver(&device_id) {
+                if let Some(backend) = self.devices.get_backend(&device_id) {
                     tokio::spawn(async move {
-                        let _ = driver
-                            .set_indicator(xa_protocol::IndicatorState::Listening)
+                        let _ = backend
+                            .set_indicator(xa_agent_protocol::IndicatorState::Listening)
                             .await;
-                        play_chime_pcm(driver, synthesize_wake_chime_pcm()).await;
+                        play_chime_pcm(backend, synthesize_wake_chime_pcm()).await;
                     });
                 }
             }
@@ -542,16 +545,16 @@ impl VoiceEngineBridge {
                 wake_word,
             }) => {
                 info!(%device_id, %reason, ?wake_word, "xa-voice listen window ended");
-                if let Some(driver) = self.devices.get_driver(&device_id) {
+                if let Some(backend) = self.devices.get_backend(&device_id) {
                     tokio::spawn(async move {
                         if reason == "captured" {
-                            let _ = driver
-                                .set_indicator(xa_protocol::IndicatorState::Thinking)
+                            let _ = backend
+                                .set_indicator(xa_agent_protocol::IndicatorState::Thinking)
                                 .await;
                         } else {
-                            play_chime_pcm(driver.clone(), synthesize_exit_chime_pcm()).await;
-                            let _ = driver
-                                .set_indicator(xa_protocol::IndicatorState::Idle)
+                            play_chime_pcm(backend.clone(), synthesize_exit_chime_pcm()).await;
+                            let _ = backend
+                                .set_indicator(xa_agent_protocol::IndicatorState::Idle)
                                 .await;
                         }
                     });
@@ -570,7 +573,7 @@ impl VoiceEngineBridge {
                     dialog_id
                 };
                 info!(%device_id, dialog_id = %dlg, %text, ?wake_word, ?target_skill, "xa-voice transcript received");
-                let _ = self.driver_event_tx.send(DriverEvent::VoiceCommand {
+                let _ = self.backend_event_tx.send(BackendEvent::VoiceCommand {
                     device_id,
                     dialog_id: dlg,
                     text,
@@ -636,19 +639,19 @@ fn synthesize_two_tone_pcm(f1: f32, f2: f32, tone_samples: usize, amp: f32) -> V
     pcm
 }
 
-async fn play_chime_pcm(driver: Arc<dyn xa_driver::SpeakerDriver>, pcm: Vec<u8>) {
-    let params = xa_driver::PcmStreamParams {
+async fn play_chime_pcm(backend: Arc<dyn xa_backend::SpeakerBackend>, pcm: Vec<u8>) {
+    let params = xa_backend::PcmStreamParams {
         sample_rate: 16_000,
         channels: 1,
         format: "S16_LE".to_string(),
-        meta: xa_protocol::RoutingMeta {
+        meta: xa_agent_protocol::RoutingMeta {
             dialog_id: None,
-            server_id: None,
-            priority: xa_protocol::skill::priority::VOICE,
+            playback_id: None,
+            priority: xa_skill_protocol::priority::VOICE,
         },
         interrupt_first: false,
     };
-    match driver.open_pcm_stream(params).await {
+    match backend.open_pcm_stream(params).await {
         Ok(stream) => {
             if let Err(err) = stream.write_chunk(pcm).await {
                 debug!(error = %err, "failed to write chime PCM");

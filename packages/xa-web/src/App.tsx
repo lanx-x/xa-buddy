@@ -63,6 +63,13 @@ function routeToPath(tab: NavTab): string {
   return `/${tab}`
 }
 
+const activityLabels: Record<string,string> = {
+  processing: '正在处理', answering: '正在回答', awaiting_follow_up: '等待你继续说话', announcing: '正在播报',
+}
+const capNames: Record<string,string> = {
+  native_tts: '文字播报', media_url: '网络音频', pcm_stream: '实时音频', send_udp: '局域网发包', reopen_mic: '免唤醒连续对话',
+}
+
 const THEMES: { id: ThemeMode; label: string; icon: string }[] = [
   { id: 'light', label: '浅色', icon: '☀' },
   { id: 'dark', label: '暗色', icon: '☾' },
@@ -74,11 +81,6 @@ const EVENT_STYLES: Record<string, { border: string; badge: string; label: strin
     border: 'border-l-violet-500',
     badge: 'bg-violet-100 text-violet-700',
     label: '语音指令',
-  },
-  device_discovered: {
-    border: 'border-l-sky-500',
-    badge: 'bg-sky-100 text-sky-700',
-    label: '发现设备',
   },
   device_status: {
     border: 'border-l-emerald-500',
@@ -98,7 +100,7 @@ const EVENT_STYLES: Record<string, { border: string; badge: string; label: strin
   input_provider_status: {
     border: 'border-l-accent-500',
     badge: 'bg-accent-100 text-accent-700',
-    label: '输入方案',
+    label: '语音输入方式',
   },
   audio_dispatch: {
     border: 'border-l-cyan-500',
@@ -545,7 +547,7 @@ export default function App() {
       const data = JSON.parse((e as MessageEvent).data)
       push(
         'input_provider_status',
-        `[${data.device_id}] 输入方案生效：${data.active}${data.detail ? `（${data.detail}）` : ''}`,
+        `[${data.device_id}] 语音输入方式生效：${data.active}${data.detail ? `（${data.detail}）` : ''}`,
         data,
       )
       loadDevices()
@@ -579,26 +581,9 @@ export default function App() {
     return () => window.removeEventListener('message', onMessage)
   }, [showToast])
 
-  const bindDevice = async (payload: Record<string, unknown>): Promise<boolean> => {
-    const res = await fetch('/api/v1/devices', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    if (res.ok) {
-      showToast('success', `已绑定音箱 ${payload.device_id}`)
-      loadDevices()
-      return true
-    } else {
-      const err = await res.json().catch(() => ({}))
-      showToast('error', `绑定失败: ${err.error ?? res.status}`)
-      return false
-    }
-  }
-
   const unbindDevice = async (id: string) => {
     await fetch(`/api/v1/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
-    showToast('info', `已解绑设备 ${id}`)
+    showToast('info', `已移除音箱 ${id}`)
     loadDevices()
   }
 
@@ -679,13 +664,13 @@ export default function App() {
       )
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: res.statusText }))
-        showToast('error', `切换输入方案失败：${err.error ?? res.statusText}`)
+        showToast('error', `切换语音输入方式失败：${err.error ?? res.statusText}`)
         return
       }
       showToast('success', `${dev.name} 已切换为「${opt.label}」`)
       await loadDevices()
     } catch {
-      showToast('error', '切换输入方案请求失败')
+      showToast('error', '切换语音输入方式请求失败')
     } finally {
       setSwitchingVoiceDeviceId(null)
     }
@@ -693,7 +678,7 @@ export default function App() {
 
   const switchDeviceMode = async (
     dev: DeviceSummary,
-    targetMode: 'enhanced_lan' | 'enhanced_reverse' | 'cloud',
+    targetMode: 'agent' | 'cloud',
   ) => {
     if (dev.mode === targetMode) return
     setSwitchingModeDeviceId(dev.device_id)
@@ -705,16 +690,16 @@ export default function App() {
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: res.statusText }))
-        showToast('error', `切换通道失败：${err.error ?? res.statusText}`)
+        showToast('error', `切换接入方式失败：${err.error ?? res.statusText}`)
         return
       }
       showToast(
         'success',
-        `${dev.name} 已切换至${targetMode === 'cloud' ? '官方云端模式' : '固件增强模式'}`,
+        `${dev.name} 已切换至${targetMode === 'cloud' ? '小米云端' : '音箱助手'}`,
       )
       await loadDevices()
     } catch {
-      showToast('error', '切换通道请求失败')
+      showToast('error', '切换接入方式请求失败')
     } finally {
       setSwitchingModeDeviceId(null)
     }
@@ -1230,7 +1215,7 @@ export default function App() {
       body: JSON.stringify(dnd),
     })
     if (res.ok) {
-      showToast('success', '全局静音时段策略已更新')
+      showToast('success', '勿扰模式策略已更新')
       loadSystem()
     }
   }
@@ -1281,7 +1266,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}))
       if (res.ok) {
         if (data.accepted === false) {
-          showToast('error', `请求已接收但未播报：${data.skipped_reason ?? '被静音策略拦截'}`)
+          showToast('error', `请求已接收但未播报：${data.skipped_reason ?? '被勿扰模式拦截'}`)
         } else {
           showToast('success', `已向 ${data.device_id ?? '音箱'} 发送测试播报`)
         }
@@ -1405,9 +1390,9 @@ export default function App() {
           </div>
 
           {[
-            { key: 'devices' as const, label: '设备中心', badge: `${onlineCount}/${devices.length}` },
+            { key: 'devices' as const, label: '音箱管理', badge: `${onlineCount}/${devices.length}` },
             { key: 'skills' as const, label: '技能中心', badge: `${runningSkillsCount}` },
-            { key: 'system' as const, label: '全局策略', badge: dnd.enabled ? '静音开' : undefined },
+            { key: 'system' as const, label: '全局策略', badge: dnd.enabled ? '勿扰已启用' : undefined },
             { key: 'activity' as const, label: '实时事件流', badge: activities.length > 0 ? `${activities.length}` : undefined },
           ].map((item) => {
             const active = tab === item.key
@@ -1519,9 +1504,9 @@ export default function App() {
               <div className="xa-toolbar">
                 <h2 className="xa-toolbar-title">
                   <NavIcon name={tab} />
-                  <span>{tab === 'devices' ? '设备中心' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '日志与实时事件'}</span>
+                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '日志与实时事件'}</span>
                 </h2>
-                <span className="xa-toolbar-status">在线设备 {onlineCount} / {devices.length}</span>
+                <span className="xa-toolbar-status">在线音箱 {onlineCount} / {devices.length}</span>
               </div>
             )}
             {activePanelSkillId ? (
@@ -1595,7 +1580,7 @@ export default function App() {
                     <div className="flex flex-wrap items-center justify-between gap-4">
                       <div>
                         <p className="text-sm text-slate-500 mt-1">
-                          管理已接入的小爱音箱，查看能力状态并随时下发语音播报
+                          查看音箱状态、管理接入方式，或让音箱播报文字。
                         </p>
                       </div>
                       <div className="flex items-center gap-2.5">
@@ -1615,9 +1600,9 @@ export default function App() {
 
                     <div className="xa-overview grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-white">
                       {[
-                        { label: '在线设备', value: onlineCount, total: devices.length, icon: 'devices' },
+                        { label: '在线音箱', value: onlineCount, total: devices.length, icon: 'devices' },
                         { label: '运行技能', value: runningSkillsCount, total: skills.length, icon: 'skills' },
-                        { label: '静音策略', value: dnd.enabled ? '已启用' : '未启用', icon: 'system' },
+                        { label: '勿扰模式', value: dnd.enabled ? '已启用' : '未启用', icon: 'system' },
                       ].map((item) => (
                         <div key={item.label} className="px-3 py-2 sm:px-4">
                           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -1641,35 +1626,21 @@ export default function App() {
                           {visibleDevices.length === 0 ? (
                             <div className="rounded-lg border-2 border-dashed border-slate-200 bg-white/75 p-12 text-center space-y-3">
                               <div className="text-base font-semibold text-slate-700">
-                                {hiddenDevices.length > 0 ? '所有已绑定音箱均已隐藏' : '暂未接入小爱音箱'}
+                                {hiddenDevices.length > 0 ? '所有已添加音箱均已隐藏' : '还没有添加音箱'}
                               </div>
                               <p className="text-sm text-slate-500">
                                 {hiddenDevices.length > 0
                                   ? '可在下方「已隐藏音箱」中随时恢复显示。'
-                                  : '点击右上角「+ 添加音箱」，通过云端添加或本地添加接入你的小爱音箱。'}
+                                  : '点击右上角「+ 添加音箱」，绑定小米账号或安装音箱助手。'}
                               </p>
                             </div>
                           ) : (
                             visibleDevices.map((dev) => {
-                              const modeLabel =
-                                dev.mode === 'enhanced_lan'
-                                  ? '固件增强模式'
-                                  : dev.mode === 'enhanced_reverse'
-                                    ? '远程回连增强模式'
-                                    : '官方云端模式'
-                              const playLabel =
-                                dev.playback_status === 'playing'
-                                  ? '正在播放'
-                                  : dev.playback_status === 'paused'
-                                    ? '已暂停'
-                                    : '空闲待命'
-                              const capNames: Record<string, string> = {
-                                tts: '本地 TTS',
-                                play_url: 'URL 推流',
-                                pcm_stream: '实时 PCM 流',
-                                wol: '代发 WoL',
-                                mic_control: '麦克风控制',
-                              }
+                              const modeLabel = dev.mode === 'agent' ? '音箱助手' : '小米云端'
+                              const playLabel = !dev.online ? '暂不可用' : activityLabels[dev.activity ?? ''] ??
+                                (dev.playback_status === 'playing' ? '正在播放' : dev.playback_status === 'paused' ? '已暂停' : '空闲')
+                              const caps = dev.speaker_caps
+                              const features = [...(caps?.outputs ?? []), ...(caps?.reopen_mic ? ['reopen_mic'] : []), ...(caps?.send_udp ? ['send_udp'] : [])]
                               const ttsVal = ttsInputs[dev.device_id] ?? ''
                               const agentUpToDate =
                                 Boolean(dev.agent_version) &&
@@ -1700,7 +1671,7 @@ export default function App() {
                                               className={`w-2 h-2 rounded-full ${dev.online ? 'bg-emerald-500' : 'bg-slate-400'
                                                 }`}
                                             />
-                                            {dev.online ? '在线' : '离线'}
+                                            {dev.online ? '在线' : dev.connection === 'unknown' ? '状态未知' : '离线'}
                                           </span>
                                         </div>
                                         <div className="text-xs font-medium text-accent-600 mt-0.5">
@@ -1715,7 +1686,7 @@ export default function App() {
                                           {dev.active_media && (
                                             <span
                                               className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-accent-50 text-accent-700 font-medium"
-                                              title={`音频焦点: ${dev.active_media.owner_kind === 'factory' ? '官方小爱' : (dev.active_media.owner_id ?? 'skill')} (${dev.active_media.state})`}
+                                              title={dev.active_media.state === 'suspended' ? '暂时停止播放' : '当前媒体'}
                                             >
                                               <span aria-hidden="true">
                                                 {dev.active_media.state === 'playing'
@@ -1726,26 +1697,26 @@ export default function App() {
                                               </span>
                                               <span>
                                                 {dev.active_media.owner_kind === 'factory'
-                                                  ? '官方媒体'
+                                                  ? '音箱自主播放'
                                                   : (skills.find((s) => s.id === dev.active_media?.owner_id)?.name ?? dev.active_media.owner_id ?? '技能')}
                                                 {dev.active_media.title ? ` · ${dev.active_media.title}` : ''}
                                               </span>
                                             </span>
                                           )}
-                                          {(dev.has_lan || dev.has_reverse) && dev.has_cloud && (
+                                          {dev.has_agent && dev.has_cloud && (
                                             <span className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 ml-1">
                                               <button
                                                 disabled={switchingModeDeviceId === dev.device_id}
                                                 onClick={() =>
                                                   switchDeviceMode(
                                                     dev,
-                                                    dev.has_reverse ? 'enhanced_reverse' : 'enhanced_lan',
+                                                    'agent',
                                                   )
                                                 }
                                                 aria-pressed={dev.mode !== 'cloud'}
                                                 className="xa-option"
                                               >
-                                                固件增强
+                                                音箱助手
                                               </button>
                                               <button
                                                 disabled={switchingModeDeviceId === dev.device_id}
@@ -1753,7 +1724,7 @@ export default function App() {
                                                 aria-pressed={dev.mode === 'cloud'}
                                                 className="xa-option"
                                               >
-                                                官方云端
+                                                小米云端
                                               </button>
                                             </span>
                                           )}
@@ -1774,10 +1745,10 @@ export default function App() {
                                       >
                                         ⏸ 暂停
                                       </button>
-                                      {dev.mode !== 'cloud' && !agentUpToDate && (
+                                      {dev.agent_connected && !agentUpToDate && (
                                         <button
                                           onClick={() => updateDeviceAgent(dev)}
-                                          disabled={!dev.online || updatingDeviceId === dev.device_id}
+                                          disabled={!dev.agent_connected || updatingDeviceId === dev.device_id}
                                           title={
                                             agentInfo?.available
                                               ? `推送服务端托管的 xa-agent (v${agentInfo.version}) 并自动重启`
@@ -1785,12 +1756,12 @@ export default function App() {
                                           }
                                           className="xa-action secondary"
                                         >
-                                          {updatingDeviceId === dev.device_id ? '更新中...' : '↑ 更新 Agent'}
+                                          {updatingDeviceId === dev.device_id ? '更新中...' : '↑ 更新音箱助手'}
                                         </button>
                                       )}
                                       <button
                                         onClick={() => toggleHideDevice(dev, true)}
-                                        title="隐藏此音箱（云端模式下同时停止后台轮询）"
+                                        title="隐藏此音箱（小米云端下同时停止后台轮询）"
                                         className="xa-action secondary"
                                       >
                                         隐藏
@@ -1932,10 +1903,10 @@ export default function App() {
                                   <div className="border-t border-slate-100 pt-4 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
                                     <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
-                                        IP 与端口
+                                        音箱助手
                                       </div>
                                       <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
-                                        {dev.host ? `${dev.host}:${dev.ws_port ?? 9090}` : '反向回连'}
+                                        {!dev.has_agent ? '未安装' : !dev.agent_connected ? '未连接' : dev.mode === 'cloud' ? '待机中' : '已连接'}
                                       </div>
                                     </div>
                                     <div className="min-w-0">
@@ -1967,12 +1938,12 @@ export default function App() {
                                         固件版本
                                       </div>
                                       <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
-                                        {dev.firmware_version || '待 Agent 上报'}
+                                        {dev.firmware_version || '等待连接'}
                                       </div>
                                     </div>
                                     <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
-                                        Agent 版本
+                                        助手版本
                                       </div>
                                       <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5">
                                         {dev.agent_version ? `v${dev.agent_version}` : '未知'}
@@ -2007,11 +1978,8 @@ export default function App() {
 
                                   {/* Capabilities Strip */}
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-xs font-semibold text-slate-400">支持能力:</span>
-                                    {(dev.capabilities.length > 0
-                                      ? dev.capabilities
-                                      : ['tts', 'play_url']
-                                    ).map((cap) => (
+                                    <span className="text-xs font-semibold text-slate-400">支持的功能</span>
+                                    {features.map((cap) => (
                                       <span
                                         key={cap}
                                         className="text-xs px-2.5 py-1 rounded-full bg-accent-50 text-accent-700 font-medium border border-accent-100"
@@ -2032,7 +2000,7 @@ export default function App() {
                                       onKeyDown={(e) => {
                                         if (e.key === 'Enter') testTts(dev.device_id, ttsVal)
                                       }}
-                                      placeholder="输入任意文字，回车或点击右侧让小爱立即播报..."
+                                      placeholder="输入任意文字，回车或点击右侧让音箱立即播报..."
                                       className="w-full sm:w-auto sm:flex-1 min-w-0"
                                     />
                                     <button
@@ -2054,7 +2022,7 @@ export default function App() {
                                 onClick={() => setShowHiddenDevices((v) => !v)}
                                 className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 cursor-pointer"
                               >
-                                <span>已隐藏 {hiddenDevices.length} 台音箱（不显示在主列表，云端模式停止轮询）</span>
+                                <span>已隐藏 {hiddenDevices.length} 台音箱（不显示在主列表，小米云端停止轮询）</span>
                                 <span className="text-accent-600">{showHiddenDevices ? '收起 ▴' : '展开管理 ▾'}</span>
                               </button>
                               {showHiddenDevices && (
@@ -2548,7 +2516,7 @@ export default function App() {
                   <div className="xa-policy space-y-4 min-w-0 overflow-x-hidden">
                     <div>
                       <p className="text-sm text-slate-500 mt-1">
-                        配置独立语音引擎（xa-voice）、入站 HTTP 接口、全局静音时段（DND）并监控实时播报队列
+                        配置独立语音引擎（xa-voice）、入站 HTTP 接口、勿扰模式并监控实时播报队列
                       </p>
                     </div>
 
@@ -2890,13 +2858,13 @@ export default function App() {
                           onChange={(e) => setDnd({ ...dnd, enabled: e.target.checked })}
                           className="w-4 h-4 accent-accent-600"
                         />
-                        启用全局静音时段（主动提醒与非强制 Webhook 在窗口内自动静默）
+                        启用勿扰模式（主动提醒与非强制 Webhook 在窗口内自动静默）
                       </label>
 
                       <div className="space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-xs text-slate-500">
-                            周一至周日可分别开启/关闭并配置不同静音窗口（跨午夜窗口自动延续至次日凌晨）
+                            周一至周日可分别开启/关闭并配置不同勿扰时段（跨午夜窗口自动延续至次日凌晨）
                           </span>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <input
@@ -3044,7 +3012,7 @@ export default function App() {
                             <code className="px-1 py-0.5 rounded bg-slate-100 font-mono text-[11px]">
                               POST /api/v1/push
                             </code>{' '}
-                            主动推送文本或音频 URL（支持 <code className="font-mono">force: true</code> 突破静音时段）
+                            主动推送文本或音频 URL（支持 <code className="font-mono">force: true</code> 突破勿扰时段）
                           </p>
                         </div>
                         <span
@@ -3188,7 +3156,7 @@ export default function App() {
                               : 'bg-emerald-100 text-emerald-700'
                               }`}
                           >
-                            当前{queue.dnd_active_now ? '处于静音时段' : '允许主动播报'}
+                            当前{queue.dnd_active_now ? '处于勿扰时段' : '允许主动播报'}
                           </span>
                         </div>
                         {queue.devices.length === 0 ? (
@@ -3499,7 +3467,7 @@ export default function App() {
         </nav>
 
         {/* Add Speaker Modal (One-Line Agent Deploy + Manual Bind) */}
-        {/* Add Speaker Modal (Cloud Multi-Account & Local Auto-Scan/Deploy) */}
+        {/* Add Speaker Modal (Cloud Accounts & Agent Setup) */}
         {showAddModal && (() => {
           const scriptUrl = buildInstallScriptUrl()
           const curlCmd = `curl -fsSL "${scriptUrl}" | sh`
@@ -3518,7 +3486,7 @@ export default function App() {
                 <div>
                   <h3 id="title-device" className="font-semibold text-base text-slate-900">添加音箱</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    选择云端或本地方式将小爱音箱接入 xa-buddy
+                    选择一种方式，将你的音箱接入小爱搭子。
                   </p>
                 </div>
               </div>
@@ -3530,14 +3498,14 @@ export default function App() {
                     aria-pressed={addModalTab === 'cloud'}
                     className="xa-option"
                   >
-                    云端添加
+                    小米云端
                   </button>
                   <button
                     onClick={() => setAddModalTab('local')}
                     aria-pressed={addModalTab === 'local'}
                     className="xa-option"
                   >
-                    本地添加
+                    安装音箱助手
                   </button>
                 </div>
               </div>
@@ -3669,7 +3637,7 @@ export default function App() {
                     {/* Cloud Mode Explanation */}
                     <div className="rounded-lg border border-accent-100 bg-accent-50/50 px-4 py-3.5 space-y-1.5">
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-accent-950">云端添加说明</span>
+                        <span className="text-xs font-semibold text-accent-950">小米云端</span>
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-semibold">
                           免 SSH · 绑定小米账号
                         </span>
@@ -3684,7 +3652,7 @@ export default function App() {
                     {/* Primary area: waiting for reverse-connected speakers */}
                     {(() => {
                       const onlineReverseDevices = devices.filter(
-                        (d) => d.mode === 'enhanced_reverse' && d.online,
+                        (d) => d.agent_connected,
                       )
                       return (
                         <div className="rounded-lg border border-sky-200/80 bg-slate-50 p-4 space-y-3">
@@ -3713,7 +3681,7 @@ export default function App() {
                                       )}
                                     </div>
                                     <div className="text-[11px] text-slate-500 mt-0.5 font-mono truncate">
-                                      反向回连 · ID: {d.device_id}
+                                      音箱助手 · {d.device_id}
                                     </div>
                                   </div>
                                   <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 text-[11px] font-semibold shrink-0">
@@ -3734,13 +3702,13 @@ export default function App() {
                     {/* Local Mode Explanation + Flash Tutorial Link */}
                     <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-4 py-3.5 space-y-1.5">
                       <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-slate-800">本地添加说明</span>
+                        <span className="text-xs font-semibold text-slate-800">安装音箱助手</span>
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 font-semibold">
-                          需 SSH · 反向回连 / 局域网直连
+                          需开启 SSH
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        在已开启 SSH 的音箱上执行一行安装命令，部署 <code className="px-1 py-0.5 rounded bg-slate-200/70 text-[11px] font-mono">xa-agent</code> 后将自动通过反向 WebSocket 回连到本服务（兼容 Docker 容器部署与跨网段/域名访问），支持进程级指令劫持、本地音频流与完整增强能力。尚未开启 SSH？可参考{' '}
+                        音箱助手（xa-agent）是运行在音箱上的轻量程序。安装后，音箱会主动连接这台服务器。切回小米云端后，助手会进入待机状态。尚未开启 SSH？可参考{' '}
                         <a
                           href="https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md"
                           target="_blank"
@@ -3755,7 +3723,7 @@ export default function App() {
 
                     <div className="space-y-1.5">
                       <label className="block text-xs font-semibold text-slate-700">
-                        xa-server 访问地址（局域网 IP 或域名）
+                        服务器地址（音箱需要能访问此地址）
                       </label>
                       <input
                         value={agentServerUrl}
@@ -3794,7 +3762,7 @@ export default function App() {
                         {curlCmd}
                       </pre>
                       <p className="text-[11px] text-slate-500">
-                        命令执行完成后，音箱会自动反向连接上线并出现在设备列表中；若处于同局域网且为旧版 Agent，也会在上方自动扫描区出现，点击「添加」即可。后续若服务端更换 IP 或域名，重新执行上方安装命令即可覆盖配置。
+                        每台音箱只连接一台服务器。若服务器设置了连接密钥，请按安装提示输入。更换服务器后需重新安装。
                       </p>
                     </div>
                   </>

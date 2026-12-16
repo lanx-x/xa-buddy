@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 SSH_HOST="xiaoai"
@@ -9,11 +9,11 @@ REMOTE_DIR="/data/xa-buddy"
 TARGET="aarch64-unknown-linux-musl"
 SKIP_BUILD=false
 CLEANUP_ON_EXIT=false
-SERVER_ARGS=()
+
 
 usage() {
   cat <<'EOF'
-Usage: scripts/integration-test-lx06.sh [OPTIONS]
+Usage: XA_SERVER_WS_URL=ws://192.168.1.2:37890/api/v1/agent/ws tests/integration/integration-test-lx06.sh [OPTIONS]
 
 Build (optional), deploy xa-agent to Xiaomi AI Speaker Pro (LX06) via SSH,
 start xa-agent in /data/xa-buddy, and launch local xa-server for Phase 1
@@ -25,11 +25,6 @@ Options:
   --target <triple>       Cross-compile target: aarch64-unknown-linux-musl (default)
                           or armv7-unknown-linux-musleabihf
   --skip-build            Reuse existing release binary without rebuilding
-  --no-smoke              Skip TTS / PCM / GetStatus smoke tests; only monitor events
-  --skip-pcm              Skip PCM audio stream test during smoke run
-  --exit-after-smoke      Exit xa-server automatically after smoke tests finish
-  --tts-text <text>       Custom TTS text for smoke test
-  --secret <token>        Bearer token if [listen].secret is configured on agent
   --cleanup               Stop remote xa-agent when this script exits
   -h, --help              Show this help message
 EOF
@@ -57,14 +52,6 @@ while [[ $# -gt 0 ]]; do
       CLEANUP_ON_EXIT=true
       shift
       ;;
-    --no-smoke|--skip-pcm|--exit-after-smoke)
-      SERVER_ARGS+=("$1")
-      shift
-      ;;
-    --tts-text|--secret)
-      SERVER_ARGS+=("$1" "$2")
-      shift 2
-      ;;
     -h|--help)
       usage
       exit 0
@@ -77,6 +64,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+: "${XA_SERVER_WS_URL:?Set XA_SERVER_WS_URL to a server URL reachable by the speaker}"
+[[ "$XA_SERVER_WS_URL" =~ ^wss?://[a-zA-Z0-9.:-]+/api/v1/agent/ws$ ]] || exit 2
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
 BIN="target/${TARGET}/release/xa-agent"
 
@@ -100,12 +89,6 @@ if ! ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "echo connected" >/dev/null 2>&1; then
   echo "Error: failed to connect to '${SSH_HOST}' via SSH key auth." >&2
   exit 1
 fi
-
-AGENT_IP="$(ssh -G "${SSH_HOST}" | awk '$1 == "hostname" { print $2; exit }')"
-if [[ -z "${AGENT_IP}" || "${AGENT_IP}" == "${SSH_HOST}" ]]; then
-  AGENT_IP="$(ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i==\"src\") {print \$(i+1); exit}}'" || true)"
-fi
-echo "    Resolved speaker address: ${AGENT_IP:-<auto-discover>}"
 
 echo "==> [3/5] Probing speaker environment..."
 ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "
@@ -138,11 +121,10 @@ ssh "${SSH_OPTS[@]}" "${SSH_HOST}" \
 # Upload default config only if agent.toml does not already exist on the speaker
 if ! ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "test -f '${REMOTE_DIR}/agent.toml'"; then
   echo "    Uploading default config to ${REMOTE_DIR}/agent.toml..."
-  ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "cat > '${REMOTE_DIR}/agent.toml'" <<'EOF'
-ws_bind = "0.0.0.0:9090"
-discovery_port = 19090
-platform = "xiaomi_lx06"
-input_provider = "xiaomi_aivs_hook"
+  ssh "${SSH_OPTS[@]}" "${SSH_HOST}" "cat > '${REMOTE_DIR}/agent.toml'" <<EOF
+[server]
+url = "${XA_SERVER_WS_URL}"
+allow_insecure_ws = true
 EOF
 else
   echo "    Preserving existing ${REMOTE_DIR}/agent.toml"
@@ -179,10 +161,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 4. Launch local xa-server microkernel (Web UI: http://127.0.0.1:37891)
-echo "==> [5/5] Starting local xa-server (Web UI: http://127.0.0.1:37891)..."
-if [[ -n "${AGENT_IP}" ]]; then
-  cargo run --package xa-server -- --agent-ip "${AGENT_IP}" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
-else
-  cargo run --package xa-server -- ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
-fi
+# 4. Launch local xa-server microkernel (Web UI: http://127.0.0.1:37890)
+echo "==> [5/5] Starting local xa-server (Web UI: http://127.0.0.1:37890)..."
+cargo run --package xa-server -- --bind 0.0.0.0:37890

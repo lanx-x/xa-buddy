@@ -7,6 +7,20 @@ use rust_embed::RustEmbed;
 #[folder = "../xa-web/dist"]
 struct WebAssets;
 
+async fn web_asset(name: &str) -> Option<Vec<u8>> {
+    // A cross-compiled debug build cannot read rust-embed's host source path.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("XA_WEB_DIR") {
+        let root = tokio::fs::canonicalize(dir).await.ok()?;
+        let path = tokio::fs::canonicalize(root.join(name)).await.ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        return tokio::fs::read(path).await.ok();
+    }
+    WebAssets::get(name).map(|file| file.data.into_owned())
+}
+
 pub async fn serve_spa(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
 
@@ -28,19 +42,19 @@ pub async fn serve_spa(uri: Uri) -> Response {
         raw_path
     };
 
-    if let Some(file) = WebAssets::get(candidate) {
-        return asset_response(candidate, file.data.into_owned());
+    if let Some(file) = web_asset(candidate).await {
+        return asset_response(candidate, file);
     }
 
     // Clean directory URLs (e.g. `/skill-dev-guide` -> `skill-dev-guide/index.html`)
     let dir_index = format!("{}/index.html", candidate.trim_end_matches('/'));
-    if let Some(file) = WebAssets::get(&dir_index) {
-        return asset_response(&dir_index, file.data.into_owned());
+    if let Some(file) = web_asset(&dir_index).await {
+        return asset_response(&dir_index, file);
     }
 
     // SPA client-side route fallback -> index.html
-    if let Some(index) = WebAssets::get("index.html") {
-        return asset_response("index.html", index.data.into_owned());
+    if let Some(index) = web_asset("index.html").await {
+        return asset_response("index.html", index);
     }
 
     (

@@ -6,9 +6,9 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tracing::{info, warn};
 use uuid::Uuid;
-use xa_driver::{QrLoginSession, QrPollOutcome, XiaomiCloudClient, XiaomiCloudCredentials};
+use xa_backend::{QrLoginSession, QrPollOutcome, XiaomiCloudClient, XiaomiCloudCredentials};
 
-use crate::devices::DeviceManager;
+use crate::devices::SpeakerRegistry;
 use crate::store::PersistentStore;
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,14 +59,14 @@ struct AccountEntry {
 /// and per-account SN-merged device sync.
 pub struct XiaomiCloudManager {
     store: PersistentStore,
-    devices: Arc<DeviceManager>,
+    devices: Arc<SpeakerRegistry>,
     client: Arc<XiaomiCloudClient>,
     accounts: RwLock<BTreeMap<String, AccountEntry>>,
     qr_sessions: RwLock<HashMap<String, QrSessionState>>,
 }
 
 impl XiaomiCloudManager {
-    pub fn new(store: PersistentStore, devices: Arc<DeviceManager>) -> Result<Arc<Self>> {
+    pub fn new(store: PersistentStore, devices: Arc<SpeakerRegistry>) -> Result<Arc<Self>> {
         let client = devices.cloud_client();
         let saved = store.load_xiaomi_cloud_accounts()?;
         let mut map = BTreeMap::new();
@@ -333,7 +333,7 @@ impl XiaomiCloudManager {
             .get_mut(uid)
         {
             entry.cloud_devices_count = count;
-            entry.last_sync_ms = Some(xa_protocol::now_ms());
+            entry.last_sync_ms = Some(xa_agent_protocol::now_ms());
             entry.last_error = None;
         }
         info!(user_id = %uid, count, "synced Xiaomi cloud speakers (merged by SN)");

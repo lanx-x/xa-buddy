@@ -2254,7 +2254,6 @@ version = "0.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
- "axum",
  "clap",
  "futures-util",
  "regex",
@@ -2267,11 +2266,22 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "xa-protocol",
+ "xa-agent-protocol",
 ]
 
 [[package]]
-name = "xa-driver"
+name = "xa-agent-protocol"
+version = "0.1.5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+ "xa-speaker-types",
+]
+
+[[package]]
+name = "xa-backend"
 version = "0.1.5"
 dependencies = [
  "async-trait",
@@ -2282,20 +2292,10 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "uuid",
- "xa-protocol",
-]
-
-[[package]]
-name = "xa-protocol"
-version = "0.1.5"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
+ "xa-agent-protocol",
+ "xa-speaker-types",
 ]
 
 [[package]]
@@ -2321,8 +2321,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "xa-driver",
- "xa-protocol",
+ "xa-agent-protocol",
+ "xa-backend",
+ "xa-skill-protocol",
  "zip",
 ]
 
@@ -2338,8 +2339,16 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "xa-protocol",
  "xa-skill-sdk",
+]
+
+[[package]]
+name = "xa-skill-protocol"
+version = "0.1.5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "xa-speaker-types",
 ]
 
 [[package]]
@@ -2356,7 +2365,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "xa-protocol",
  "xa-skill-sdk",
 ]
 
@@ -2375,7 +2383,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "xa-protocol",
+ "xa-skill-protocol",
 ]
 
 [[package]]
@@ -2393,7 +2401,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "xa-protocol",
  "xa-skill-sdk",
 ]
 
@@ -2406,6 +2413,13 @@ dependencies = [
  "xa-skill-echo",
  "xa-skill-schedule",
  "xa-skill-webhook",
+]
+
+[[package]]
+name = "xa-speaker-types"
+version = "0.1.5"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

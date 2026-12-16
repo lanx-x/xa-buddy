@@ -2,24 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use xa_protocol::skill::{
-    ArbiterOutcome, CoreControlRequest, CoreDeviceSummary, CoreDynamicTriggersRequest,
-    CoreMediaPlayOutcome, CoreMediaPlayRequest, CoreMediaStopRequest, CorePlayUrlRequest,
-    CoreSpeakRequest, CoreWolRequest, CronInvokeRequest, EventInvokeRequest, MediaEventRequest,
-    VoiceInvokeRequest, VoiceInvokeResponse, env_vars,
-};
+pub use xa_skill_protocol::*;
 
 /// Environment configuration injected by `xa-server` into every Skill subprocess.
 #[derive(Debug, Clone)]
@@ -129,7 +124,11 @@ impl CoreClient {
         req: &CorePlayUrlRequest,
     ) -> Result<ArbiterOutcome> {
         let url = format!("{}/speaker/{}/play_url", self.base_url, device_id);
-        let safe_url = redact_sdk_url(&req.url);
+        let safe_url = if req.direct {
+            redact_sdk_url(&req.url)
+        } else {
+            "[relay]".into()
+        };
         info!(%device_id, priority = ?req.priority, force = req.force, url = %safe_url, "core.play_url request");
         let resp = self
             .http
@@ -176,7 +175,8 @@ impl CoreClient {
             warn!(device_id = %req.device_id, %status, body = %body, "core.media_play failed");
             bail!("Core media_play failed ({status}): {body}");
         }
-        let outcome: CoreMediaPlayOutcome = resp.json().await.context("decode media_play outcome")?;
+        let outcome: CoreMediaPlayOutcome =
+            resp.json().await.context("decode media_play outcome")?;
         info!(
             device_id = %req.device_id,
             accepted = outcome.accepted,
@@ -227,9 +227,10 @@ impl CoreClient {
         Ok(())
     }
 
-    pub async fn send_wol(&self, device_id: &str, req: &CoreWolRequest) -> Result<()> {
-        let url = format!("{}/speaker/{}/wol", self.base_url, device_id);
-        info!(%device_id, mac = %req.mac, broadcast = %req.broadcast, port = req.port, "core.send_wol request");
+    pub async fn send_udp(&self, device_id: &str, req: &UdpDatagram) -> Result<()> {
+        req.validate().map_err(anyhow::Error::msg)?;
+        let url = format!("{}/speaker/{}/udp", self.base_url, device_id);
+        info!(%device_id, address = %req.address, bytes = req.payload.len(), port = req.port, "core.send_udp request");
         let resp = self
             .http
             .post(&url)
@@ -241,15 +242,19 @@ impl CoreClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            warn!(%device_id, %status, body = %body, "core.send_wol failed");
-            bail!("Core send_wol failed ({status}): {body}");
+            warn!(%device_id, %status, body = %body, "core.send_udp failed");
+            bail!("Core send_udp failed ({status}): {body}");
         }
         Ok(())
     }
 
     pub async fn update_dynamic_triggers(&self, req: &CoreDynamicTriggersRequest) -> Result<()> {
         let url = format!("{}/triggers", self.base_url);
-        info!(keywords = req.keywords.len(), regex = req.regex.len(), "core.update_dynamic_triggers");
+        info!(
+            keywords = req.keywords.len(),
+            regex = req.regex.len(),
+            "core.update_dynamic_triggers"
+        );
         let resp = self
             .http
             .put(&url)
@@ -276,6 +281,11 @@ pub struct SkillContext {
 }
 
 impl SkillContext {
+    /// URL for a private audio source hosted by this skill's loopback listener.
+    pub fn audio_url(&self, token: &str) -> String {
+        format!("http://{}/audio/{token}", self.env.listen_addr)
+    }
+
     pub fn load_config<T: DeserializeOwned + Default>(&self) -> Result<T> {
         if !self.env.config_path.exists() {
             return Ok(T::default());
@@ -342,6 +352,11 @@ pub trait SkillHandler: Send + Sync + 'static {
         None
     }
 
+    /// Local audio sources mounted under /audio, outside the public /api proxy.
+    fn audio_router(&self) -> Option<Router> {
+        None
+    }
+
     /// Optional skill-specific HTTP router mounted under `/api` (proxied from `/skills/<id>/api/*`).
     fn api_router(&self, _ctx: SkillContext) -> Option<Router> {
         None
@@ -405,6 +420,9 @@ impl SkillRuntime {
                 ctx: ctx.clone(),
             });
 
+        if let Some(audio) = handler.audio_router() {
+            app = app.nest("/audio", audio);
+        }
         if let Some(api) = handler.api_router(ctx.clone()) {
             app = app.nest("/api", api);
         }
@@ -450,9 +468,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn handle_health<H: SkillHandler>(
-    State(state): State<RuntimeState<H>>,
-) -> impl IntoResponse {
+async fn handle_health<H: SkillHandler>(State(state): State<RuntimeState<H>>) -> impl IntoResponse {
     let mut body = serde_json::json!({
         "status": "ok",
         "skill_id": state.ctx.env.skill_id,
@@ -469,7 +485,10 @@ async fn handle_voice<H: SkillHandler>(
     Json(req): Json<VoiceInvokeRequest>,
 ) -> impl IntoResponse {
     if !check_core_auth(&headers, &state.ctx.env.skill_secret) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     let started = std::time::Instant::now();
@@ -504,7 +523,10 @@ async fn handle_event<H: SkillHandler>(
     Json(req): Json<EventInvokeRequest>,
 ) -> impl IntoResponse {
     if !check_core_auth(&headers, &state.ctx.env.skill_secret) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     info!(device_id = %req.device_id, event = ?req.event, status = ?req.status, "on_event received");
@@ -527,7 +549,10 @@ async fn handle_media_event<H: SkillHandler>(
     Json(req): Json<MediaEventRequest>,
 ) -> impl IntoResponse {
     if !check_core_auth(&headers, &state.ctx.env.skill_secret) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     info!(
@@ -555,7 +580,10 @@ async fn handle_cron<H: SkillHandler>(
     Json(req): Json<CronInvokeRequest>,
 ) -> impl IntoResponse {
     if !check_core_auth(&headers, &state.ctx.env.skill_secret) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     info!(cron_id = %req.cron_id, triggered_at = %req.triggered_at, "on_cron received");
@@ -577,7 +605,10 @@ async fn handle_config_reload<H: SkillHandler>(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if !check_core_auth(&headers, &state.ctx.env.skill_secret) {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     info!("on_config_reload triggered");
@@ -603,7 +634,10 @@ fn redact_sdk_url(url: &str) -> String {
         .map(|pair| {
             if let Some((k, _)) = pair.split_once('=') {
                 let kl = k.to_ascii_lowercase();
-                if matches!(kl.as_str(), "api_key" | "x-plex-token" | "p" | "token" | "t") {
+                if matches!(
+                    kl.as_str(),
+                    "api_key" | "x-plex-token" | "p" | "token" | "t"
+                ) {
                     return format!("{k}=***");
                 }
             }

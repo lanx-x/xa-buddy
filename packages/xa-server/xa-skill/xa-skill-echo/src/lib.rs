@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
-use xa_protocol::skill::{CoreDynamicTriggersRequest, VoiceInvokeRequest, VoiceInvokeResponse};
+use xa_skill_sdk::{CoreDynamicTriggersRequest, VoiceInvokeRequest, VoiceInvokeResponse};
 use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

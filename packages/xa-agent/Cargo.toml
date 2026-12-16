@@ -6,10 +6,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-xa-protocol.workspace = true
+xa-agent-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 regex.workspace = true

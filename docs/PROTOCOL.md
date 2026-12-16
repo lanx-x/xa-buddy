@@ -1,7 +1,7 @@
 # xa-buddy 通信协议与 API 规范（PROTOCOL）
 
 本文档定义系统内三组核心边界协议：
-1. **音箱 `xa-agent` ↔ 服务端 `xa-server`**（局域网发现 + WebSocket 控制与二进制音频流）
+1. **音箱 `xa-agent` ↔ 服务端 `xa-server`**（单服务器 WebSocket 控制与二进制音频流）
 2. **微内核 `xa-server` ↔ 本地 Skill 子进程（`xa-skill-sdk`）**（包清单、生命周期与双向 HTTP 接口）
 3. **Web 壳子 ↔ `xa-server`**（同源 REST API 与 SSE 实时事件流）
 
@@ -9,37 +9,13 @@
 
 ## 一、`xa-agent` ↔ `xa-server` 协议
 
-### 1.1 局域网 UDP 发现协议（类群晖查找）
-- **默认端口**：UDP `19090`（可配置）
-- **服务端广播探测包**（发送到局域网广播地址的 `19090` 端口）：
-```json
-{
-  "type": "xa_discover_req",
-  "version": 1,
-  "nonce": "discover-req-001"
-}
-```
-- **音箱端单播应答包**：
-```json
-{
-  "type": "xa_discover_resp",
-  "version": 1,
-  "nonce": "discover-req-001",
-  "device": {
-    "device_id": "lx06-demo",
-    "model": "LX06",
-    "hostname": "LX06-Speaker",
-    "ws_port": 9090,
-    "agent_version": "0.1.0",
-    "capabilities": ["tts", "play_url", "pcm_stream", "wol", "mic_control"]
-  }
-}
-```
+### 1.1 单服务器连接
 
-### 1.2 WebSocket 建连与鉴权
-- **局域网直连（Listen 模式）**：`ws://<speaker-ip>:<ws_port>/ws`（局域网可选启用凭据校验）。
-- **远程回连（Reverse 模式）**：`wss://<server-domain>/api/v1/agent/ws`，请求头携带设备凭据与 `X-Device-Id`。
-- 建连成功后，无论哪方发起连接，双方均进入完全对称的全双工帧协议。
+每台音箱助手只连接一个 `[server]`。音箱主动请求 `wss://example.local/api/v1/agent/ws`，携带 `X-Device-Id` 和已配置的 `Authorization: Bearer <secret>`。配置了管理员令牌的服务器还需要配置 `agent_reverse_secret`。在可信网络显式允许 `allow_insecure_ws = true` 后可用 ws。重连取代同一音箱的旧连接。公开安装脚本不包含密钥。设置了连接密钥时，在音箱终端按提示输入，或在执行脚本前设置环境变量 XA_AGENT_SECRET。
+
+### 1.2 待机和激活
+
+建立连接后上报 `hello`，初始保持待机。服务器选择音箱助手时发送 `activate`，成功后同步语音输入方式与技能触发词。切换小米云端时发送 `enter_standby`，助手停止采集和轮询、卸载 Hook，回复 ACK，保留管理连接。断线后待机并退避重连。协议类型见 `packages/xa-agent-protocol`。
 
 ### 1.3 WebSocket Text 帧（JSON 控制与事件）
 
@@ -68,12 +44,12 @@
 - **`ping` / `pong`**：双向应用层心跳保活帧（无 `payload` 字段），用于 NAT / 公网环境下及时感知半开连接。
 
 #### Server → Agent 控制指令
-核心播报/打断/流式指令预留 `dialog_id`、`server_id`、`priority` 字段（支持未来 1 音箱连接多台服务器时的幂等打断与冲突仲裁）：
-- **`interrupt`**：`{ "dialog_id": "...", "server_id": "...", "mode": "soft" | "hard" }`（`soft`=`mphelper pause`，`hard`=重启 `mico_aivs_lab`）
+每次 URL 播放使用独立的 `playback_id`。助手在 `playback_state` 中原样返回。ACK 仅确认已下发播放，匹配的 `finished` 才确认结束。
+- **`interrupt`**：`{ "dialog_id": "...", "mode": "soft" | "hard" }`（`soft`=`mphelper pause`，`hard`=重启 `mico_aivs_lab`）
 - **`speak`**：`{ "text": "...", "dialog_id": "...", "interrupt_first": true }`
 - **`play_url`**：`{ "url": "http://...", "dialog_id": "...", "interrupt_first": true }`
 - **`playback_ctrl`**：`{ "action": "play" | "pause" | "get_status" }`
-- **`send_wol`**：`{ "mac": "<target-mac>", "broadcast": "<broadcast-ip>", "port": 9 }`
+- **`send_udp`** 使用 `{"address":"192.168.1.255","port":9000,"payload":[1,2,255]}`。音箱助手发送一份 UDP 数据报并返回命令确认。
 - **`stream_start`**：`{ "stream_id": 1001, "sample_rate": 24000, "channels": 1, "format": "S16_LE", "interrupt_first": true }`
 - **`stream_end`**：`{ "stream_id": 1001 }`（关闭 `aplay` stdin 优雅播完）
 - **`stream_cancel`**：`{ "stream_id": 1001 }`（立即 `kill` `aplay` 进程）
@@ -145,7 +121,12 @@ expr = "0 0 4 * * *"
   - `{"device_id":"...","session_id":"ms-1","event":"focus_lost","reason":"replaced_by_skill"|"replaced_by_factory"|"stopped_by_user"|"device_offline","by":"radio"}` — 失去全局唯一媒体焦点，须立即停止自身活跃状态
 - `POST /invoke/cron`：传入 `{ cron_id, triggered_at }`
 - `POST /config/reload`：配置更新后通知 Skill 热重载
+- `GET /audio/{token}` 是技能自己的本地音频来源，SDK 使用 `audio_router` 挂载。Webhook 通过它提供原始响应或带请求头的音频，不对音箱公开。
 - `ANY /api/*`：来自主站 `/skills/<skill_id>/api/*` 的透明反向代理，供 Skill 自身 `ui/` 调用
+
+组合回复示例为 `{"handled":true,"actions":[{"type":"set_volume","value":45},{"type":"audio","url":"https://example.local/news.mp3"}]}`。`actions` 与 `reply`、`reply_audio` 互斥，支持 `speak`、`audio`、`set_volume`、`pause`、`resume`、`stop`。服务端校验整组并按顺序执行，所有 `audio` 都经过中转。详见[动作格式](SKILL_DEV_GUIDE.md#远端响应格式按-content-type-自动分发)。
+
+技能可返回 `{"handled":true,"reply_audio":{"url":"http://127.0.0.1:19001/clip.mp3"},"continue_session":true}`，详见 [两轮音频问答](SKILL_DEV_GUIDE.md#两轮音频问答)。`reply_audio.direct` 默认为 false。服务端通过 `GET /audio/reply/{token}` 流式中转，支持 HEAD 和转发 Range，源站需自行支持相应请求。不跟随重定向。每个随机令牌对应一条固定来源，播放完成、取消时撤销，最长有效 310 秒。HTTP 传输结束不代表播放结束。对话音频等待确认最长 300 秒，超时不自动开麦。
 
 ### 2.5 Skill → Core 内部能力 API（携带 `XA_SKILL_SECRET`）
 所有播报/播放请求均自动经过 Core 静音时段（DND）检查与串行队列仲裁；`device_id` 支持传 `"default"` 自动解析在线音箱：
@@ -153,7 +134,7 @@ expr = "0 0 4 * * *"
 - `POST /internal/v1/speaker/{device_id}/speak`：前景瞬时 TTS 播报
   - Request：`{ text, priority?, force?, dialog_id?, interrupt_first? }`（自动挂起背景媒体，按估算播报时长结束后恢复）
   - Response：`{ accepted: bool, skipped_reason?: "dnd_active" }`
-- `POST /internal/v1/speaker/{device_id}/play_url`：前景瞬时音频 URL（短音效/Webhook 短音频，不抢占背景持久媒体焦点）
+- `POST /internal/v1/speaker/{device_id}/play_url`：前景短音频。请求体 `{"url":"http://127.0.0.1:19001/audio/clip","direct":false}`。默认中转，播放命令确认后仍可读取，播放结束、替换、停止或过期时撤销。
   - Request：`{ url, priority?, force?, dialog_id?, interrupt_first? }`
   - Response：`{ accepted: bool, skipped_reason?: string }`
 - `POST /internal/v1/media/play`：背景持久媒体（申请焦点 / 连播切歌 / 断点续播）
@@ -165,7 +146,7 @@ expr = "0 0 4 * * *"
   - Request：`{ device_id, session_id? }` → Response：`{ ok: true }`
 - `POST /internal/v1/speaker/{device_id}/control`：播放与音量控制
   - Request：`{ action: "play" | "pause" | "get_status" | "volume", value?: 0..100 }` → Response：`{ ok: true, volume?: u8 }`
-- `POST /internal/v1/speaker/{device_id}/wol`：`{ mac, broadcast?, port?, via_device_id? }` → Response：`{ ok: true, via: string }`
+- `POST /internal/v1/speaker/{device_id}/udp` 仅对声明 `speaker_caps.send_udp` 的在线音箱可用。请求体同 `send_udp`，成功返回 `{"ok":true}`。详见[技能开发指南](SKILL_DEV_GUIDE.md#udp)。
 - `PUT /internal/v1/triggers`：动态上报触发词 `{ keywords: string[], regex: string[] }` → Response：`{ ok: true }`
 - `WS /internal/v1/speaker/{device_id}/stream`：建立实时流式音频通道（先发 JSON `stream_start`，再发原始音频/PCM Binary 帧）
 
@@ -177,8 +158,8 @@ expr = "0 0 4 * * *"
 
 ### 3.1 REST 接口概览
 - **设备管理**
-  - `GET /api/v1/devices`：列出所有已绑定音箱（增强模式 + 官方 API 模式）及实时状态
-  - `POST /api/v1/devices`：绑定音箱（支持增强模式手动 `ip:port`、反向回连或小米账号云端导入）
+  - `GET /api/v1/devices`：列出所有已绑定音箱（音箱助手和小米云端）及实时状态
+  - `PUT /api/v1/devices/{id}/mode` 选择接入方式，提交 `{"mode":"agent"}` 或 `{"mode":"cloud"}`。音箱通过绑定账号或助手连接自动添加。
   - `DELETE /api/v1/devices/{id}`：解绑设备
   - `POST /api/v1/devices/{id}/test-tts`：发送测试语音
 - **技能管理与第三方技能源**
@@ -240,7 +221,6 @@ expr = "0 0 4 * * *"
 
 ### 3.2 SSE 实时事件流（`GET /api/v1/events`）
 推送事件类型（`event:` 字段）：
-- `device_discovered`：局域网扫描实时发现新音箱
 - `device_status`：音箱在线状态或播放状态变更
 - `voice_activity`：收到语音识别结果、路由命中的 Skill、执行耗时与结果
 - `skill_status`：Skill 启停、重载或异常状态变更

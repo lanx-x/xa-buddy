@@ -3,14 +3,14 @@
 Phase 2 End-to-End Integration Test for xa-buddy.
 
 Launches:
-  1. Mock LX06 xa-agent (UDP discovery responder + WebSocket server)
+  1. Mock LX06 xa-agent (outbound WebSocket)
   2. Local UDP WoL magic-packet listener (verifies exact 102-byte WoL packet)
   3. Local Outbound Webhook HTTP receiver
   4. Real `xa-server` binary spawning real `xa-skill-wol` and `xa-skill-webhook` subprocesses
 
 Verifies all Phase 2 ROADMAP acceptance criteria:
-  - Auto UDP discovery & binding of LX06 speaker
-  - Inbound Webhook token auth, normal TTS speak, DND skip, and `force: true` DND bypass
+  - Connection & binding of LX06 speaker
+  - HTTP push token auth, normal TTS speak, DND skip, and `force: true` DND bypass
   - Voice command -> xa-skill-wol -> 102-byte WoL magic packet received + TTS feedback reply
   - Voice command -> xa-skill-webhook outbound forwarding -> reply spoken
   - Hot disable & re-enable of a Skill without restarting xa-server
@@ -64,177 +64,7 @@ async def ahttp_json(method, url, body=None, headers=None):
     return await asyncio.to_thread(http_json, method, url, body, headers)
 
 
-class MockAgentState:
-    def __init__(self, device_id, ws_port):
-        self.device_id = device_id
-        self.ws_port = ws_port
-        self.speaks = []
-        self.play_urls = []
-        self.wols = []
-        self.ws_send_queue = asyncio.Queue()
-        self.connected = asyncio.Event()
-
-
-async def run_udp_discovery_responder(discover_port, state: MockAgentState, stop_event: asyncio.Event):
-    loop = asyncio.get_running_loop()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    except AttributeError:
-        pass
-    sock.bind(("0.0.0.0", discover_port))
-    sock.setblocking(False)
-
-    while not stop_event.is_set():
-        try:
-            data, peer = await asyncio.wait_for(loop.sock_recvfrom(sock, 2048), timeout=0.2)
-        except asyncio.TimeoutError:
-            continue
-        except Exception:
-            break
-        try:
-            req = json.loads(data.decode("utf-8"))
-        except Exception:
-            continue
-        if req.get("type") == "xa_discover_req":
-            resp = {
-                "type": "xa_discover_resp",
-                "version": 1,
-                "nonce": req.get("nonce", ""),
-                "device": {
-                    "device_id": state.device_id,
-                    "model": "LX06",
-                    "hostname": "LX06-Mock",
-                    "ws_port": state.ws_port,
-                    "agent_version": "0.1.0",
-                    "capabilities": ["tts", "play_url", "pcm_stream", "wol"],
-                },
-            }
-            sock.sendto(json.dumps(resp).encode("utf-8"), peer)
-    sock.close()
-
-
-async def run_minimal_ws_server(state: MockAgentState):
-    """Minimal RFC6455 WebSocket server using pure Python stdlib so zero third-party packages are needed."""
-    import base64
-    import hashlib
-    import struct
-
-    async def send_text_frame(writer: asyncio.StreamWriter, text: str):
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        n = len(payload)
-        if n < 126:
-            header.append(n)
-        elif n < 65536:
-            header.append(126)
-            header.extend(struct.pack("!H", n))
-        else:
-            header.append(127)
-            header.extend(struct.pack("!Q", n))
-        writer.write(bytes(header) + payload)
-        await writer.drain()
-
-    async def recv_frame(reader: asyncio.StreamReader):
-        b1b2 = await reader.readexactly(2)
-        opcode = b1b2[0] & 0x0F
-        masked = (b1b2[1] & 0x80) != 0
-        length = b1b2[1] & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", await reader.readexactly(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", await reader.readexactly(8))[0]
-        mask_key = await reader.readexactly(4) if masked else b""
-        payload = bytearray(await reader.readexactly(length))
-        if masked:
-            for i in range(length):
-                payload[i] ^= mask_key[i % 4]
-        return opcode, bytes(payload)
-
-    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        try:
-            req_data = await reader.readuntil(b"\r\n\r\n")
-            headers = {}
-            for line in req_data.decode("utf-8", errors="ignore").split("\r\n")[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-            key = headers["sec-websocket-key"]
-            accept = base64.b64encode(
-                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-            ).decode()
-            resp = (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            )
-            writer.write(resp.encode())
-            await writer.drain()
-
-            # Send initial Hello frame
-            hello = {
-                "msg_id": "hello-1",
-                "ts_ms": int(time.time() * 1000),
-                "kind": "hello",
-                "payload": {
-                    "device_id": state.device_id,
-                    "model": "LX06",
-                    "hostname": "LX06-Mock",
-                    "ws_port": state.ws_port,
-                    "agent_version": "0.1.0",
-                    "capabilities": ["tts", "play_url", "pcm_stream", "wol"],
-                },
-            }
-            await send_text_frame(writer, json.dumps(hello))
-            state.connected.set()
-
-            async def pump_outbound():
-                while True:
-                    msg = await state.ws_send_queue.get()
-                    await send_text_frame(writer, json.dumps(msg))
-
-            pump_task = asyncio.create_task(pump_outbound())
-            try:
-                while True:
-                    opcode, payload = await recv_frame(reader)
-                    if opcode == 0x8:  # Close
-                        break
-                    if opcode == 0x1:  # Text
-                        env = json.loads(payload.decode("utf-8"))
-                        kind = env.get("kind")
-                        pl = env.get("payload", {})
-                        msg_id = env.get("msg_id", "")
-                        if kind == "ping":
-                            await send_text_frame(
-                                writer,
-                                json.dumps(
-                                    {"msg_id": f"pong-{msg_id}", "ts_ms": int(time.time() * 1000), "kind": "pong"}
-                                ),
-                            )
-                            continue
-                        if kind == "speak":
-                            state.speaks.append(pl.get("text", ""))
-                        elif kind == "play_url":
-                            state.play_urls.append(pl.get("url", ""))
-                        elif kind == "send_wol":
-                            state.wols.append(pl)
-                        ack = {
-                            "msg_id": f"ack-{msg_id}",
-                            "ts_ms": int(time.time() * 1000),
-                            "kind": "command_ack",
-                            "payload": {"reply_to": msg_id, "ok": True, "error": None},
-                        }
-                        await send_text_frame(writer, json.dumps(ack))
-            finally:
-                pump_task.cancel()
-        except Exception:
-            pass
-        finally:
-            writer.close()
-
-    return await asyncio.start_server(handle_client, "0.0.0.0", state.ws_port)
+from mock_agent import MockAgentState, stage_skills
 
 
 async def run_outbound_webhook_receiver(port: int, received: list):
@@ -245,10 +75,10 @@ async def run_outbound_webhook_receiver(port: int, received: list):
             body = parts[1].decode("utf-8", errors="ignore") if len(parts) > 1 else "{}"
             data = json.loads(body) if body.strip() else {}
             received.append(data)
-            resp_body = json.dumps({"reply": f"已转发指令: {data.get('text', '')}"}).encode("utf-8")
+            resp_body = f"已转发指令: {data.get('text', '')}".encode("utf-8")
             resp = (
                 "HTTP/1.1 200 OK\r\n"
-                "Content-Type: application/json\r\n"
+                "Content-Type: text/plain\r\n"
                 f"Content-Length: {len(resp_body)}\r\n"
                 "Connection: close\r\n\r\n"
             ).encode("utf-8") + resp_body
@@ -278,43 +108,32 @@ async def run_wol_udp_listener(port: int, packets: list, stop_event: asyncio.Eve
 
 
 async def main():
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parents[2]
     server_bin = repo_root / "target" / "debug" / "xa-server"
-    wol_bin = repo_root / "target" / "debug" / "xa-skill-wol"
-    webhook_bin = repo_root / "target" / "debug" / "xa-skill-webhook"
-
-    for b in (server_bin, wol_bin, webhook_bin):
-        if not b.is_file():
-            print(f"ERROR: missing binary {b}. Run `cargo build --workspace` first.", file=sys.stderr)
-            return 1
-
     server_port = free_port()
-    agent_ws_port = free_port()
-    discover_port = free_port(socket.SOCK_DGRAM)
     wol_listen_port = free_port(socket.SOCK_DGRAM)
     outbound_wh_port = free_port()
 
     tmp_data = Path(tempfile.mkdtemp(prefix="xa-phase2-e2e-"))
     stop_event = asyncio.Event()
-    agent_state = MockAgentState("lx06-e2e-test", agent_ws_port)
+    agent_state = MockAgentState("lx06-e2e-test")
     wol_packets = []
     outbound_received = []
 
-    ws_server = await run_minimal_ws_server(agent_state)
     outbound_server = await run_outbound_webhook_receiver(outbound_wh_port, outbound_received)
-    udp_task = asyncio.create_task(run_udp_discovery_responder(discover_port, agent_state, stop_event))
     wol_task = asyncio.create_task(run_wol_udp_listener(wol_listen_port, wol_packets, stop_event))
 
+    agent_task = None
+    stage_skills(tmp_data, "wol", "webhook")
     proc = subprocess.Popen(
         [
             str(server_bin),
             "--bind", f"127.0.0.1:{server_port}",
             "--data-dir", str(tmp_data),
-            "--skills-dir", str(repo_root / "packages" / "xa-server" / "xa-skill"),
-            "--discover-port", str(discover_port),
+            "--skills-dir", str(tmp_data / "skills"),
         ],
         cwd=str(repo_root),
-        stdout=subprocess.PIPE,
+        stdout=None,
         stderr=subprocess.STDOUT,
         text=True,
     )
@@ -342,46 +161,18 @@ async def main():
         assert skills_ready, "Skills wol and webhook did not reach running state"
         print("      OK: wol and webhook skills are running.")
 
-        # 2. Verify auto-discovery & connection of LX06
-        print("[2/6] Verifying LAN UDP auto-discovery and connection to mock LX06...")
-        try:
-            await asyncio.wait_for(agent_state.connected.wait(), timeout=3.0)
-        except asyncio.TimeoutError:
-            # On macOS loopback-only environments, 255.255.255.255 broadcast may not loop back;
-            # trigger scan with unicast hint 127.0.0.1 and bind.
-            st, scan_res = await ahttp_json(
-                "POST",
-                f"{base}/api/v1/devices/scan",
-                {"timeout_ms": 1000, "unicast_hints": ["127.0.0.1"]},
-            )
-            assert st == 200 and len(scan_res.get("devices", [])) >= 1, f"UDP discovery failed: {scan_res}"
-            dev = scan_res["devices"][0]
-            st, _ = await ahttp_json(
-                "POST",
-                f"{base}/api/v1/devices",
-                {
-                    "device_id": dev["device"]["device_id"],
-                    "name": dev["device"]["hostname"],
-                    "mode": "enhanced_lan",
-                    "host": dev["ip"],
-                    "ws_port": dev["device"]["ws_port"],
-                    "model": dev["device"]["model"],
-                },
-            )
-            assert st == 201
-            await asyncio.wait_for(agent_state.connected.wait(), timeout=5.0)
-
+        agent_task = asyncio.create_task(agent_state.connect(server_port))
+        await asyncio.wait_for(agent_state.connected.wait(), timeout=5.0)
         await asyncio.sleep(0.2)
         st, devs = await ahttp_json("GET", f"{base}/api/v1/devices")
         assert st == 200 and any(d["device_id"] == "lx06-e2e-test" and d["online"] for d in devs), f"Devices: {devs}"
-        print("      OK: LX06 discovered and online.")
+        print("      OK: LX06 connected and online.")
 
         # 3. Configure Webhook skill & test inbound token, normal speak, DND skip, and force: true bypass
-        print("[3/6] Testing inbound Webhook (token auth, normal speak, DND skip, force bypass)...")
+        print("[3/6] Testing HTTP push (token auth, normal speak, DND skip, force bypass)...")
         wh_cfg = {
-            "inbound_token": "phase2-secret-token",
-            "default_device_id": "lx06-e2e-test",
-            "outbound_rules": [
+
+            "rules": [
                 {
                     "id": "rule-weather",
                     "name": "天气转发",
@@ -394,14 +185,17 @@ async def main():
         st, _ = await ahttp_json("PUT", f"{base}/api/v1/skills/webhook/config", wh_cfg)
         assert st == 200
 
+        st, _ = await ahttp_json("PUT", f"{base}/api/v1/system/http-api",
+                                 {"enabled": True, "token": "phase2-secret-token", "default_device_id": "lx06-e2e-test"})
+        assert st == 200
         # 3a. Missing token -> 401
-        st, _ = await ahttp_json("POST", f"{base}/skills/webhook/api/push", {"text": "未鉴权消息"})
+        st, _ = await ahttp_json("POST", f"{base}/api/v1/push", {"text": "未鉴权消息"})
         assert st == 401, f"Expected 401 without token, got {st}"
 
         # 3b. Non-DND normal speak -> accepted == True
         st, res = await ahttp_json(
             "POST",
-            f"{base}/skills/webhook/api/push",
+            f"{base}/api/v1/push",
             {"text": "非静音时段播报成功"},
             headers={"Authorization": "Bearer phase2-secret-token"},
         )
@@ -422,7 +216,7 @@ async def main():
         assert st == 200
         st, res = await ahttp_json(
             "POST",
-            f"{base}/skills/webhook/api/push",
+            f"{base}/api/v1/push",
             {"text": "这条应该被静音跳过"},
             headers={"Authorization": "Bearer phase2-secret-token"},
         )
@@ -432,13 +226,13 @@ async def main():
         # 3d. force: true during DND -> breaks through DND!
         st, res = await ahttp_json(
             "POST",
-            f"{base}/skills/webhook/api/push",
+            f"{base}/api/v1/push",
             {"text": "紧急告警突破静音", "force": True},
             headers={"Authorization": "Bearer phase2-secret-token"},
         )
         assert st == 200 and res.get("accepted") is True, f"Expected force bypass: {res}"
         assert "紧急告警突破静音" in agent_state.speaks
-        print("      OK: Inbound Webhook auth, normal speak, DND skip, and force bypass verified.")
+        print("      OK: HTTP push auth, normal speak, DND skip, and force bypass verified.")
 
         # 4. Configure WoL skill & send VoiceCommand -> verify 102-byte WoL packet + TTS reply
         print("[4/6] Testing VoiceCommand -> xa-skill-wol -> 102-byte WoL magic packet + TTS reply...")
@@ -482,6 +276,22 @@ async def main():
         assert "已向台式机发送唤醒信号" in agent_state.speaks, f"Missing WoL TTS reply: {agent_state.speaks}"
         print("      OK: 102-byte WoL magic packet received and TTS feedback spoken (even during DND).")
 
+        # Speaker forwarding carries only a datagram. The mock never transmits it.
+        assert not agent_state.datagrams
+        wol_cfg["hosts"][0]["broadcast"] = "192.168.1.255"
+        st, _ = await ahttp_json("PUT", f"{base}/api/v1/skills/wol/config", wol_cfg)
+        assert st == 200
+        wake_url = f"{base}/skills/wol/api/wake/desktop"
+        st, res = await ahttp_json("POST", wake_url, {"via_device_id": agent_state.device_id})
+        assert st == 200, (st, res)
+        assert agent_state.datagrams == [{
+            "address": "192.168.1.255", "port": wol_listen_port, "payload": list(expected_pkt)
+        }]
+        st, _ = await ahttp_json("POST", wake_url, {"via_device_id": "missing-speaker"})
+        assert st == 502
+        assert len(agent_state.datagrams) == 1
+        print("      OK: The skill built identical bytes for local and speaker delivery.")
+
         # 5. Outbound Webhook voice forwarding
         print("[5/6] Testing VoiceCommand -> xa-skill-webhook outbound forwarding...")
         await agent_state.ws_send_queue.put(
@@ -509,28 +319,15 @@ async def main():
         st, res = await ahttp_json("POST", f"{base}/api/v1/skills/webhook/disable")
         assert st == 200 and res.get("status") == "stopped", f"Disable failed: {st} {res}"
 
-        # Disabled skill proxy returns 503
-        st, _ = await ahttp_json(
-            "POST",
-            f"{base}/skills/webhook/api/push",
-            {"text": "禁用期间", "force": True},
-            headers={"Authorization": "Bearer phase2-secret-token"},
-        )
+        st, _ = await ahttp_json("GET", f"{base}/skills/webhook/api/status")
         assert st == 503, f"Expected 503 while disabled, got {st}"
 
         # Re-enable skill
         st, res = await ahttp_json("POST", f"{base}/api/v1/skills/webhook/enable")
         assert st == 200 and res.get("status") == "running", f"Enable failed: {st} {res}"
 
-        # Immediately functional again
-        st, res = await ahttp_json(
-            "POST",
-            f"{base}/skills/webhook/api/push",
-            {"text": "热重启恢复播报", "force": True},
-            headers={"Authorization": "Bearer phase2-secret-token"},
-        )
-        assert st == 200 and res.get("accepted") is True, f"Push after re-enable failed: {st} {res}"
-        assert "热重启恢复播报" in agent_state.speaks
+        st, _ = await ahttp_json("GET", f"{base}/skills/webhook/api/status")
+        assert st == 200
         assert proc.poll() is None and proc.pid == server_pid_before
         print("      OK: Hot disable -> 503 -> hot enable -> 200 verified with same xa-server PID.")
 
@@ -547,9 +344,9 @@ async def main():
             out = proc.stdout.read() if proc.stdout else ""
             if out:
                 print("--- xa-server log ---\n" + out)
-        ws_server.close()
+        if agent_task:
+            agent_task.cancel()
         outbound_server.close()
-        udp_task.cancel()
         wol_task.cancel()
         shutil.rmtree(tmp_data, ignore_errors=True)
 

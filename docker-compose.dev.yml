@@ -1,0 +1,25 @@
+name: xa-buddy-dev
+services:
+  xa-server:
+    image: xa-buddy:dev-runtime
+    build:
+      context: .
+      target: runtime-base
+    ports:
+      - "37890:37890"
+    volumes:
+      - ./target/docker-dev:/app:ro
+      - ./data:/app/data
+      - ./packages/xa-web/dist:/app/web:ro
+      - ./packages/xa-server/xa-skill/xa-skill-echo/ui:/app/skills/xa-skill-echo/ui:ro
+      - ./packages/xa-server/xa-skill/xa-skill-schedule/ui:/app/skills/xa-skill-schedule/ui:ro
+      - ./packages/xa-server/xa-skill/xa-skill-webhook/ui:/app/skills/xa-skill-webhook/ui:ro
+    environment:
+      - TZ=Asia/Shanghai
+      - RUST_LOG=${RUST_LOG:-info,xa_server=debug}
+      - XA_WEB_DIR=/app/web
+      - XA_AUDIO_BASE_URL
+networks:
+  default:
+    name: ${XA_DEV_NETWORK:-xa-buddy-dev_default}
+    external: ${XA_DEV_EXTERNAL_NETWORK:-false}

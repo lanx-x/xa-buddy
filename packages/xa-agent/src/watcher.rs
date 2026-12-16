@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, trace, warn};
-use xa_protocol::AgentMessage;
+use xa_agent_protocol::AgentMessage;
 
 use crate::hook_bridge::SharedDialogDedup;
 use crate::suppress::{DialogSuppressor, LocalTriggerMatcher};

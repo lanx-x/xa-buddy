@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
-use xa_protocol::AgentMessage;
+use xa_agent_protocol::AgentMessage;
 
 #[cfg(target_os = "linux")]
 pub const HOOK_RUNTIME_DIR: &str = "/tmp/xa-agent";
@@ -347,8 +347,8 @@ impl AivsHookBridge {
                                         }) => {
                                             active.store(true, Ordering::Relaxed);
                                             let parsed_phase = match phase.as_str() {
-                                                "started" => Some(xa_protocol::DialogPhase::Started),
-                                                "finished" => Some(xa_protocol::DialogPhase::Finished),
+                                                "started" => Some(xa_agent_protocol::DialogPhase::Started),
+                                                "finished" => Some(xa_agent_protocol::DialogPhase::Finished),
                                                 _ => None,
                                             };
                                             if let Some(p) = parsed_phase {
@@ -524,9 +524,9 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
 
     // 3. Stage embedded .so into /tmp/xa-agent/xa-aivs-hook.so (RAM tmpfs)
     std::fs::create_dir_all(HOOK_RUNTIME_DIR)?;
-    let desired_sha = xa_protocol::sha256_hex(so_bytes);
+    let desired_sha = xa_agent_protocol::sha256_hex(so_bytes);
     let existing_matches = std::fs::read(HOOK_SO_PATH)
-        .map(|b| xa_protocol::sha256_hex(&b) == desired_sha)
+        .map(|b| xa_agent_protocol::sha256_hex(&b) == desired_sha)
         .unwrap_or(false);
 
     if !existing_matches {

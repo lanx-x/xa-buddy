@@ -18,6 +18,10 @@ RUN rustup target add \
 FROM zigbuild-base AS agent-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY sdk sdk
+COPY packages/xa-speaker-types packages/xa-speaker-types
+COPY packages/xa-agent-protocol packages/xa-agent-protocol
+COPY packages/xa-backend packages/xa-backend
 COPY packages/xa-agent packages/xa-agent
 COPY packages/xa-server packages/xa-server
 RUN cargo zigbuild --release --locked -p xa-agent \
@@ -29,6 +33,10 @@ FROM zigbuild-base AS rust-builder
 ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY sdk sdk
+COPY packages/xa-speaker-types packages/xa-speaker-types
+COPY packages/xa-agent-protocol packages/xa-agent-protocol
+COPY packages/xa-backend packages/xa-backend
 COPY packages/xa-agent packages/xa-agent
 COPY packages/xa-server packages/xa-server
 COPY --from=web-builder /src/packages/xa-web/dist packages/xa-web/dist
@@ -47,9 +55,24 @@ RUN set -eux; \
     cp "/src/target/${RUST_TARGET}/release/xa-skills-builtin" /out/xa-skills-builtin
 
 # Stage 5: Official uv Alpine runtime image (bundled with Python 3.12 + uv for script skills)
-FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime
+FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime-base
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
+
+ENV XA_DATA_DIR=/app/data \
+    XA_SKILLS_DIR=/app/skills \
+    XA_CUSTOM_SKILLS_DIR=/app/data/custom-skills \
+    UV_CACHE_DIR=/app/data/.cache/uv \
+    RUST_LOG=info
+
+EXPOSE 37890
+VOLUME ["/app/data"]
+
+ENTRYPOINT ["/app/xa-server"]
+CMD ["--bind", "0.0.0.0:37890"]
+
+# Production bundles the same files mounted by the development container.
+FROM runtime-base AS runtime
 
 COPY --from=rust-builder /out/xa-server /app/xa-server
 
@@ -72,15 +95,3 @@ RUN for sk in echo schedule webhook; do \
       mkdir -p "/app/skills/xa-skill-${sk}/bin"; \
       ln -s /app/xa-skills-builtin "/app/skills/xa-skill-${sk}/bin/xa-skill-${sk}"; \
     done
-
-ENV XA_DATA_DIR=/app/data \
-    XA_SKILLS_DIR=/app/skills \
-    XA_CUSTOM_SKILLS_DIR=/app/data/custom-skills \
-    UV_CACHE_DIR=/app/data/.cache/uv \
-    RUST_LOG=info
-
-EXPOSE 37890
-VOLUME ["/app/data", "/app/data/custom-skills"]
-
-ENTRYPOINT ["/app/xa-server"]
-CMD ["--bind", "0.0.0.0:37890"]

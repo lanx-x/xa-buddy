@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
-use xa_protocol::skill::{
+use xa_skill_sdk::{
     CoreSpeakRequest, CronInvokeRequest, VoiceInvokeRequest, VoiceInvokeResponse, priority,
 };
 use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};

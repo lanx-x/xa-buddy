@@ -12,6 +12,9 @@ export interface InputProviderDesc {
 export interface SpeakerCapabilities {
   inputs: InputProviderDesc[]
   outputs: OutputCapability[]
+  reopen_mic: boolean
+  capture_all: boolean
+  send_udp: boolean
 }
 
 export interface ActiveMediaSummary {
@@ -26,12 +29,13 @@ export interface DeviceSummary {
   name: string
   model: string
   online: boolean
-  mode: 'enhanced_lan' | 'enhanced_reverse' | 'cloud'
+  mode: 'agent' | 'cloud'
   playback_status: 'playing' | 'paused' | 'idle'
   volume?: number | null
-  capabilities: string[]
-  host?: string | null
-  ws_port?: number | null
+  connection: 'online' | 'offline' | 'unknown'
+  agent_connected: boolean
+  activity?: string | null
+  turn_id?: number
   hostname?: string | null
   agent_version?: string | null
   firmware_version?: string | null
@@ -43,8 +47,7 @@ export interface DeviceSummary {
   input_provider_id?: string | null
   input_provider_active?: string | null
   input_provider_detail?: string | null
-  has_lan?: boolean
-  has_reverse?: boolean
+  has_agent?: boolean
   has_cloud?: boolean
   hidden?: boolean
   active_media?: ActiveMediaSummary | null
@@ -66,18 +69,6 @@ export interface QrStartResponse {
   qr_url: string
   login_url: string
   timeout_sec: number
-}
-
-export interface DiscoveredDevice {
-  ip: string
-  device: {
-    device_id: string
-    model: string
-    hostname: string
-    ws_port: number
-    agent_version: string
-    capabilities: string[]
-  }
 }
 
 export interface SkillSummary {

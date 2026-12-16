@@ -1,9 +1,15 @@
-.PHONY: help dev dev-stop web build build-voice build-agent build-docker push-docker test test-rust test-web test-voice docker-up docker-down clean
+.PHONY: help dev dev-web dev-agent dev-logs dev-shell dev-native dev-native-stop dev-runtime dev-stop web build build-voice build-agent build-docker push-docker test test-rust test-web test-voice docker-up docker-down clean
 
 help:
 	@echo "xa-buddy common commands (delegates to ./scripts/xa.sh):"
-	@echo "  make dev          - Rebuild (web + workspace + xa-agent) & restart local dev server"
-	@echo "  make dev-stop     - Stop local dev server"
+	@echo "  make dev          - Incremental Linux build and start Docker on :37890"
+	@echo "  make dev-stop     - Stop development container"
+	@echo "  make dev-web      - Refresh the mounted Web UI"
+	@echo "  make dev-agent    - Build and publish the speaker binary (default aarch64)"
+	@echo "  make dev-runtime  - Refresh the shared Alpine runtime image"
+	@echo "  make dev-logs     - Follow container logs"
+	@echo "  make dev-shell    - Open a shell in the development container"
+	@echo "  make dev-native   - Run on the host instead (stop with dev-native-stop)"
 	@echo "  make web          - Type-check and build frontend (packages/xa-web/dist)"
 	@echo "  make build        - Build all (frontend + release Rust + xa-voice + xa-agent + Docker images)"
 	@echo "  make build-voice  - Set up xa-voice Python venv, deps, compile check, and models"
@@ -15,9 +21,15 @@ help:
 	@echo "  make docker-down  - Stop docker compose stack"
 
 dev:
+	./scripts/xa.sh docker-dev start
+
+dev-stop dev-web dev-agent dev-logs dev-shell dev-runtime:
+	./scripts/xa.sh docker-dev $(@:dev-%=%)
+
+dev-native:
 	./scripts/xa.sh dev restart --build && ./scripts/xa.sh dev logs
 
-dev-stop:
+dev-native-stop:
 	./scripts/xa.sh dev stop
 
 web:

@@ -1,63 +1,71 @@
-# xa-buddy 系统架构设计（ARCHITECTURE）
+# xa-buddy 架构
 
-## 1. 总体架构原则
+控制台中的一台音箱对应一个 `SpeakerConfig`。同一台音箱可以同时关联音箱助手和小米账号，当前只有一种接入方式负责语音和播放。切换接入方式保留音箱身份，清理上一条连接的对话和播放任务。
 
-- **微内核 + 进程级插件隔离**：`xa-server` 仅负责硬件驱动抽象、设备接入与状态管理、音频播报仲裁（DND/优先级队列）、Skill 生命周期与日志托管、以及 Web 控制台内嵌托管；所有业务能力以独立子进程 Skill 形态热插拔运行，消除 ABI 风险并实现故障隔离。
-- **双接入通道并存**：
-  - **增强模式（`xa-agent`）**：静态编译的 Rust 常驻程序运行在开启 SSH 的小爱音箱（如 LX06）上，支持**反向 WebSocket 回连**（兼容 Docker / 跨网段 / 域名）及局域网直连，内置 `LD_PRELOAD` 进程劫持（`xa-aivs-hook.so`）、原厂 AEC 音频上行（`xa-pns-hook.so`）与 `aplay` 低延迟 PCM 流播放。
-  - **云端模式（`XiaomiCloudDriver`）**：免 SSH 扫码绑定一个或多个小米账号，通过小米云端 MiNA / MIoT 接口控制原厂音箱，并与增强模式同 SN 自动合并。
-- **前后端单二进制交付**：`packages/xa-web/`（React + TypeScript + Tailwind CSS + Vite）构建后通过 `rust-embed` 静态内嵌进 `xa-server`，零外部 Nginx 依赖。
+## 代码与用户界面
 
----
+| 控制台用语 | 实现 | 职责 |
+| --- | --- | --- |
+| 音箱管理 | `xa-server/src/devices.rs` 中的 `SpeakerRegistry` | 发现、关联、切换和移除音箱 |
+| 接入方式 | `SpeakerConfig.mode` 和 `BackendBinding` | 分别记录当前选择和可用的关联信息 |
+| 音箱助手 | `AgentProvider`、`AgentBackend`、`xa-agent` | 音箱主动连接服务端，执行本机操作 |
+| 小米云端 | `XiaomiCloudProvider`、`XiaomiCloudBackend` | 通过小米账号获取语音和控制音箱 |
+| 语音输入 | `SpeakerCapabilities.inputs` | 描述可用的文字或原始音频来源 |
+| 局域网发包 | `SpeakerCapabilities.send_udp` | 音箱发送技能构造的 UDP 数据报。唤醒电脑等业务由技能实现 |
+| 勿扰模式 | `SpeakerRuntime` 和 `DndPolicy` | 控制主动播报，语音回复和强制播报可通过 |
 
-## 2. 仓库目录结构
+助手是否连接、当前接入方式是否在线、音箱是否正在播放是三个独立状态。使用小米云端时，助手可以保持连接并显示「待机中」。云端缺少在线信息时显示未知。账号凭据和助手密钥不进入公开的音箱摘要。
+
+## 请求如何执行
 
 ```text
-xa-buddy/
-├── Cargo.toml                  # Rust Workspace 根配置
-├── Makefile                    # 常用开发 / 构建 / 测试 / Docker 快捷命令
-├── Dockerfile                  # 多阶段构建（Alpine 最小运行镜像，内置 python3 + uv）
-├── docker-compose.yml          # 本地源码构建编排（xa-server + 可选 xa-voice）
-├── deploy/
-│   └── docker-compose.yml      # GHCR 预构建镜像编排（免 clone 直接 wget 部署）
-├── packages/
-│   ├── xa-agent/               # 音箱端常驻程序（静态 musl，内嵌 aivs/pns hook）
-│   ├── xa-server/              # 微内核服务端（tokio + axum + rust-embed）
-│   │   ├── xa-protocol/        # 共享协议（WS 控制帧、Binary PCM 帧、UDP 发现、Skill 契约）
-│   │   ├── xa-driver/          # SpeakerDriver 统一抽象（EnhancedDriver + XiaomiCloudDriver）
-│   │   ├── xa-skill-sdk/       # Rust Skill 开发 SDK
-│   │   └── xa-skill/           # 官方内置 5 个独立 Skill + xa-skills-builtin 多入口分发
-│   │       ├── xa-skill-llm/
-│   │       ├── xa-skill-music/
-│   │       ├── xa-skill-schedule/
-│   │       ├── xa-skill-webhook/
-│   │       ├── xa-skill-wol/
-│   │       └── xa-skills-builtin/
-│   ├── xa-web/                 # Web 控制台（React + TS + Tailwind CSS，支持浅色/暗色/跟随系统）
-│   └── xa-voice/               # 可选独立语音引擎（openWakeWord / Sherpa-ONNX KWS + VAD + ASR）
-├── scripts/
-│   └── xa.sh                   # 统一脚本（dev 开发服务 / build 全量构建 / push-docker 推送镜像）
-├── tests/integration/          # 集成测试脚本
-└── docs/                       # 架构、协议与 TODO 文档
+音箱助手 ── WebSocket ── AgentBackend ───────┐
+小米账号 ── MiNA ─────── XiaomiCloudBackend ─┤
+                                           │
+                                  SpeakerRegistry
+                                           │
+控制台、技能 HTTP 请求 ────────── SpeakerRuntime
+                                           │ 按 device_id 查找
+                                    SpeakerActor
+                              ┌────────────┴──────────┐
+                          Conversation       PlaybackCoordinator
 ```
 
----
+- `packages/xa-server/src/speaker/actor.rs` 为每台音箱创建独立的 Tokio 任务。语音轮次、音频操作和有序事件分别推进。技能请求处理中仍能接收播放结束、停止和新的语音指令。对话优先于主动播报，同级请求按先后处理。控制台通过快照读取状态。
+- `speaker/conversation.rs` 保存当前技能、会话代次和超时期限。追问优先交给该技能，停止、断连或超时使旧会话失效。
+- `playback.rs` 管理每台音箱的前台对话、播报、PCM 流和后台媒体。媒体会话标识归属技能，播放编号区分每一次播放。用户手动暂停的音乐不会自动恢复。技能收到恢复通知后可再次请求播放，因此服务端在独立任务中发送媒体回调，避免占着播放队列等待技能。
+- 云端设备可能漏报结束事件。已知时长的音乐可以用曲目时长加两秒作为兜底。对话音频无需提供时长，超时也不会触发开麦。
 
-## 3. 核心子系统
+## 两轮音频对话
 
-### 3.1 音箱端（`xa-agent`）
-- **三种输入方案（可热切换）**：
-  1. `xiaomi_aivs_hook`：内嵌 `xa-aivs-hook.so`（`LD_PRELOAD` 注入 `mico_aivs_lab`），在 JSON 解析层同步匹配触发词并丢弃官方响应，零漏音。
-  2. `xiaomi_log_poll`：轮询 `/tmp/mico_aivs_lab/instruction.log` 配合 ALSA 静音与软打断。
-  3. `xiaomi_aec_uplink`：内嵌 `xa-pns-hook.so` 捕获 `mipns-xiaomi` 的 16kHz 纯净 AEC 音频流上行至 `xa-voice` 独立识别。
-- **反向 WebSocket 连接**：
-  - 安装脚本默认配置 `[[remote_servers]]` 反向 WebSocket 回连至 `xa-server`（`/api/v1/agent/ws`），兼容 Docker bridge 与跨公网部署。
-- **播放状态与断点保护**：通过 `ubus call mediaplayer player_get_play_status` 监测曲目进度，抑制唤醒/TTS 导致的误报 `PlaybackFinished`，并在播放器从 `0:00` 重启时自动 `seek_position` 恢复断点。
+1. 技能返回 `reply_audio` 和 `continue_session: true`。服务端在发出播放命令前登记播放编号。默认由 `audio_proxy.rs` 创建临时中转地址，音箱可以直接访问来源时技能可指定 `direct: true`。
+2. 音箱接受播放命令或下载完音频时，服务端继续等待。收到本次播放的结束事件后，撤销中转地址，重新计算追问期限。音箱支持开麦且未静音时，服务端再请求开麦。小米云端需要用户再次唤醒。
+3. 第二轮请求带有 `in_session: true`。技能返回第二段音频并省略连续对话标志。播放结束后释放前台，按策略恢复音乐。
+4. 中转令牌只对应一个固定来源。容器或多网卡部署时，设置 `XA_AUDIO_BASE_URL` 为音箱实际可访问的服务端地址。令牌可重复读取，按敏感信息处理，避免记录完整 URL。只安装可信技能，服务端可以访问技能提供的内网来源。
 
-### 3.2 微内核服务端（`xa-server`）
-- **音频仲裁器（`AudioArbiter`）**：统一调度 `speak`、`play_url` 与实时 PCM 流；支持全局静音时段（DND）、优先级队列及音乐插播暂停/恢复。
-- **双目录 Skill 管理器（`SkillManager`）**：
-  - 同时扫描内置 `skills_dir` 与自定义/挂载目录 `custom_skills_dir`（默认 `data/custom-skills`，支持 `--custom-skills-dir` / `XA_CUSTOM_SKILLS_DIR`），同 ID 自定义优先；`.zip` 热安装解压至 `custom_skills_dir`。
-  - 支持动态触发词上报（`PUT /internal/v1/triggers` 与 `/health` 携带），实时同步至音箱端劫持规则与语音引擎热词。
-  - 管道捕获每个技能子进程的 `stdout` / `stderr` 与生命周期事件至 500 行环形缓冲（同时透传到 `tracing`），提供 Web 实时日志终端与一键热重启。
-- **多小米账号云端管理（`XiaomiCloudManager`）**：支持扫码绑定、独立同步与独立解绑多个小米账号。
+## Webhook 音频中转
+
+音箱只从 xa-server 的 `/audio/reply/{token}` 取音频。Webhook 直接收到音频时，通过 SDK 的本地 `/audio/{token}` 提供这次响应，用 `reply_audio` 交给服务端管理对话。这个本地接口不挂在技能面板的 `/api` 下。
+
+Webhook 将 JSON 单动作和组合动作统一转换为技能响应的 `actions`。服务端逐项提交给对应音箱，每段 `audio` 单独登记播放编号和中转地址，收到匹配的播放结束事件后才继续。普通 URL 由服务端拉取，带鉴权头的 URL 由技能取流后交给服务端转发。音箱可达的地址统一由 `XA_AUDIO_BASE_URL` 配置。
+
+## 扩展接入方式
+
+`packages/xa-speaker-types` 定义输入、输出和播放状态。`packages/xa-backend` 提供 `SpeakerBackend` 与 `BackendEvent`。`packages/xa-agent-protocol` 负责助手通信；音箱端的 `SpeakerPlatform` 只处理本机硬件和系统差异。
+
+以未来某个厂商开放云端语音接口为例，先实现账号授权和设备关联，再增加对应的 `BackendBinding`、`BackendKind` 和 `BackendProvider`，在 `BackendRegistry::builtin` 注册。将厂商事件转换为统一事件，声明实际支持的能力。补充授权界面、接入方式文案、Demo 数据和切换测试。当前注册表随服务端编译，需要修改代码并重新构建。云端接入无需在音箱上实现新平台。
+
+## 技能和部署
+
+内置技能为固定回复、日程和出站 Webhook。音乐、电台等扩展独立发布。技能在子进程中通过 HTTP 通信。Rust 技能可使用 `sdk/rust/xa-skill-sdk`，协议类型位于 `sdk/rust/xa-skill-protocol`，其他语言可直接实现 [技能协议](SKILL_DEV_GUIDE.md)。控制台由 `packages/xa-web` 构建后嵌入服务端。
+
+本次配置不兼容旧版本。备份旧数据，使用新目录重新绑定账号和音箱，重新生成助手配置。助手只使用一个 [server] 配置段，详见 [通信协议](PROTOCOL.md)。
+
+## 本地验证
+
+先构建正式前端，再运行 `cargo build --workspace` 和 `cargo test --workspace`。使用 Python 3.11 及以上版本并安装 websockets 14 或更高版本。
+
+- `python tests/integration/webhook_audio.py` 验证 GET、POST、一次性流、普通与带鉴权的播放动作、中转地址回收、组合动作顺序、过期事件和整组校验。
+- `python tests/integration/dialog_audio.py` 在临时目录启动真实服务端、独立测试技能和模拟音箱。
+- 编译同级目录 xa-buddy-skills 的工作区后，可运行 `tests/integration/integration-test-phase2.py` 与 `integration-test-phase3.py`，验证 Webhook、局域网唤醒、模拟音乐库和日程播报。
+- 模拟音箱只验证通信与状态流转。实际播放结束上报、麦克风和云端在线状态仍需真机验证。

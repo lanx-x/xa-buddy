@@ -7,24 +7,21 @@ use async_trait::async_trait;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket as AxumWebSocket};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio_tungstenite::tungstenite::Message as TungMsg;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tracing::{debug, info, warn};
-use xa_protocol::skill::DriverMode;
-use xa_protocol::{
-    AgentMessage, DeviceInfo, Envelope, InterruptMode, PlaybackAction, PlaybackStatus, RoutingMeta,
-    ServerMessage, now_ms,
+use tracing::{debug, warn};
+use xa_agent_protocol::{
+    now_ms, AgentMessage, DeviceInfo, Envelope, InterruptMode, PlaybackAction, PlaybackStatus,
+    RoutingMeta, ServerMessage,
 };
+use xa_speaker_types::BackendKind;
 
 use crate::{
-    DriverError, DriverEvent, DriverResult, OutboundFrame, PcmStreamHandle, PcmStreamParams,
-    PlayUrlCmd, SpeakCmd, SpeakerDriver,
+    BackendError, BackendEvent, BackendResult, OutboundFrame, PcmStreamHandle, PcmStreamParams,
+    PlayUrlCmd, SpeakCmd, SpeakerBackend,
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const SPEAK_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const OUTBOUND_QUEUE_CAP: usize = 128;
@@ -32,45 +29,33 @@ const OUTBOUND_QUEUE_CAP: usize = 128;
 static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(1000);
 static NEXT_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone)]
-pub struct EnhancedConfig {
-    pub device_id: String,
-    pub server_id: String,
-    pub host: Option<String>,
-    pub ws_port: u16,
-    pub secret: Option<String>,
-    pub mode: DriverMode,
-    pub reconnect_initial_ms: u64,
-    pub reconnect_max_ms: u64,
-}
-
 #[derive(Clone)]
 struct ActiveSession {
     gen: u64,
     out_tx: mpsc::Sender<OutboundFrame>,
     cancel_tx: watch::Sender<bool>,
-    pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<DriverResult<()>>>>>,
+    pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>,
 }
 
-struct DriverShared {
+struct AgentShared {
     device_id: String,
-    server_id: String,
-    mode: DriverMode,
+
+    mode: BackendKind,
     online: AtomicBool,
     shut_down: AtomicBool,
     device_info: RwLock<Option<DeviceInfo>>,
     playback_status: RwLock<PlaybackStatus>,
     volume: RwLock<Option<u8>>,
     session: Mutex<Option<ActiveSession>>,
-    event_tx: broadcast::Sender<DriverEvent>,
+    event_tx: broadcast::Sender<BackendEvent>,
 }
 
-impl DriverShared {
-    fn current_session(&self) -> DriverResult<ActiveSession> {
+impl AgentShared {
+    fn current_session(&self) -> BackendResult<ActiveSession> {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .clone()
-            .ok_or_else(|| DriverError::Offline(self.device_id.clone()))
+            .ok_or_else(|| BackendError::Offline(self.device_id.clone()))
     }
 
     fn install_session(
@@ -91,14 +76,14 @@ impl DriverShared {
                 return None;
             }
             let old = guard.replace(new_sess.clone());
-            self.online.store(true, Ordering::Release);
+            self.online.store(false, Ordering::Release);
             old
         };
         if let Some(old) = prev {
             let _ = old.cancel_tx.send(true);
             let mut pending = old.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
             for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(DriverError::Offline(self.device_id.clone())));
+                let _ = tx.send(Err(BackendError::Offline(self.device_id.clone())));
             }
         }
         Some(new_sess)
@@ -118,9 +103,9 @@ impl DriverShared {
         if let Some(old) = cleared {
             let mut pending = old.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
             for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(DriverError::Offline(self.device_id.clone())));
+                let _ = tx.send(Err(BackendError::Offline(self.device_id.clone())));
             }
-            let _ = self.event_tx.send(DriverEvent::Disconnected {
+            let _ = self.event_tx.send(BackendEvent::Disconnected {
                 device_id: self.device_id.clone(),
             });
         }
@@ -135,7 +120,7 @@ impl DriverShared {
             let res = if ok {
                 Ok(())
             } else {
-                Err(DriverError::CommandFailed(
+                Err(BackendError::CommandFailed(
                     error.unwrap_or_else(|| "unknown agent error".into()),
                 ))
             };
@@ -148,11 +133,11 @@ impl DriverShared {
         sess: &ActiveSession,
         body: ServerMessage,
         timeout: Duration,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         let env = Envelope::new(body, now_ms());
         let msg_id = env.msg_id.clone();
         let json = serde_json::to_string(&env)
-            .map_err(|e| DriverError::Transport(format!("serialize command: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("serialize command: {e}")))?;
 
         let (ack_tx, ack_rx) = oneshot::channel();
         {
@@ -165,13 +150,13 @@ impl DriverShared {
         };
 
         if sess.out_tx.send(OutboundFrame::Text(json)).await.is_err() {
-            return Err(DriverError::Offline(self.device_id.clone()));
+            return Err(BackendError::Offline(self.device_id.clone()));
         }
 
         match tokio::time::timeout(timeout, ack_rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(DriverError::Offline(self.device_id.clone())),
-            Err(_) => Err(DriverError::Timeout(timeout.as_millis() as u64)),
+            Ok(Err(_)) => Err(BackendError::Offline(self.device_id.clone())),
+            Err(_) => Err(BackendError::Timeout(timeout.as_millis() as u64)),
         }
     }
 
@@ -179,14 +164,14 @@ impl DriverShared {
         &self,
         body: ServerMessage,
         timeout: Duration,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         let sess = self.current_session()?;
         self.send_command_on_session(&sess, body, timeout).await
     }
 }
 
 struct PendingAckGuard {
-    pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<DriverResult<()>>>>>,
+    pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>,
     msg_id: String,
 }
 
@@ -197,53 +182,18 @@ impl Drop for PendingAckGuard {
     }
 }
 
-pub struct EnhancedDriver {
-    shared: Arc<DriverShared>,
+pub struct AgentBackend {
+    shared: Arc<AgentShared>,
     shutdown_tx: watch::Sender<bool>,
 }
 
-impl EnhancedDriver {
-    /// Creates an enhanced driver in LAN outbound mode and spawns the auto-reconnecting worker.
-    pub fn spawn_lan(
-        config: EnhancedConfig,
-        event_tx: broadcast::Sender<DriverEvent>,
-    ) -> Arc<Self> {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let shared = Arc::new(DriverShared {
-            device_id: config.device_id.clone(),
-            server_id: config.server_id.clone(),
-            mode: DriverMode::EnhancedLan,
-            online: AtomicBool::new(false),
-            shut_down: AtomicBool::new(false),
-            device_info: RwLock::new(None),
-            playback_status: RwLock::new(PlaybackStatus::Idle),
-            volume: RwLock::new(None),
-            session: Mutex::new(None),
-            event_tx,
-        });
-
-        let worker_shared = shared.clone();
-        tokio::spawn(async move {
-            run_lan_reconnect_loop(config, worker_shared, shutdown_rx).await;
-        });
-
-        Arc::new(Self {
-            shared,
-            shutdown_tx,
-        })
-    }
-
-    /// Creates an enhanced driver in Reverse inbound mode (waits for `attach_reverse_socket`).
-    pub fn new_reverse(
-        device_id: String,
-        server_id: String,
-        event_tx: broadcast::Sender<DriverEvent>,
-    ) -> Arc<Self> {
+impl AgentBackend {
+    pub fn new_reverse(device_id: String, event_tx: broadcast::Sender<BackendEvent>) -> Arc<Self> {
         let (shutdown_tx, _) = watch::channel(false);
-        let shared = Arc::new(DriverShared {
+        let shared = Arc::new(AgentShared {
             device_id,
-            server_id,
-            mode: DriverMode::EnhancedReverse,
+
+            mode: BackendKind::Agent,
             online: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
             device_info: RwLock::new(None),
@@ -259,6 +209,17 @@ impl EnhancedDriver {
         })
     }
 
+    pub async fn activate(&self) -> BackendResult<()> {
+        let session = self.shared.current_session()?;
+        let result = self
+            .shared
+            .send_command_on_session(&session, ServerMessage::Activate, DEFAULT_ACK_TIMEOUT)
+            .await;
+        if result.is_err() {
+            let _ = session.cancel_tx.send(true);
+        }
+        result
+    }
     /// Attaches an upgraded Axum WebSocket from a remote `xa-agent` reverse connection.
     pub async fn run_reverse_socket(&self, socket: AxumWebSocket) {
         let (ws_tx, ws_rx) = socket.split();
@@ -284,12 +245,15 @@ impl EnhancedDriver {
 }
 
 #[async_trait]
-impl SpeakerDriver for EnhancedDriver {
+impl SpeakerBackend for AgentBackend {
+    async fn activate(&self) -> BackendResult<()> {
+        AgentBackend::activate(self).await
+    }
     fn device_id(&self) -> &str {
         &self.shared.device_id
     }
 
-    fn mode(&self) -> DriverMode {
+    fn mode(&self) -> BackendKind {
         self.shared.mode.clone()
     }
 
@@ -317,10 +281,7 @@ impl SpeakerDriver for EnhancedDriver {
         *self.shared.volume.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn speak(&self, mut cmd: SpeakCmd) -> DriverResult<()> {
-        if cmd.meta.server_id.is_none() {
-            cmd.meta.server_id = Some(self.shared.server_id.clone());
-        }
+    async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::Speak {
@@ -333,10 +294,7 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn play_url(&self, mut cmd: PlayUrlCmd) -> DriverResult<()> {
-        if cmd.meta.server_id.is_none() {
-            cmd.meta.server_id = Some(self.shared.server_id.clone());
-        }
+    async fn play_url(&self, cmd: PlayUrlCmd) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::PlayUrl {
@@ -350,18 +308,14 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn interrupt(
-        &self,
-        dialog_id: Option<String>,
-        mode: InterruptMode,
-    ) -> DriverResult<()> {
+    async fn interrupt(&self, dialog_id: Option<String>, mode: InterruptMode) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::Interrupt {
                     meta: RoutingMeta {
                         dialog_id,
-                        server_id: Some(self.shared.server_id.clone()),
-                        priority: xa_protocol::skill::priority::EMERGENCY,
+                        playback_id: None,
+                        priority: xa_speaker_types::priority::EMERGENCY,
                     },
                     mode,
                 },
@@ -370,7 +324,7 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn playback_ctrl(&self, action: PlaybackAction) -> DriverResult<()> {
+    async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::PlaybackCtrl { action }, DEFAULT_ACK_TIMEOUT)
             .await?;
@@ -384,16 +338,9 @@ impl SpeakerDriver for EnhancedDriver {
         Ok(())
     }
 
-    async fn send_wol(&self, mac: &str, broadcast: &str, port: u16) -> DriverResult<()> {
+    async fn send_udp(&self, packet: xa_speaker_types::UdpDatagram) -> BackendResult<()> {
         self.shared
-            .send_command_wait_ack(
-                ServerMessage::SendWol {
-                    mac: mac.to_string(),
-                    broadcast: broadcast.to_string(),
-                    port,
-                },
-                DEFAULT_ACK_TIMEOUT,
-            )
+            .send_command_wait_ack(ServerMessage::SendUdp(packet), DEFAULT_ACK_TIMEOUT)
             .await
     }
 
@@ -401,7 +348,7 @@ impl SpeakerDriver for EnhancedDriver {
         &self,
         keywords: Vec<String>,
         regex: Vec<String>,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::SyncVoiceTriggers { keywords, regex },
@@ -410,7 +357,7 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn dialog_claimed(&self, dialog_id: String) -> DriverResult<()> {
+    async fn dialog_claimed(&self, dialog_id: String) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::DialogClaimed { dialog_id },
@@ -419,7 +366,7 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn dialog_finished(&self, dialog_id: String, handled: bool) -> DriverResult<()> {
+    async fn dialog_finished(&self, dialog_id: String, handled: bool) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::DialogFinished { dialog_id, handled },
@@ -428,13 +375,16 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn set_voice_capture(&self, active: bool) -> DriverResult<()> {
+    async fn set_voice_capture(&self, active: bool) -> BackendResult<()> {
         self.shared
-            .send_command_wait_ack(ServerMessage::SetVoiceCapture { active }, DEFAULT_ACK_TIMEOUT)
+            .send_command_wait_ack(
+                ServerMessage::SetVoiceCapture { active },
+                DEFAULT_ACK_TIMEOUT,
+            )
             .await
     }
 
-    async fn reopen_mic(&self) -> DriverResult<()> {
+    async fn reopen_mic(&self) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::ReopenMic, DEFAULT_ACK_TIMEOUT)
             .await
@@ -444,7 +394,7 @@ impl SpeakerDriver for EnhancedDriver {
         &self,
         provider_id: String,
         params: serde_json::Value,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::SetInputProvider {
@@ -456,7 +406,7 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn set_indicator(&self, state: xa_protocol::IndicatorState) -> DriverResult<()> {
+    async fn set_indicator(&self, state: xa_agent_protocol::IndicatorState) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::SetIndicator { state }, DEFAULT_ACK_TIMEOUT)
             .await
@@ -467,7 +417,7 @@ impl SpeakerDriver for EnhancedDriver {
         url: String,
         sha256: Option<String>,
         version: Option<String>,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(
                 ServerMessage::SelfUpdate {
@@ -480,18 +430,15 @@ impl SpeakerDriver for EnhancedDriver {
             .await
     }
 
-    async fn enter_standby(&self) -> DriverResult<()> {
+    async fn enter_standby(&self) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::EnterStandby, Duration::from_secs(5))
             .await
     }
 
-    async fn open_pcm_stream(&self, mut params: PcmStreamParams) -> DriverResult<PcmStreamHandle> {
+    async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle> {
         let sess = self.shared.current_session()?;
         let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-        if params.meta.server_id.is_none() {
-            params.meta.server_id = Some(self.shared.server_id.clone());
-        }
         self.shared
             .send_command_on_session(
                 &sess,
@@ -512,7 +459,11 @@ impl SpeakerDriver for EnhancedDriver {
 
     fn shutdown(&self) {
         let prev = {
-            let mut guard = self.shared.session.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .shared
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.shared.shut_down.store(true, Ordering::Release);
             let old = guard.take();
             self.shared.online.store(false, Ordering::Release);
@@ -524,7 +475,7 @@ impl SpeakerDriver for EnhancedDriver {
             let _ = sess.cancel_tx.send(true);
             let mut pending = sess.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
             for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(DriverError::Offline(self.shared.device_id.clone())));
+                let _ = tx.send(Err(BackendError::Offline(self.shared.device_id.clone())));
             }
         }
     }
@@ -537,114 +488,8 @@ enum IncomingFrame {
     Close,
 }
 
-async fn run_lan_reconnect_loop(
-    config: EnhancedConfig,
-    shared: Arc<DriverShared>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let host = match config.host.as_deref().filter(|h| !h.is_empty()) {
-        Some(h) => h.to_string(),
-        None => {
-            warn!(device_id = %config.device_id, "LAN enhanced driver missing host; stopping worker");
-            return;
-        }
-    };
-
-    let initial_ms = config.reconnect_initial_ms.max(200);
-    let max_ms = config.reconnect_max_ms.max(initial_ms);
-    let mut backoff_ms = initial_ms;
-
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-
-        let ws_url = format!("ws://{}:{}/ws", host, config.ws_port);
-        debug!(device_id = %config.device_id, %ws_url, "dialing xa-agent");
-
-        let req_res = build_ws_request(&ws_url, config.secret.as_deref());
-        let req = match req_res {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(device_id = %config.device_id, error = %err, "invalid ws request");
-                break;
-            }
-        };
-
-        let connect_fut = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(req),
-        );
-
-        let connected = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() { break; }
-                continue;
-            }
-            res = connect_fut => res,
-        };
-
-        match connected {
-            Ok(Ok((ws_stream, _))) => {
-                info!(device_id = %config.device_id, %ws_url, "connected to xa-agent");
-                backoff_ms = initial_ms;
-                let (ws_tx, ws_rx) = ws_stream.split();
-                run_session(
-                    shared.clone(),
-                    ws_tx,
-                    ws_rx,
-                    shutdown_rx.clone(),
-                    |frame| match frame {
-                        OutboundFrame::Text(t) => TungMsg::Text(t.into()),
-                        OutboundFrame::Binary(b) => TungMsg::Binary(b.into()),
-                    },
-                    |msg| match msg {
-                        TungMsg::Text(t) => IncomingFrame::Text(t.to_string()),
-                        TungMsg::Binary(b) => IncomingFrame::Binary(b.to_vec()),
-                        TungMsg::Ping(_) | TungMsg::Pong(_) => IncomingFrame::KeepAlive,
-                        TungMsg::Close(_) => IncomingFrame::Close,
-                        _ => IncomingFrame::KeepAlive,
-                    },
-                )
-                .await;
-                info!(device_id = %config.device_id, "xa-agent session ended; will reconnect");
-            }
-            Ok(Err(err)) => {
-                debug!(device_id = %config.device_id, %ws_url, error = %err, "failed to connect to xa-agent");
-            }
-            Err(_) => {
-                debug!(device_id = %config.device_id, %ws_url, "timed out connecting to xa-agent");
-            }
-        }
-
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() { break; }
-            }
-            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-        }
-        backoff_ms = (backoff_ms * 2).min(max_ms);
-    }
-}
-
-fn build_ws_request(
-    ws_url: &str,
-    secret: Option<&str>,
-) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| format!("into_client_request: {e}"))?;
-    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-        let header_val = format!("Bearer {secret}")
-            .parse()
-            .map_err(|e| format!("invalid auth header: {e}"))?;
-        req.headers_mut().insert("authorization", header_val);
-    }
-    Ok(req)
-}
-
 async fn run_session<S, R, M, E, FEncode, FDecode>(
-    shared: Arc<DriverShared>,
+    shared: Arc<AgentShared>,
     mut ws_tx: S,
     mut ws_rx: R,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -662,7 +507,7 @@ async fn run_session<S, R, M, E, FEncode, FDecode>(
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(OUTBOUND_QUEUE_CAP);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let Some(active_session) = shared.install_session(gen, out_tx.clone(), cancel_tx) else {
-        debug!(device_id = %shared.device_id, "rejecting session install on shut-down driver");
+        debug!(device_id = %shared.device_id, "rejecting session install on shut-down backend");
         return;
     };
 
@@ -719,8 +564,8 @@ async fn run_session<S, R, M, E, FEncode, FDecode>(
                                 handle_agent_text(&shared, &active_session, &text);
                             }
                             IncomingFrame::Binary(bytes) => {
-                                if let Ok(frame) = xa_protocol::PcmFrame::decode(&bytes) {
-                                    let _ = shared.event_tx.send(DriverEvent::AudioUplinkFrame {
+                                if let Ok(frame) = xa_agent_protocol::PcmFrame::decode(&bytes) {
+                                    let _ = shared.event_tx.send(BackendEvent::AudioUplinkFrame {
                                         device_id: shared.device_id.clone(),
                                         stream_id: frame.stream_id,
                                         payload: frame.payload,
@@ -745,11 +590,7 @@ async fn run_session<S, R, M, E, FEncode, FDecode>(
     shared.clear_session_if_current(gen);
 }
 
-fn handle_agent_text(
-    shared: &DriverShared,
-    sess: &ActiveSession,
-    raw_text: &str,
-) {
+fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str) {
     let env: Envelope<AgentMessage> = match serde_json::from_str(raw_text) {
         Ok(e) => e,
         Err(err) => {
@@ -758,8 +599,28 @@ fn handle_agent_text(
         }
     };
 
+    if shared
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.gen)
+        != Some(sess.gen)
+    {
+        return;
+    }
+    if !shared.online.load(Ordering::Acquire)
+        && !matches!(&env.body, AgentMessage::Hello(_) | AgentMessage::Pong)
+    {
+        let _ = sess.cancel_tx.send(true);
+        return;
+    }
     match env.body {
         AgentMessage::Hello(info) => {
+            if info.device_id != shared.device_id || shared.online.swap(true, Ordering::AcqRel) {
+                let _ = sess.cancel_tx.send(true);
+                return;
+            }
             {
                 let mut guard = shared
                     .device_info
@@ -767,7 +628,8 @@ fn handle_agent_text(
                     .unwrap_or_else(|e| e.into_inner());
                 *guard = Some(info.clone());
             }
-            let _ = shared.event_tx.send(DriverEvent::Connected {
+            let _ = shared.event_tx.send(BackendEvent::Connected {
+                source: BackendKind::Agent,
                 device_id: shared.device_id.clone(),
                 info,
             });
@@ -779,7 +641,7 @@ fn handle_agent_text(
             wake_word,
             target_skill,
         } => {
-            let _ = shared.event_tx.send(DriverEvent::VoiceCommand {
+            let _ = shared.event_tx.send(BackendEvent::VoiceCommand {
                 device_id: shared.device_id.clone(),
                 dialog_id,
                 text,
@@ -789,6 +651,7 @@ fn handle_agent_text(
             });
         }
         AgentMessage::PlaybackState {
+            playback_id,
             status,
             event,
             position_ms,
@@ -801,7 +664,8 @@ fn handle_agent_text(
                     .unwrap_or_else(|e| e.into_inner());
                 *guard = status;
             }
-            let _ = shared.event_tx.send(DriverEvent::PlaybackState {
+            let _ = shared.event_tx.send(BackendEvent::PlaybackState {
+                playback_id,
                 device_id: shared.device_id.clone(),
                 status,
                 event,
@@ -815,7 +679,7 @@ fn handle_agent_text(
             is_factory,
             estimated_tts_ms,
         } => {
-            let _ = shared.event_tx.send(DriverEvent::DialogEvent {
+            let _ = shared.event_tx.send(BackendEvent::DialogEvent {
                 device_id: shared.device_id.clone(),
                 dialog_id,
                 phase,
@@ -824,7 +688,7 @@ fn handle_agent_text(
             });
         }
         AgentMessage::FactoryMediaStarted { dialog_id } => {
-            let _ = shared.event_tx.send(DriverEvent::FactoryMediaStarted {
+            let _ = shared.event_tx.send(BackendEvent::FactoryMediaStarted {
                 device_id: shared.device_id.clone(),
                 dialog_id,
             });
@@ -836,7 +700,7 @@ fn handle_agent_text(
             name,
             detail,
         } => {
-            let _ = shared.event_tx.send(DriverEvent::PreemptEvent {
+            let _ = shared.event_tx.send(BackendEvent::PreemptEvent {
                 device_id: shared.device_id.clone(),
                 stage,
                 dialog_id,
@@ -850,7 +714,7 @@ fn handle_agent_text(
             active,
             detail,
         } => {
-            let _ = shared.event_tx.send(DriverEvent::InputProviderStatus {
+            let _ = shared.event_tx.send(BackendEvent::InputProviderStatus {
                 device_id: shared.device_id.clone(),
                 requested,
                 active,
@@ -864,7 +728,7 @@ fn handle_agent_text(
             format,
             s32_shift,
         } => {
-            let _ = shared.event_tx.send(DriverEvent::AudioUplinkStart {
+            let _ = shared.event_tx.send(BackendEvent::AudioUplinkStart {
                 device_id: shared.device_id.clone(),
                 stream_id,
                 sample_rate,
@@ -874,7 +738,7 @@ fn handle_agent_text(
             });
         }
         AgentMessage::AudioUplinkStop { stream_id } => {
-            let _ = shared.event_tx.send(DriverEvent::AudioUplinkStop {
+            let _ = shared.event_tx.send(BackendEvent::AudioUplinkStop {
                 device_id: shared.device_id.clone(),
                 stream_id,
             });
@@ -884,7 +748,7 @@ fn handle_agent_text(
             ok,
             error,
         } => {
-            DriverShared::resolve_ack(sess, &reply_to, ok, error);
+            AgentShared::resolve_ack(sess, &reply_to, ok, error);
         }
         AgentMessage::Ping => {
             if let Ok(json) = serde_json::to_string(&Envelope::new(ServerMessage::Pong, now_ms())) {
@@ -898,144 +762,20 @@ fn handle_agent_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::Router;
-    use axum::extract::ws::WebSocketUpgrade;
-    use axum::response::IntoResponse;
-    use axum::routing::get;
-    use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn enhanced_lan_driver_connects_speaks_and_receives_voice() {
-        // Spin up a minimal mock xa-agent WS server
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let app = Router::new().route(
-            "/ws",
-            get(|ws: WebSocketUpgrade| async move {
-                ws.on_upgrade(|mut socket| async move {
-                    let hello = Envelope::new(
-                        AgentMessage::Hello(DeviceInfo {
-                            device_id: "mock-lx06".into(),
-                            vendor: "xiaomi".into(),
-                            model: "LX06".into(),
-                            hostname: "mock".into(),
-                            ws_port: 9090,
-                            agent_version: "0.1.0".into(),
-                            capabilities: vec!["tts".into(), "wol".into()],
-                            speaker_caps: Default::default(),
-                            sn: None,
-                            firmware_version: None,
-                            mic_muted: None,
-                        }),
-                        now_ms(),
-                    );
-                    let _ = socket
-                        .send(AxumWsMsg::Text(serde_json::to_string(&hello).unwrap().into()))
-                        .await;
-
-                    let vc = Envelope::new(
-                        AgentMessage::VoiceCommand {
-                            dialog_id: "dlg-1".into(),
-                            text: "唤醒台式机".into(),
-                            voiceprint_name: "".into(),
-                            wake_word: None,
-                            target_skill: None,
-                        },
-                        now_ms(),
-                    );
-                    let _ = socket
-                        .send(AxumWsMsg::Text(serde_json::to_string(&vc).unwrap().into()))
-                        .await;
-
-                    while let Some(Ok(AxumWsMsg::Text(text))) = socket.recv().await {
-                        if let Ok(env) = serde_json::from_str::<Envelope<ServerMessage>>(&text) {
-                            let ack = Envelope::new(
-                                AgentMessage::CommandAck {
-                                    reply_to: env.msg_id,
-                                    ok: true,
-                                    error: None,
-                                },
-                                now_ms(),
-                            );
-                            let _ = socket
-                                .send(AxumWsMsg::Text(
-                                    serde_json::to_string(&ack).unwrap().into(),
-                                ))
-                                .await;
-                        }
-                    }
-                })
-                .into_response()
-            }),
-        );
-
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let (ev_tx, mut ev_rx) = broadcast::channel(32);
-        let driver = EnhancedDriver::spawn_lan(
-            EnhancedConfig {
-                device_id: "mock-lx06".into(),
-                server_id: "srv-test".into(),
-                host: Some(addr.ip().to_string()),
-                ws_port: addr.port(),
-                secret: None,
-                mode: DriverMode::EnhancedLan,
-                reconnect_initial_ms: 200,
-                reconnect_max_ms: 1000,
-            },
-            ev_tx,
-        );
-
-        let mut got_connected = false;
-        let mut got_voice = false;
-        for _ in 0..4 {
-            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await {
-                match ev {
-                    DriverEvent::Connected { device_id, .. } if device_id == "mock-lx06" => {
-                        got_connected = true;
-                    }
-                    DriverEvent::VoiceCommand { text, .. } if text == "唤醒台式机" => {
-                        got_voice = true;
-                    }
-                    _ => {}
-                }
-            }
-            if got_connected && got_voice {
-                break;
-            }
-        }
-
-        assert!(got_connected);
-        assert!(got_voice);
-        assert!(driver.is_online());
-
-        driver
-            .speak(SpeakCmd {
-                text: "测试播报".into(),
-                meta: RoutingMeta::default(),
-                interrupt_first: false,
-            })
-            .await
-            .unwrap();
-
-        driver.shutdown();
-        server_task.abort();
-    }
-
     #[test]
     fn shutdown_prevents_subsequent_session_installation() {
         let (ev_tx, _) = broadcast::channel(8);
-        let driver = EnhancedDriver::new_reverse("rev-1".into(), "srv-test".into(), ev_tx);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
         // Shutdown before any reverse socket attaches (0 watch receivers)
-        driver.shutdown();
-        assert!(*driver.shutdown_tx.subscribe().borrow());
+        backend.shutdown();
+        assert!(*backend.shutdown_tx.subscribe().borrow());
 
         let (out_tx, _out_rx) = mpsc::channel(4);
         let (cancel_tx, _cancel_rx) = watch::channel(false);
-        assert!(driver.shared.install_session(1, out_tx, cancel_tx).is_none());
-        assert!(!driver.is_online());
+        assert!(backend
+            .shared
+            .install_session(1, out_tx, cancel_tx)
+            .is_none());
+        assert!(!backend.is_online());
     }
 }

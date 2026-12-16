@@ -1,12 +1,13 @@
 mod agent_dist;
 mod api;
-mod arbiter;
+mod audio_proxy;
 mod config;
 mod devices;
 mod events;
 mod log_hub;
 mod playback;
 mod skills;
+mod speaker;
 mod store;
 mod voice_engine;
 mod web;
@@ -14,40 +15,47 @@ mod xiaomi_cloud;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use xa_driver::DriverEvent;
-use xa_protocol::{DialogPhase, PlaybackStatus};
-use xa_protocol::skill::{DriverMode, EventInvokeRequest, VoiceInvokeRequest, priority};
+use tracing_subscriber::EnvFilter;
+use xa_agent_protocol::{DialogPhase, PlaybackStatus};
+use xa_backend::BackendEvent;
+use xa_skill_protocol::{priority, BackendKind, EventInvokeRequest, VoiceInvokeRequest};
 
-use crate::api::{AppState, build_router};
-use crate::arbiter::{AudioAction, AudioArbiter, TriggerSource};
+use crate::api::{build_router, AppState};
 use crate::config::{Cli, ServerConfig};
-use crate::devices::DeviceManager;
+use crate::devices::SpeakerRegistry;
 use crate::events::SseEvent;
 use crate::log_hub::ServerLogHub;
 use crate::playback::PlaybackCoordinator;
 use crate::skills::SkillManager;
-use crate::store::{DeviceRecord, PersistentStore};
+use crate::speaker::{AudioAction, SpeakerRuntime, TriggerSource};
+use crate::store::PersistentStore;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let log_hub = ServerLogHub::new();
-    let stdout_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let hub_filter = EnvFilter::new("info,xa_driver::cloud=debug,xa_server=debug");
+    let stdout_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let hub_filter = EnvFilter::new("info,xa_backend::cloud=debug,xa_server=debug");
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()));
     tracing_subscriber::registry()
-        .with(tracing_subscriber::Layer::with_filter(fmt_layer, stdout_filter))
-        .with(tracing_subscriber::Layer::with_filter(log_hub.layer(), hub_filter))
+        .with(tracing_subscriber::Layer::with_filter(
+            fmt_layer,
+            stdout_filter,
+        ))
+        .with(tracing_subscriber::Layer::with_filter(
+            log_hub.layer(),
+            hub_filter,
+        ))
         .init();
 
     let cli = Cli::parse();
@@ -55,23 +63,20 @@ async fn main() -> Result<()> {
     let store = PersistentStore::new(config.data_dir.clone())?;
 
     let (sse_tx, _) = broadcast::channel::<SseEvent>(256);
-    let (driver_event_tx, driver_event_rx) = broadcast::channel::<DriverEvent>(1024);
+    let (backend_event_tx, backend_event_rx) = broadcast::channel::<BackendEvent>(1024);
 
-    let devices = Arc::new(DeviceManager::new(
-        config.server_id.clone(),
+    let devices = Arc::new(SpeakerRegistry::new(
         store.clone(),
-        driver_event_tx.clone(),
+        backend_event_tx.clone(),
     )?);
     let voice_engine = crate::voice_engine::VoiceEngineBridge::new(
         store.clone(),
         devices.clone(),
-        driver_event_tx.clone(),
+        backend_event_tx.clone(),
         sse_tx.clone(),
     )?;
-    let xiaomi_cloud = crate::xiaomi_cloud::XiaomiCloudManager::new(
-        store.clone(),
-        devices.clone(),
-    )?;
+    let xiaomi_cloud =
+        crate::xiaomi_cloud::XiaomiCloudManager::new(store.clone(), devices.clone())?;
 
     // Bind TCP listener first so ephemeral port (e.g. `127.0.0.1:0`) is resolved
     // before spawning skills with `XA_CORE_API_URL`.
@@ -90,36 +95,38 @@ async fn main() -> Result<()> {
         sse_tx.clone(),
     )?;
     let playback = PlaybackCoordinator::new(skills.clone());
-    let arbiter = Arc::new(AudioArbiter::with_playback(
+    let speaker_runtime = Arc::new(SpeakerRuntime::with_playback(
         store.clone(),
         Some(playback.clone()),
     )?);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let voice_sessions = Arc::new(crate::skills::VoiceSessionManager::new());
-
     let state = AppState {
+        audio_proxy: audio_proxy::AudioProxy::new(
+            local_addr,
+            std::env::var("XA_AUDIO_BASE_URL").ok(),
+        )?,
         config: config.clone(),
         store: Arc::new(store),
         devices: devices.clone(),
-        arbiter: arbiter.clone(),
-        playback: playback.clone(),
+        speaker_runtime: speaker_runtime.clone(),
+
         skills: skills.clone(),
-        voice_sessions: voice_sessions.clone(),
+
         voice_engine: voice_engine.clone(),
         xiaomi_cloud: xiaomi_cloud.clone(),
         log_hub: log_hub.clone(),
-        driver_event_tx,
+        backend_event_tx,
         sse_tx: sse_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
     };
     voice_engine.spawn_worker(shutdown_rx.clone());
 
-    // Spawn driver event dispatcher (VoiceCommand -> Skills -> Arbiter; PlaybackState -> SSE + Skills)
+    // Spawn backend event dispatcher (VoiceCommand -> Skills -> Arbiter; PlaybackState -> SSE + Skills)
     let event_state = state.clone();
     tokio::spawn(async move {
-        run_driver_event_loop(event_state, driver_event_rx).await;
+        run_backend_event_loop(event_state, backend_event_rx).await;
     });
 
     // Keep online speakers' edge preempt triggers in sync whenever skills start/stop/update
@@ -140,36 +147,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Optional explicit `--agent-ip` direct binding on startup
-    if let Some(host) = cli.agent_ip.clone() {
-        let devices_for_bind = devices.clone();
-        let fallback_port = cli.ws_port;
-        let fallback_secret = cli.secret.clone();
-        let id = format!("speaker-{}", host.replace('.', "-"));
-        if !devices_for_bind.has_device(&id) {
-            info!(%host, ws_port = fallback_port, "binding --agent-ip directly");
-            let record = DeviceRecord {
-                device_id: id,
-                name: host.clone(),
-                mode: DriverMode::EnhancedLan,
-                host: Some(host),
-                ws_port: fallback_port,
-                secret: fallback_secret,
-                model: String::new(),
-                input_provider_id: None,
-                input_provider_params: serde_json::Value::Null,
-                sn: None,
-                cloud_device: None,
-                cloud_account_id: None,
-                has_reverse: false,
-                hidden: false,
-            };
-            if let Err(err) = devices_for_bind.bind_device(record) {
-                warn!(error = %err, "failed to bind --agent-ip speaker");
-            }
-        }
-    }
-
     info!(
         server_id = %config.server_id,
         bind = %local_addr,
@@ -186,35 +163,59 @@ async fn main() -> Result<()> {
         .await
         .context("xa-server HTTP server exited with error")?;
 
-    info!("xa-server shutting down: stopping skills and device drivers...");
+    info!("xa-server shutting down: stopping skills and device backends...");
     skills.shutdown_all().await;
     devices.shutdown_all();
     info!("xa-server stopped cleanly");
     Ok(())
 }
 
-async fn run_driver_event_loop(
-    state: AppState,
-    mut rx: broadcast::Receiver<DriverEvent>,
-) {
+async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<BackendEvent>) {
     loop {
         match rx.recv().await {
-            Ok(DriverEvent::Connected { device_id, info }) => {
-                info!(%device_id, model = %info.model, "speaker online");
-                let driver = state.devices.get_driver(&device_id);
-                let status = driver
+            Ok(BackendEvent::Connected {
+                device_id,
+                info,
+                source,
+            }) => {
+                let Some(backend) = state.devices.get_backend(&device_id) else {
+                    continue;
+                };
+                if backend.mode() != source {
+                    let _ = state.sse_tx.send(SseEvent::DeviceStatus {
+                        device_id,
+                        online: backend.is_online(),
+                        playback_status: backend.playback_status(),
+                    });
+                    continue;
+                }
+                if source == BackendKind::Agent {
+                    state.speaker_runtime.remove(&device_id).await;
+                }
+                info!(%device_id, model = %info.model, "speaker connected");
+                let backend = state.devices.get_backend(&device_id);
+                let status = backend
                     .as_ref()
                     .map(|d| d.playback_status())
                     .unwrap_or(PlaybackStatus::Idle);
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
                     device_id: device_id.clone(),
-                    online: true,
+                    online: state
+                        .devices
+                        .get_backend(&device_id)
+                        .is_some_and(|d| d.is_online()),
                     playback_status: status,
                 });
-                if let Some(drv) = driver {
+                if let Some(drv) = backend {
                     let skills = state.skills.clone();
                     let saved_provider = state.devices.get_input_provider(&device_id);
                     tokio::spawn(async move {
+                        if drv.mode() == BackendKind::Agent {
+                            if let Err(err) = drv.activate().await {
+                                tracing::warn!(%device_id,%err,"agent activation failed");
+                                return;
+                            }
+                        }
                         if let Some((provider_id, params)) = saved_provider {
                             if let Err(err) = drv.set_input_provider(provider_id, params).await {
                                 tracing::debug!(
@@ -235,102 +236,129 @@ async fn run_driver_event_loop(
                     });
                 }
             }
-            Ok(DriverEvent::Disconnected { device_id }) => {
+            Ok(BackendEvent::Disconnected { device_id }) => {
+                if state
+                    .devices
+                    .get_backend(&device_id)
+                    .is_some_and(|d| d.mode() != BackendKind::Agent || d.is_online())
+                {
+                    continue;
+                }
                 info!(%device_id, "speaker offline");
+                state.speaker_runtime.remove(&device_id).await;
                 state.voice_engine.on_device_disconnected(&device_id);
-                state.voice_sessions.clear(&device_id, None).await;
-                let playback = state.playback.clone();
-                let dev_id = device_id.clone();
-                tokio::spawn(async move {
-                    playback.on_device_offline(&dev_id).await;
-                });
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
                     device_id,
                     online: false,
                     playback_status: PlaybackStatus::Idle,
                 });
             }
-            Ok(DriverEvent::PlaybackState {
+            Ok(BackendEvent::PlaybackState {
+                playback_id,
                 device_id,
                 status,
                 event,
                 position_ms,
                 duration_ms,
             }) => {
+                if !state
+                    .speaker_runtime
+                    .focus(&device_id)
+                    .accepts_event(&device_id, playback_id.as_deref())
+                {
+                    continue;
+                }
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
                     device_id: device_id.clone(),
-                    online: true,
+                    online: state
+                        .devices
+                        .get_backend(&device_id)
+                        .is_some_and(|d| d.is_online()),
                     playback_status: status,
                 });
-                let playback = state.playback.clone();
-                let driver = state.devices.get_driver(&device_id);
+                let playback = state.speaker_runtime.focus(&device_id);
+                let backend = state.devices.get_backend(&device_id);
                 let skills = state.skills.clone();
-                tokio::spawn(async move {
-                    playback
-                        .on_playback_state(
-                            &device_id,
-                            status,
-                            event,
-                            position_ms,
-                            duration_ms,
-                            driver,
-                        )
-                        .await;
-                    skills
-                        .dispatch_event(EventInvokeRequest {
-                            device_id,
-                            event,
-                            status,
-                        })
-                        .await;
-                });
+                state
+                    .speaker_runtime
+                    .speaker(&device_id)
+                    .event(Box::pin(async move {
+                        if !playback.accepts_event(&device_id, playback_id.as_deref()) {
+                            return;
+                        }
+                        playback
+                            .on_playback_state(
+                                &device_id,
+                                status,
+                                event,
+                                position_ms,
+                                duration_ms,
+                                backend,
+                            )
+                            .await;
+                        tokio::spawn(async move {
+                            skills
+                                .dispatch_event(EventInvokeRequest {
+                                    device_id,
+                                    event,
+                                    status,
+                                })
+                                .await;
+                        });
+                    }))
+                    .await;
             }
-            Ok(DriverEvent::DialogEvent {
+            Ok(BackendEvent::DialogEvent {
                 device_id,
                 dialog_id,
                 phase,
                 is_factory,
                 estimated_tts_ms,
             }) => {
-                let playback = state.playback.clone();
-                let driver = state.devices.get_driver(&device_id);
-                tokio::spawn(async move {
-                    match phase {
-                        DialogPhase::Started => {
-                            if is_factory {
-                                playback
-                                    .begin_foreground_dialog(&device_id, dialog_id, true, None)
-                                    .await;
+                let playback = state.speaker_runtime.focus(&device_id);
+                let backend = state.devices.get_backend(&device_id);
+                state
+                    .speaker_runtime
+                    .speaker(&device_id)
+                    .event(Box::pin(async move {
+                        match phase {
+                            DialogPhase::Started => {
+                                if is_factory {
+                                    playback
+                                        .begin_foreground_dialog(&device_id, dialog_id, true, None)
+                                        .await;
+                                }
+                            }
+                            DialogPhase::Finished => {
+                                if is_factory {
+                                    let extra = estimated_tts_ms
+                                        .filter(|&ms| ms > 0)
+                                        .map(std::time::Duration::from_millis);
+                                    playback.end_foreground_dialog_with_delay(
+                                        &device_id, &dialog_id, backend, extra,
+                                    );
+                                }
                             }
                         }
-                        DialogPhase::Finished => {
-                            if is_factory {
-                                let extra = estimated_tts_ms
-                                    .filter(|&ms| ms > 0)
-                                    .map(std::time::Duration::from_millis);
-                                playback.end_foreground_dialog_with_delay(
-                                    &device_id,
-                                    &dialog_id,
-                                    driver,
-                                    extra,
-                                );
-                            }
-                        }
-                    }
-                });
+                    }))
+                    .await;
             }
-            Ok(DriverEvent::FactoryMediaStarted {
+            Ok(BackendEvent::FactoryMediaStarted {
                 device_id,
                 dialog_id,
             }) => {
-                let playback = state.playback.clone();
-                tokio::spawn(async move {
-                    playback
-                        .on_factory_media_started(&device_id, &dialog_id)
-                        .await;
-                });
+                let playback = state.speaker_runtime.focus(&device_id);
+                state
+                    .speaker_runtime
+                    .speaker(&device_id)
+                    .event(Box::pin(async move {
+                        playback
+                            .on_factory_media_started(&device_id, &dialog_id)
+                            .await;
+                    }))
+                    .await;
             }
-            Ok(DriverEvent::VoiceCommand {
+            Ok(BackendEvent::VoiceCommand {
                 device_id,
                 dialog_id,
                 text,
@@ -339,19 +367,25 @@ async fn run_driver_event_loop(
                 target_skill,
             }) => {
                 let st = state.clone();
-                tokio::spawn(async move {
-                    handle_voice_command(
-                        st,
-                        device_id,
-                        dialog_id,
-                        text,
-                        voiceprint_name,
-                        target_skill,
+                let speaker = state.speaker_runtime.speaker(&device_id);
+                speaker
+                    .turn(
+                        crate::skills::is_global_quiet_command(&text),
+                        Box::pin(async move {
+                            handle_voice_command(
+                                st,
+                                device_id,
+                                dialog_id,
+                                text,
+                                voiceprint_name,
+                                target_skill,
+                            )
+                            .await;
+                        }),
                     )
                     .await;
-                });
             }
-            Ok(DriverEvent::InputProviderStatus {
+            Ok(BackendEvent::InputProviderStatus {
                 device_id,
                 requested,
                 active,
@@ -374,7 +408,7 @@ async fn run_driver_event_loop(
                     detail,
                 });
             }
-            Ok(DriverEvent::AudioUplinkStart {
+            Ok(BackendEvent::AudioUplinkStart {
                 device_id,
                 stream_id,
                 sample_rate,
@@ -399,7 +433,7 @@ async fn run_driver_event_loop(
                     s32_shift,
                 );
             }
-            Ok(DriverEvent::AudioUplinkFrame {
+            Ok(BackendEvent::AudioUplinkFrame {
                 device_id,
                 stream_id,
                 payload,
@@ -408,14 +442,14 @@ async fn run_driver_event_loop(
                     .voice_engine
                     .on_uplink_frame(&device_id, stream_id, &payload);
             }
-            Ok(DriverEvent::AudioUplinkStop {
+            Ok(BackendEvent::AudioUplinkStop {
                 device_id,
                 stream_id,
             }) => {
                 info!(%device_id, stream_id, "speaker audio uplink stopped");
                 state.voice_engine.on_uplink_stop(&device_id, stream_id);
             }
-            Ok(DriverEvent::PreemptEvent {
+            Ok(BackendEvent::PreemptEvent {
                 device_id,
                 stage,
                 dialog_id,
@@ -442,7 +476,7 @@ async fn run_driver_event_loop(
                 });
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!(dropped = n, "driver event loop lagged");
+                warn!(dropped = n, "backend event loop lagged");
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -457,6 +491,9 @@ async fn handle_voice_command(
     voiceprint_name: String,
     target_skill: Option<String>,
 ) {
+    let speaker = state.speaker_runtime.speaker(&device_id);
+    let playback = state.speaker_runtime.focus(&device_id);
+    let sessions = speaker.conversation.clone();
     let started = Instant::now();
     info!(%device_id, %dialog_id, %text, "routing voice command to skills");
 
@@ -464,13 +501,13 @@ async fn handle_voice_command(
     // and revoke media focus + any active multi-turn voice session cleanly.
     if crate::skills::is_global_quiet_command(&text) {
         info!(%device_id, %dialog_id, %text, "handling global quiet/stop command in core");
-        let driver = state.devices.get_driver(&device_id);
-        state.voice_sessions.clear(&device_id, driver.clone()).await;
-        if let Some(ref drv) = driver {
+        let backend = state.devices.get_backend(&device_id);
+        sessions.clear(&device_id, backend.clone()).await;
+        if let Some(ref drv) = backend {
             let _ = drv.dialog_claimed(dialog_id.clone()).await;
         }
-        state.playback.on_global_stop(&device_id, driver.clone()).await;
-        if let Some(ref drv) = driver {
+        playback.on_global_stop(&device_id, backend.clone()).await;
+        if let Some(ref drv) = backend {
             let _ = drv.dialog_finished(dialog_id.clone(), true).await;
         }
 
@@ -488,7 +525,7 @@ async fn handle_voice_command(
         return;
     }
 
-    let driver = state.devices.get_driver(&device_id);
+    let backend = state.devices.get_backend(&device_id);
 
     // Resolve active multi-turn voice session (if any):
     // - If an explicit target_skill was provided (e.g. dedicated wake word), use it.
@@ -496,7 +533,7 @@ async fn handle_voice_command(
     //   trigger matching `text`, route directly to the session's skill with `in_session = true`.
     // - If another skill DOES have a concrete trigger match, exit the active session so the
     //   user can seamlessly switch tasks (e.g. "播放本地音乐..." while in a chat session).
-    let active_session_skill = state.voice_sessions.active_skill(&device_id);
+    let active_session_skill = sessions.active_skill(&device_id);
     let (effective_target_skill, in_session) = if target_skill.is_some() {
         (target_skill, false)
     } else if let Some(ref sess_skill) = active_session_skill {
@@ -511,7 +548,7 @@ async fn handle_voice_command(
                 %text,
                 "explicit trigger from another skill preempted active voice session"
             );
-            state.voice_sessions.clear(&device_id, driver.clone()).await;
+            sessions.clear(&device_id, backend.clone()).await;
             (None, false)
         } else {
             (Some(sess_skill.clone()), true)
@@ -525,15 +562,14 @@ async fn handle_voice_command(
     let claimed_early = if effective_target_skill.is_some()
         || state.skills.has_specific_voice_match(&text).await
     {
-        if let Some(ref drv) = driver {
+        if let Some(ref drv) = backend {
             let drv_clone = drv.clone();
             let dlg = dialog_id.clone();
             tokio::spawn(async move {
                 let _ = drv_clone.dialog_claimed(dlg).await;
             });
             // Suspend background media immediately so LLM thinking / skill execution never collides with music.
-            state
-                .playback
+            playback
                 .begin_foreground_dialog(&device_id, dialog_id.clone(), false, Some(drv.clone()))
                 .await;
             true
@@ -556,32 +592,48 @@ async fn handle_voice_command(
         .skills
         .dispatch_voice(req, effective_target_skill.as_deref())
         .await;
-    let (matched_skill, handled, reply, continue_session, session_timeout_secs) = match dispatched {
-        Some((skill_id, resp)) => (
-            Some(skill_id),
-            resp.handled,
-            resp.reply,
-            resp.continue_session,
-            resp.session_timeout_secs,
-        ),
-        None => (None, false, None, false, None),
+    let (matched_skill, response) = dispatched
+        .map(|(id, response)| (Some(id), response))
+        .unwrap_or_default();
+    let xa_skill_protocol::VoiceInvokeResponse {
+        handled,
+        mut reply,
+        reply_audio,
+        continue_session,
+        session_timeout_secs,
+        actions,
+    } = response;
+    let mixed = !actions.is_empty() && (reply.is_some() || reply_audio.is_some());
+    let (audio, _lease) = match reply_audio {
+        Some(clip) if handled && !mixed => match state.audio_proxy.register(clip) {
+            Ok((url, lease)) => (
+                Some(AudioAction::DialogAudio {
+                    url,
+                    dialog_id: dialog_id.clone(),
+                }),
+                lease,
+            ),
+            Err(err) => {
+                warn!(%device_id,%err,"invalid skill audio");
+                (None, None)
+            }
+        },
+        _ => (None, None),
     };
-
+    let idle_timeout = Duration::from_secs(session_timeout_secs.unwrap_or(60).clamp(5, 300));
+    // Keep capture active while playing, with a bounded fallback if the turn is abandoned.
+    let timeout = idle_timeout + Duration::from_secs(330);
     // Update multi-turn voice session state BEFORE speaking so capture-all is already active
     // if the user interrupts or speaks immediately.
     let session_gen = if handled && continue_session {
         if let Some(ref skill_id) = matched_skill {
-            let timeout = std::time::Duration::from_secs(
-                session_timeout_secs.unwrap_or(60).clamp(5, 300),
-            );
             Some(
-                state
-                    .voice_sessions
+                sessions
                     .activate(
                         device_id.clone(),
                         skill_id.clone(),
                         timeout,
-                        driver.clone(),
+                        backend.clone(),
                     )
                     .await,
             )
@@ -590,92 +642,145 @@ async fn handle_voice_command(
         }
     } else {
         if in_session || active_session_skill.is_some() {
-            state.voice_sessions.clear(&device_id, driver.clone()).await;
+            sessions.clear(&device_id, backend.clone()).await;
         }
         None
     };
 
-    if let Some(driver) = driver {
+    if let Some(backend) = backend {
         if handled {
             if !claimed_early {
-                let _ = driver.dialog_claimed(dialog_id.clone()).await;
-                state
-                    .playback
-                    .begin_foreground_dialog(&device_id, dialog_id.clone(), false, Some(driver.clone()))
+                let _ = backend.dialog_claimed(dialog_id.clone()).await;
+                playback
+                    .begin_foreground_dialog(
+                        &device_id,
+                        dialog_id.clone(),
+                        false,
+                        Some(backend.clone()),
+                    )
                     .await;
             }
-            if let Some(reply_text) = reply.as_deref().filter(|s| !s.trim().is_empty()) {
+
+            let action = audio.or_else(|| {
+                reply
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|text| AudioAction::Speak {
+                        text: text.to_owned(),
+                        dialog_id: Some(dialog_id.clone()),
+                        interrupt_first: backend.mode() == BackendKind::Cloud,
+                    })
+            });
+            let mut reply_ok = action.is_some();
+            if !actions.is_empty() {
+                if mixed {
+                    reply_ok = false;
+                    warn!(%device_id,"actions cannot be combined with reply or reply_audio");
+                } else {
+                    let transcript = actions
+                        .iter()
+                        .filter_map(|a| match a {
+                            xa_skill_protocol::VoiceAction::Speak { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let has_output = actions.iter().any(|a| {
+                        matches!(
+                            a,
+                            xa_skill_protocol::VoiceAction::Audio { .. }
+                                | xa_skill_protocol::VoiceAction::Speak { .. }
+                        )
+                    });
+                    let result = state
+                        .speaker_runtime
+                        .deliver_sequence(backend.clone(), &dialog_id, actions, &state.audio_proxy)
+                        .await;
+                    reply_ok = result.is_ok() && has_output;
+                    if let Err(err) = result {
+                        warn!(%device_id,%err,"voice action sequence failed");
+                    } else if !transcript.is_empty() {
+                        reply = Some(transcript);
+                    }
+                }
+            } else if let Some(action) = action {
                 if let Err(err) = state
-                    .arbiter
+                    .speaker_runtime
                     .submit(
-                        driver.clone(),
-                        AudioAction::Speak {
-                            text: reply_text.to_string(),
-                            dialog_id: Some(dialog_id.clone()),
-                            interrupt_first: driver.mode() == DriverMode::Cloud,
-                        },
+                        backend.clone(),
+                        action,
                         priority::VOICE,
                         TriggerSource::Voice,
                         false,
                     )
                     .await
                 {
-                    warn!(%device_id, error = %err, "failed to speak skill reply");
+                    warn!(%device_id, error = %err, "failed to deliver skill reply");
+                    reply_ok = false;
                 }
             }
-            let _ = driver.dialog_finished(dialog_id.clone(), true).await;
-            let should_reopen_mic = continue_session
+            drop(_lease);
+            if !reply_ok
+                && session_gen.is_some_and(|g| sessions.is_generation_current(&device_id, g))
+            {
+                sessions.clear(&device_id, Some(backend.clone())).await;
+            }
+            if let (true, Some(generation)) = (reply_ok, session_gen) {
+                sessions.finish_audio_reply(&device_id, generation, idle_timeout, backend.clone());
+            }
+            let _ = backend.dialog_finished(dialog_id.clone(), true).await;
+            let should_reopen_mic = reply_ok
+                && continue_session
+                && backend
+                    .device_info()
+                    .is_some_and(|i| i.speaker_caps.reopen_mic && i.mic_muted != Some(true))
                 && session_gen
-                    .map(|g| state.voice_sessions.is_generation_current(&device_id, g))
+                    .map(|g| sessions.is_generation_current(&device_id, g))
                     .unwrap_or(false);
             if should_reopen_mic {
-                // Delay background media resume past the hands-free mic-open window (~6s).
-                state.playback.end_foreground_dialog_with_delay(
+                // Hold media for the actual follow-up deadline.
+                playback.end_foreground_dialog_with_delay(
                     &device_id,
                     &dialog_id,
-                    Some(driver.clone()),
-                    Some(std::time::Duration::from_secs(6)),
+                    Some(backend.clone()),
+                    Some(idle_timeout.saturating_sub(playback::DEFAULT_CONTINUOUS_GRACE)),
                 );
-                let drv_mic = driver.clone();
-                let sessions = state.voice_sessions.clone();
+                let drv_mic = backend.clone();
+                let sessions = sessions.clone();
                 let dev_for_mic = device_id.clone();
                 let expected_gen = session_gen.unwrap_or(0);
-                tokio::spawn(async move {
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     if sessions.is_generation_current(&dev_for_mic, expected_gen) {
                         if let Err(err) = drv_mic.reopen_mic().await {
                             warn!(device_id = %dev_for_mic, error = %err, "failed to reopen mic for multi-turn follow-up");
                         }
                     }
-                });
+                }
             } else {
-                state
-                    .playback
-                    .end_foreground_dialog(&device_id, &dialog_id, Some(driver.clone()));
+                playback.end_foreground_dialog(&device_id, &dialog_id, Some(backend.clone()));
             }
         } else {
-            let _ = driver.dialog_finished(dialog_id.clone(), false).await;
-            if driver.mode() == DriverMode::Cloud {
-                state
-                    .playback
+            let _ = backend.dialog_finished(dialog_id.clone(), false).await;
+            if backend.mode() == BackendKind::Cloud {
+                playback
                     .begin_cloud_factory_dialog(
                         &device_id,
                         dialog_id.clone(),
-                        driver.clone(),
+                        backend.clone(),
                         crate::playback::DEFAULT_CLOUD_FACTORY_DIALOG_WINDOW,
                     )
                     .await;
             } else if claimed_early {
                 // Early-claimed utterance turned out unhandled -> hand back to factory dialog tracking
-                state
-                    .playback
+                playback
                     .begin_foreground_dialog(&device_id, dialog_id.clone(), true, None)
                     .await;
             }
         }
         if dialog_id.starts_with("xv-") {
-            let _ = driver
-                .set_indicator(xa_protocol::IndicatorState::Idle)
+            let _ = backend
+                .set_indicator(xa_agent_protocol::IndicatorState::Idle)
                 .await;
         }
     }
@@ -693,20 +798,15 @@ async fn handle_voice_command(
     });
 }
 
-async fn run_trigger_sync_loop(
-    state: AppState,
-    mut sse_rx: broadcast::Receiver<SseEvent>,
-) {
+async fn run_trigger_sync_loop(state: AppState, mut sse_rx: broadcast::Receiver<SseEvent>) {
     loop {
         match sse_rx.recv().await {
             Ok(SseEvent::SkillStatus {
-                skill_id,
-                status,
-                ..
+                skill_id, status, ..
             }) => {
                 if status != "running" {
                     state
-                        .voice_sessions
+                        .speaker_runtime
                         .clear_for_skill(&skill_id, &state.devices)
                         .await;
                 }
@@ -714,7 +814,7 @@ async fn run_trigger_sync_loop(
                 let wake_routes = state.skills.collect_wake_word_routes().await;
                 state.voice_engine.update_skill_wake_words(wake_routes);
                 state.voice_engine.update_skill_hotwords(keywords.clone());
-                for drv in state.devices.online_drivers() {
+                for drv in state.devices.online_backends() {
                     let kw = keywords.clone();
                     let re = regex.clone();
                     tokio::spawn(async move {

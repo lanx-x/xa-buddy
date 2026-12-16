@@ -1,16 +1,16 @@
 use std::collections::{HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tracing::{debug, info, warn};
-use xa_protocol::{AgentMessage, DeviceInfo, InterruptMode, PlaybackEvent, PlaybackStatus};
+use xa_agent_protocol::{AgentMessage, DeviceInfo, InterruptMode, PlaybackEvent, PlaybackStatus};
 
 const MAX_INTERRUPTED_DIALOGS: usize = 64;
 const CMD_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
@@ -58,11 +58,7 @@ impl SpeakerExecutor {
         self.playback_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub async fn read_device_info(
-        &self,
-        ws_port: u16,
-        device_id_override: Option<&str>,
-    ) -> DeviceInfo {
+    pub async fn read_device_info(&self, device_id_override: Option<&str>) -> DeviceInfo {
         let model = run_capture("micocfg_model", &[], CMD_TIMEOUT_DEFAULT)
             .await
             .ok()
@@ -72,11 +68,7 @@ impl SpeakerExecutor {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("HOSTNAME")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
+            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()));
         let hostname = match hostname {
             Some(h) => h,
             None => run_capture("hostname", &[], CMD_TIMEOUT_DEFAULT)
@@ -117,14 +109,8 @@ impl SpeakerExecutor {
             vendor: "xiaomi".to_string(),
             model,
             hostname,
-            ws_port,
+
             agent_version,
-            capabilities: vec![
-                "tts".to_string(),
-                "play_url".to_string(),
-                "pcm_stream".to_string(),
-                "wol".to_string(),
-            ],
             speaker_caps: Default::default(),
             sn,
             firmware_version,
@@ -166,7 +152,13 @@ impl SpeakerExecutor {
         let pos_payload = serde_json::to_string(&json!({ "position": position_ms }))?;
         let out = run_capture(
             "ubus",
-            &["-t2", "call", "mediaplayer", "player_set_positon", &pos_payload],
+            &[
+                "-t2",
+                "call",
+                "mediaplayer",
+                "player_set_positon",
+                &pos_payload,
+            ],
             Duration::from_secs(3),
         )
         .await?;
@@ -358,7 +350,7 @@ impl SpeakerExecutor {
         }
 
         if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-            let actual = xa_protocol::sha256_hex(&bytes);
+            let actual = xa_agent_protocol::sha256_hex(&bytes);
             if !actual.eq_ignore_ascii_case(expected) {
                 let _ = std::fs::remove_file(&tmp_path);
                 bail!("sha256 mismatch: expected {expected}, got {actual}");
@@ -392,8 +384,12 @@ impl SpeakerExecutor {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let old_pid = std::process::id().to_string();
         // If we were previously running from a fallback /tmp binary, still target /data/xa-agent/xa-agent when present
-        let target_exe = if exe_path.to_string_lossy().starts_with("/tmp/xa-agent.update.")
-            && std::path::Path::new("/data/xa-agent/xa-agent").parent().is_some_and(|p| p.exists())
+        let target_exe = if exe_path
+            .to_string_lossy()
+            .starts_with("/tmp/xa-agent.update.")
+            && std::path::Path::new("/data/xa-agent/xa-agent")
+                .parent()
+                .is_some_and(|p| p.exists())
         {
             std::path::PathBuf::from("/data/xa-agent/xa-agent")
         } else {
@@ -591,7 +587,9 @@ impl PcmStreamManager {
         let rate_str = sample_rate.to_string();
         let ch_str = channels.to_string();
         let mut cmd = Command::new("aplay");
-        cmd.args(["-q", "-t", "raw", "-f", format, "-r", &rate_str, "-c", &ch_str]);
+        cmd.args([
+            "-q", "-t", "raw", "-f", format, "-r", &rate_str, "-c", &ch_str,
+        ]);
         if let Some(dev) = &self.alsa_device {
             cmd.args(["-D", dev]);
         }
@@ -601,7 +599,9 @@ impl PcmStreamManager {
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().context("failed to spawn aplay for PCM streaming")?;
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn aplay for PCM streaming")?;
         let mut stdin = child.stdin.take().context("aplay stdin unavailable")?;
 
         let instance_id = NEXT_STREAM_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
@@ -818,6 +818,7 @@ pub fn spawn_playback_monitor(
     media: Arc<dyn crate::platform::MediaControl>,
     poll_interval: Duration,
     event_tx: broadcast::Sender<AgentMessage>,
+    mut current: watch::Receiver<Option<String>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     const MIN_RESUME_POS_MS: u64 = 3_000;
@@ -830,6 +831,7 @@ pub fn spawn_playback_monitor(
         let mut last_dur_ms: Option<u64> = None;
         let mut last_progress_emit = std::time::Instant::now();
         let mut ticker = tokio::time::interval(poll_interval);
+        let mut fast_until = None;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -837,10 +839,24 @@ pub fn spawn_playback_monitor(
                         break;
                     }
                 }
+                changed=current.changed()=> {
+                    if changed.is_err(){break}
+                    last_status=None;
+                    last_pos_ms=None;
+                    last_dur_ms=None;
+                    let fast=current.borrow().as_ref().is_some_and(|id|id.starts_with("reply-"));
+                    fast_until=fast.then(||std::time::Instant::now()+Duration::from_secs(300));
+                    ticker=tokio::time::interval(if fast {Duration::from_millis(100)} else {poll_interval});
+                }
                 _ = ticker.tick() => {
+                    if fast_until.is_some_and(|end|std::time::Instant::now()>=end){
+                        fast_until=None;
+                        ticker=tokio::time::interval(poll_interval);
+                    }
+                    let playback_id=current.borrow().clone();
                     let cur_gen = media.playback_generation();
                     if cur_gen != last_gen {
-                        last_gen = cur_gen;
+                        last_gen = cur_gen;last_status=None;
                         last_pos_ms = None;
                         last_dur_ms = None;
                     }
@@ -853,6 +869,7 @@ pub fn spawn_playback_monitor(
                         }
                     };
                     let now = std::time::Instant::now();
+                    if current.has_changed().unwrap_or(true)||media.playback_generation()!=cur_gen{continue}
                     let status = snap.status;
                     if status == PlaybackStatus::Playing {
                         last_pos_ms = snap.position_ms;
@@ -901,9 +918,10 @@ pub fn spawn_playback_monitor(
                             last_pos_ms = None;
                             last_dur_ms = None;
                         }
+                        if status==PlaybackStatus::Idle && was_playing { fast_until=None; ticker=tokio::time::interval(poll_interval); }
                         last_status = Some(status);
                         last_progress_emit = now;
-                        let _ = event_tx.send(AgentMessage::PlaybackState {
+                        let _ = event_tx.send(AgentMessage::PlaybackState {playback_id,
                             status,
                             event,
                             position_ms: report_pos,
@@ -911,7 +929,7 @@ pub fn spawn_playback_monitor(
                         });
                     } else if periodic_progress {
                         last_progress_emit = now;
-                        let _ = event_tx.send(AgentMessage::PlaybackState {
+                        let _ = event_tx.send(AgentMessage::PlaybackState {playback_id,
                             status,
                             event: PlaybackEvent::StateChanged,
                             position_ms: snap.position_ms,
@@ -1106,7 +1124,11 @@ async fn read_firmware_version() -> Option<String> {
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("option ROM") || trimmed.starts_with("ROM_VER") {
-                if let Some(val) = trimmed.split(['\'', '"', '=']).filter(|s| !s.trim().is_empty()).last() {
+                if let Some(val) = trimmed
+                    .split(['\'', '"', '='])
+                    .filter(|s| !s.trim().is_empty())
+                    .last()
+                {
                     let v = val.trim();
                     if !v.is_empty() {
                         return Some(v.to_string());
@@ -1228,7 +1250,10 @@ async fn wait_for_tts_playback_finish(stdout: tokio::process::ChildStdout) {
         match tokio::time::timeout_at(deadline, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
                 if let Some(status) = parse_ubus_broadcast_play_status(&line) {
-                    debug!(status, seen_playing, "observed ubus play_status_broadcast_event during TTS");
+                    debug!(
+                        status,
+                        seen_playing, "observed ubus play_status_broadcast_event during TTS"
+                    );
                     if status == 1 {
                         seen_playing = true;
                     } else if seen_playing {

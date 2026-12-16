@@ -6,8 +6,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-xa-protocol.workspace = true
-xa-driver.workspace = true
+xa-skill-protocol.workspace = true
+xa-agent-protocol.workspace = true
+xa-backend.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true

@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use xa_protocol::{
+use xa_agent_protocol::{
     AgentMessage, DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability,
     PcmFrame, PlaybackStatus, SpeakerCapabilities,
 };
@@ -336,7 +336,7 @@ impl SpeakerPlatform for GenericLinuxPlatform {
         "generic"
     }
 
-    async fn device_info(&self, ws_port: u16, id_override: Option<&str>) -> DeviceInfo {
+    async fn device_info(&self, id_override: Option<&str>) -> DeviceInfo {
         let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .ok()
             .map(|s| s.trim().to_string())
@@ -349,6 +349,7 @@ impl SpeakerPlatform for GenericLinuxPlatform {
             .unwrap_or_else(|| format!("generic-{}", hostname.to_lowercase()));
 
         let speaker_caps = SpeakerCapabilities {
+                reopen_mic:false,capture_all:false,send_udp:true,
             inputs: self.voice_inputs().iter().map(|i| i.descriptor()).collect(),
             outputs: self.output.capabilities(),
         };
@@ -358,9 +359,8 @@ impl SpeakerPlatform for GenericLinuxPlatform {
             vendor: self.vendor().to_string(),
             model: "Generic-Linux".to_string(),
             hostname,
-            ws_port,
+
             agent_version: env!("XA_AGENT_VERSION").to_string(),
-            capabilities: vec!["pcm_stream".to_string(), "wol".to_string()],
             speaker_caps,
             sn: None,
             firmware_version: None,

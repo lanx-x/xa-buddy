@@ -1,15 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{PlaybackEvent, PlaybackStatus, SpeakerCapabilities};
-
-/// Standard audio arbitration priority tiers.
-pub mod priority {
-    pub const EMERGENCY: i32 = 100;
-    pub const VOICE: i32 = 75;
-    pub const REMINDER: i32 = 50;
-    pub const MUSIC: i32 = 25;
-    pub const BACKGROUND: i32 = 10;
-}
+pub use xa_speaker_types::*;
 
 /// Skill manifest parsed from `skills/<skill_id>/skill.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,11 +67,58 @@ pub struct VoiceInvokeRequest {
     pub in_session: bool,
 }
 
+/// Short audio clip accessible to the server for one dialog turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceReplyAudio {
+    pub url: String,
+    /// Opt out of the server relay for a URL reachable directly by the speaker.
+    #[serde(default)]
+    pub direct: bool,
+}
+
+/// Ordered speaker operations for one voice turn. Audio always uses the server relay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VoiceAction {
+    Speak { text: String },
+    Audio { url: String },
+    SetVolume { value: u8 },
+    Pause {},
+    Resume {},
+    Stop {},
+}
+
+impl VoiceAction {
+    pub fn validate_sequence(actions: &[Self]) -> Result<(), &'static str> {
+        if !(1..=16).contains(&actions.len()) {
+            return Err("需要 1 至 16 个动作");
+        }
+        for (i, action) in actions.iter().enumerate() {
+            match action {
+                Self::Speak { text } if text.trim().is_empty() => return Err("播报文字不能为空"),
+                Self::Audio { url } if url.trim().is_empty() => return Err("音频地址不能为空"),
+                Self::SetVolume { value } if *value > 100 => return Err("音量应在 0 到 100 之间"),
+                Self::Resume {} | Self::Stop {} if i + 1 != actions.len() => {
+                    return Err("恢复或停止播放必须放在最后")
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct VoiceInvokeResponse {
+    /// Mutually exclusive with reply and reply_audio.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<VoiceAction>,
     pub handled: bool,
     #[serde(default)]
     pub reply: Option<String>,
+    /// Takes precedence over text TTS. `reply` can still provide a transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_audio: Option<VoiceReplyAudio>,
     /// When true, Core keeps an active multi-turn voice session on this device for
     /// this skill so follow-up utterances route directly without repeating trigger prefixes,
     /// and automatically reopens the speaker microphone on drivers that support it.
@@ -109,29 +147,21 @@ pub struct CronInvokeRequest {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DriverMode {
-    EnhancedLan,
-    EnhancedReverse,
-    Cloud,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoreDeviceSummary {
+    #[serde(default)]
+    pub activity: Option<String>,
+    #[serde(default)]
+    pub connection: String,
+    #[serde(default)]
+    pub turn_id: u64,
     pub device_id: String,
     pub name: String,
     pub model: String,
     pub online: bool,
-    pub mode: DriverMode,
+    pub mode: BackendKind,
     pub playback_status: PlaybackStatus,
     #[serde(default)]
     pub volume: Option<u8>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub ws_port: Option<u16>,
     #[serde(default)]
     pub hostname: Option<String>,
     #[serde(default)]
@@ -155,9 +185,9 @@ pub struct CoreDeviceSummary {
     #[serde(default)]
     pub input_provider_detail: Option<String>,
     #[serde(default)]
-    pub has_lan: bool,
+    pub agent_connected: bool,
     #[serde(default)]
-    pub has_reverse: bool,
+    pub has_agent: bool,
     #[serde(default)]
     pub has_cloud: bool,
     #[serde(default)]
@@ -195,6 +225,9 @@ pub struct CoreSpeakRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CorePlayUrlRequest {
     pub url: String,
+    /// Bypass the server relay only for speaker-accessible sources.
+    #[serde(default)]
+    pub direct: bool,
     #[serde(default)]
     pub priority: Option<i32>,
     #[serde(default)]
@@ -219,25 +252,6 @@ pub struct CoreControlRequest {
     pub action: CoreControlAction,
     #[serde(default)]
     pub value: Option<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CoreWolRequest {
-    pub mac: String,
-    #[serde(default = "default_broadcast")]
-    pub broadcast: String,
-    #[serde(default = "default_wol_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub via_device_id: Option<String>,
-}
-
-fn default_broadcast() -> String {
-    "255.255.255.255".to_string()
-}
-
-fn default_wol_port() -> u16 {
-    9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -363,8 +377,45 @@ mod tests {
         let resp: VoiceInvokeResponse =
             serde_json::from_str(r#"{"handled":true,"reply":"好的"}"#).unwrap();
         assert!(resp.handled);
+        assert!(resp.reply_audio.is_none());
         assert!(!resp.continue_session);
         assert!(resp.session_timeout_secs.is_none());
+    }
+
+    #[test]
+    fn audio_reply_round_trips_without_text() {
+        let json = r#"{"handled":true,"reply_audio":{"url":"https://example.local/a.mp3","direct":true},"continue_session":true}"#;
+        let resp: VoiceInvokeResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.continue_session && resp.reply.is_none());
+        assert!(resp.reply_audio.as_ref().unwrap().direct);
+        assert_eq!(
+            serde_json::from_value::<VoiceInvokeResponse>(serde_json::to_value(&resp).unwrap())
+                .unwrap(),
+            resp
+        );
+    }
+
+    #[test]
+    fn action_sequence_roundtrip_and_limits() {
+        use VoiceAction::*;
+        let response = VoiceInvokeResponse::sequence(vec![
+            SetVolume { value: 100 },
+            Pause {},
+            Audio {
+                url: "https://example.local/sample".into(),
+            },
+            Resume {},
+        ])
+        .unwrap();
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["actions"][3], serde_json::json!({"type":"resume"}));
+        assert_eq!(
+            serde_json::from_value::<VoiceInvokeResponse>(json).unwrap(),
+            response
+        );
+        assert!(VoiceInvokeResponse::sequence(vec![Pause {}; 16]).is_ok());
+        assert!(VoiceInvokeResponse::sequence(vec![Pause {}; 17]).is_err());
+        assert!(VoiceInvokeResponse::sequence(vec![Resume {}, Stop {}]).is_err());
     }
 
     #[test]
@@ -373,5 +424,31 @@ mod tests {
         assert_eq!(req.text, "你好");
         assert!(!req.force);
         assert!(req.priority.is_none());
+    }
+}
+
+impl VoiceInvokeResponse {
+    pub fn sequence(actions: Vec<VoiceAction>) -> Result<Self, &'static str> {
+        VoiceAction::validate_sequence(&actions)?;
+        Ok(Self {
+            handled: true,
+            actions,
+            ..Self::default()
+        })
+    }
+
+    pub fn audio(url: impl Into<String>) -> Self {
+        Self {
+            handled: true,
+            reply_audio: Some(VoiceReplyAudio {
+                url: url.into(),
+                direct: false,
+            }),
+            ..Default::default()
+        }
+    }
+    pub fn continue_session(mut self) -> Self {
+        self.continue_session = true;
+        self
     }
 }

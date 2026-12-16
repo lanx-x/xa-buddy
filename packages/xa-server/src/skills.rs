@@ -5,20 +5,20 @@ use std::process::Stdio;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use xa_protocol::PlaybackEvent;
-use xa_protocol::skill::{
-    CoreDynamicTriggersRequest, EventInvokeRequest, MediaEventRequest, SkillManifest,
-    SkillTriggers, VoiceInvokeRequest, VoiceInvokeResponse, env_vars,
+use xa_agent_protocol::PlaybackEvent;
+use xa_skill_protocol::{
+    env_vars, CoreDynamicTriggersRequest, EventInvokeRequest, MediaEventRequest, SkillManifest,
+    SkillTriggers, VoiceInvokeRequest, VoiceInvokeResponse,
 };
 
 use crate::events::SseEvent;
@@ -29,8 +29,7 @@ const MAX_SKILL_LOG_LINES: usize = 500;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Regex matching universal quiet/stop voice commands handled directly by `xa-server` core.
-pub const GLOBAL_QUIET_REGEX: &str =
-    r"^(?:请)?(?:帮我)?(?:安静(?:一下|点)?|闭嘴|别说了?|别放了?|别唱了?|停下?来?|停止(?:播放)?|暂停(?:播放)?|退下|关闭音乐|关掉音乐|不要(?:播放|放了?))[吧呀啊了。！!，,\s]*$";
+pub const GLOBAL_QUIET_REGEX: &str = r"^(?:请)?(?:帮我)?(?:安静(?:一下|点)?|闭嘴|别说了?|别放了?|别唱了?|停下?来?|停止(?:播放)?|暂停(?:播放)?|退下|关闭音乐|关掉音乐|不要(?:播放|放了?))[吧呀啊了。！!，,\s]*$";
 
 /// Returns true when the utterance is a short, explicit global quiet/stop command
 /// (e.g. "安静", "闭嘴", "停止播放", "暂停", "别放了") that should immediately silence
@@ -220,7 +219,7 @@ pub struct SkillManager {
     store: PersistentStore,
     sse_tx: broadcast::Sender<SseEvent>,
     http: reqwest::Client,
-    proxy_http: reqwest::Client,
+    local_http: reqwest::Client,
     skills: Arc<RwLock<HashMap<String, ManagedSkill>>>,
     logs: Arc<StdRwLock<HashMap<String, VecDeque<SkillLogEntry>>>>,
     uninstalled: RwLock<HashSet<String>>,
@@ -241,7 +240,9 @@ impl SkillManager {
             .timeout(Duration::from_secs(30))
             .build()
             .context("failed to build SkillManager HTTP client")?;
-        let proxy_http = reqwest::Client::builder()
+        let local_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -257,7 +258,7 @@ impl SkillManager {
             store,
             sse_tx,
             http,
-            proxy_http,
+            local_http,
             skills: Arc::new(RwLock::new(HashMap::new())),
             logs: Arc::new(StdRwLock::new(HashMap::new())),
             uninstalled: RwLock::new(saved.uninstalled),
@@ -628,18 +629,21 @@ impl SkillManager {
             let mut map = self.skills.write().await;
             for (dir, source, manifest, default_regex) in discovered {
                 let id = manifest.id.clone();
-                let (effective_triggers, triggers_customized, compiled_regex) =
-                    if let Some(custom) = overrides.get(&id) {
-                        match compile_trigger_regexes(&id, &custom.regex) {
-                            Ok(re) => (custom.clone(), true, re),
-                            Err(err) => {
-                                warn!(skill_id = %id, error = %err, "invalid persisted trigger override; using manifest defaults");
-                                (manifest.triggers.clone(), false, default_regex)
-                            }
+                let (effective_triggers, triggers_customized, compiled_regex) = if let Some(
+                    custom,
+                ) =
+                    overrides.get(&id)
+                {
+                    match compile_trigger_regexes(&id, &custom.regex) {
+                        Ok(re) => (custom.clone(), true, re),
+                        Err(err) => {
+                            warn!(skill_id = %id, error = %err, "invalid persisted trigger override; using manifest defaults");
+                            (manifest.triggers.clone(), false, default_regex)
                         }
-                    } else {
-                        (manifest.triggers.clone(), false, default_regex)
-                    };
+                    }
+                } else {
+                    (manifest.triggers.clone(), false, default_regex)
+                };
 
                 if let Some(existing) = map.get_mut(&id) {
                     existing.dir = dir;
@@ -680,7 +684,7 @@ impl SkillManager {
 
         for id in to_start {
             if let Err(err) = self.start_skill_process_locked(&id).await {
-                warn!(skill_id = %id, error = %err, "failed to start skill on scan");
+                warn!(skill_id = %id, error = %format!("{err:#}"), "failed to start skill on scan");
             }
         }
 
@@ -793,7 +797,11 @@ impl SkillManager {
                 }
             }
         }
-        self.append_log(skill_id, "system", "restarting skill subprocess...".to_string());
+        self.append_log(
+            skill_id,
+            "system",
+            "restarting skill subprocess...".to_string(),
+        );
         self.start_skill_process_locked(skill_id).await?;
         self.persist_state().await?;
 
@@ -861,7 +869,10 @@ impl SkillManager {
             let data_dir = self.store.skill_data_dir(skill_id);
             if data_dir.exists() {
                 std::fs::remove_dir_all(&data_dir).with_context(|| {
-                    format!("failed to remove skill config/data directory {}", data_dir.display())
+                    format!(
+                        "failed to remove skill config/data directory {}",
+                        data_dir.display()
+                    )
                 })?;
                 info!(skill_id, dir = %data_dir.display(), "removed skill config and data directory");
             }
@@ -1001,7 +1012,7 @@ impl SkillManager {
         if let Some((addr, secret)) = target {
             let url = format!("http://{addr}/config/reload");
             let resp = self
-                .http
+                .local_http
                 .post(&url)
                 .header("authorization", format!("Bearer {secret}"))
                 .send()
@@ -1234,7 +1245,7 @@ impl SkillManager {
         for (_prio, skill_id, addr, secret) in candidates {
             let url = format!("http://{addr}/invoke/voice");
             match self
-                .http
+                .local_http
                 .post(&url)
                 .header("authorization", format!("Bearer {secret}"))
                 .json(&req)
@@ -1287,16 +1298,19 @@ impl SkillManager {
         };
 
         let url = format!("http://{addr}/invoke/media");
-        if let Err(err) = self
-            .http
+        // A media callback may synchronously POST media/play back to this same
+        // speaker. Never hold the speaker's audio slot waiting for that HTTP reply.
+        let request = self
+            .local_http
             .post(&url)
             .header("authorization", format!("Bearer {secret}"))
-            .json(&req)
-            .send()
-            .await
-        {
-            warn!(%skill_id, error = %err, "skill media event dispatch failed");
-        }
+            .json(&req);
+        let skill_id = skill_id.to_owned();
+        tokio::spawn(async move {
+            if let Err(err) = request.send().await.and_then(|r| r.error_for_status()) {
+                warn!(%skill_id,error=%err,"skill media event dispatch failed");
+            }
+        });
     }
 
     pub async fn dispatch_event(&self, req: EventInvokeRequest) {
@@ -1311,10 +1325,7 @@ impl SkillManager {
                 .filter(|s| {
                     s.enabled
                         && s.status == SkillRunStatus::Running
-                        && s.effective_triggers
-                            .events
-                            .iter()
-                            .any(|e| e == event_key)
+                        && s.effective_triggers.events.iter().any(|e| e == event_key)
                 })
                 .filter_map(|s| {
                     s.running.as_ref().map(|r| {
@@ -1331,7 +1342,7 @@ impl SkillManager {
         for (skill_id, addr, secret) in targets {
             let url = format!("http://{addr}/invoke/event");
             if let Err(err) = self
-                .http
+                .local_http
                 .post(&url)
                 .header("authorization", format!("Bearer {secret}"))
                 .json(&req)
@@ -1357,7 +1368,10 @@ impl SkillManager {
         let listen_addr = {
             let map = self.skills.read().await;
             let Some(skill) = map.get(skill_id) else {
-                return Err((StatusCode::NOT_FOUND, format!("skill `{skill_id}` not found")));
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("skill `{skill_id}` not found"),
+                ));
             };
             if !skill.enabled || skill.status != SkillRunStatus::Running {
                 return Err((
@@ -1385,12 +1399,17 @@ impl SkillManager {
             target_url.push_str(q);
         }
 
-        let mut req_builder = self.proxy_http.request(method, &target_url).body(body);
+        let mut req_builder = self.local_http.request(method, &target_url).body(body);
         for (name, value) in headers.iter() {
             let lower = name.as_str().to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
-                "host" | "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "content-length"
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
             ) {
                 continue;
             }
@@ -1434,7 +1453,10 @@ impl SkillManager {
         let ui_root = {
             let map = self.skills.read().await;
             let Some(skill) = map.get(skill_id) else {
-                return Err((StatusCode::NOT_FOUND, format!("skill `{skill_id}` not found")));
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("skill `{skill_id}` not found"),
+                ));
             };
             let Some(ui_dir) = &skill.manifest.ui_dir else {
                 return Err((StatusCode::NOT_FOUND, "skill has no ui_dir".to_string()));
@@ -1442,8 +1464,12 @@ impl SkillManager {
             skill.dir.join(ui_dir)
         };
 
-        let canonical_root = std::fs::canonicalize(&ui_root)
-            .map_err(|_| (StatusCode::NOT_FOUND, "skill ui directory missing".to_string()))?;
+        let canonical_root = std::fs::canonicalize(&ui_root).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "skill ui directory missing".to_string(),
+            )
+        })?;
 
         let rel_clean = rel_path.trim_start_matches('/');
         let rel = if rel_clean.is_empty() {
@@ -1483,13 +1509,25 @@ impl SkillManager {
         let (skill_dir, icon_rel) = {
             let map = self.skills.read().await;
             let Some(skill) = map.get(skill_id) else {
-                return Err((StatusCode::NOT_FOUND, format!("skill `{skill_id}` not found")));
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("skill `{skill_id}` not found"),
+                ));
             };
-            let Some(icon) = skill.manifest.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(icon) = skill
+                .manifest
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return Err((StatusCode::NOT_FOUND, "skill has no icon".to_string()));
             };
             if !is_relative_icon_path(icon) {
-                return Err((StatusCode::NOT_FOUND, "skill icon is not a local file".to_string()));
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "skill icon is not a local file".to_string(),
+                ));
             }
             (skill.dir.clone(), icon.to_string())
         };
@@ -1811,8 +1849,10 @@ impl SkillManager {
             )
         };
 
-        let data_dir = self.store.skill_data_dir(skill_id);
-        let config_path = self.store.skill_config_path(skill_id);
+        // Setup and the skill run in the package directory, not the server's cwd.
+        // config.json may not exist until the skill is configured for the first time.
+        let data_dir = std::path::absolute(self.store.skill_data_dir(skill_id))?;
+        let config_path = std::path::absolute(self.store.skill_config_path(skill_id))?;
         std::fs::create_dir_all(&data_dir)?;
 
         // If the manifest declares a one-time `setup` command (e.g. `uv sync`) and it has not
@@ -1876,7 +1916,26 @@ impl SkillManager {
         data_dir: PathBuf,
         config_path: PathBuf,
     ) -> Result<()> {
-        let bin_path = resolve_entrypoint(&skill_dir, &entrypoint)?;
+        let result = self
+            .launch_skill(skill_id, &skill_dir, &entrypoint, &data_dir, &config_path)
+            .await;
+        if let Err(err) = &result {
+            self.mark_error(skill_id, format!("{err:#}")).await;
+        }
+        result
+    }
+
+    async fn launch_skill(
+        self: &Arc<Self>,
+        skill_id: &str,
+        skill_dir: &Path,
+        entrypoint: &str,
+        data_dir: &Path,
+        config_path: &Path,
+    ) -> Result<()> {
+        // Resolve both package scripts and target/{debug,release} before changing cwd.
+        // Keep symlink names intact for the multi-call launcher.
+        let bin_path = std::path::absolute(resolve_entrypoint(skill_dir, entrypoint)?)?;
         let port = allocate_loopback_port()?;
         let listen_addr = format!("127.0.0.1:{port}");
         let secret = Uuid::new_v4().to_string();
@@ -1894,13 +1953,13 @@ impl SkillManager {
         );
 
         let mut child = Command::new(&bin_path)
-            .current_dir(&skill_dir)
+            .current_dir(skill_dir)
             .env(env_vars::SKILL_ID, skill_id)
             .env(env_vars::SKILL_LISTEN_ADDR, &listen_addr)
             .env(env_vars::CORE_API_URL, &self.core_api_url)
             .env(env_vars::SKILL_SECRET, &secret)
-            .env(env_vars::DATA_DIR, &data_dir)
-            .env(env_vars::CONFIG_PATH, &config_path)
+            .env(env_vars::DATA_DIR, data_dir)
+            .env(env_vars::CONFIG_PATH, config_path)
             .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1922,8 +1981,13 @@ impl SkillManager {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let health_url = format!("http://{listen_addr}/health");
-        let ready =
-            wait_for_skill_health(&self.http, &health_url, &child, Duration::from_secs(6)).await;
+        let ready = wait_for_skill_health(
+            &self.local_http,
+            &health_url,
+            &child,
+            Duration::from_secs(6),
+        )
+        .await;
 
         let initial_dynamic = match ready {
             Ok(dyn_trigs) => dyn_trigs,
@@ -1939,7 +2003,6 @@ impl SkillManager {
                     },
                 )
                 .await;
-                self.mark_error(skill_id, err.to_string()).await;
                 return Err(err);
             }
         };
@@ -1973,7 +2036,11 @@ impl SkillManager {
             status: "running".to_string(),
             error: None,
         });
-        self.append_log(skill_id, "system", format!("skill healthy on {listen_addr}"));
+        self.append_log(
+            skill_id,
+            "system",
+            format!("skill healthy on {listen_addr}"),
+        );
 
         let mgr = self.clone();
         let id_owned = skill_id.to_string();
@@ -2102,7 +2169,7 @@ async fn monitor_skill_process(
                 }
 
                 let ok = mgr
-                    .http
+                    .local_http
                     .get(&health_url)
                     .timeout(Duration::from_secs(3))
                     .send()
@@ -2432,7 +2499,7 @@ fn verify_sha256_hex(bytes: &[u8], expected: &str) -> Result<()> {
     if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("invalid expected sha256 digest: must be 64 hex characters");
     }
-    let actual = xa_protocol::sha256_hex(bytes);
+    let actual = xa_agent_protocol::sha256_hex(bytes);
     if actual != clean {
         bail!("SHA-256 校验失败: 期望 {clean}, 实际 {actual}");
     }
@@ -2513,7 +2580,7 @@ fn append_log_entry(
         .entry(skill_id.to_string())
         .or_insert_with(|| VecDeque::with_capacity(64));
     buf.push_back(SkillLogEntry {
-        ts_ms: xa_protocol::now_ms(),
+        ts_ms: xa_agent_protocol::now_ms(),
         stream: stream.to_string(),
         line,
     });
@@ -2614,7 +2681,7 @@ fn guess_mime(path: &Path) -> &'static str {
 }
 
 fn compute_setup_stamp(version: &str, setup_cmd: &str) -> String {
-    xa_protocol::sha256_hex(format!("{version}\n{setup_cmd}").as_bytes())
+    xa_agent_protocol::sha256_hex(format!("{version}\n{setup_cmd}").as_bytes())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2719,10 +2786,16 @@ async fn run_skill_setup_then_start(
             };
             if let Some((dir, entrypoint)) = launch_info {
                 if let Err(err) = mgr
-                    .spawn_skill_entrypoint_locked(&skill_id, dir, entrypoint, data_dir, config_path)
+                    .spawn_skill_entrypoint_locked(
+                        &skill_id,
+                        dir,
+                        entrypoint,
+                        data_dir,
+                        config_path,
+                    )
                     .await
                 {
-                    warn!(%skill_id, error = %err, "failed to start skill after setup");
+                    warn!(%skill_id, error = %format!("{err:#}"), "failed to start skill after setup");
                 }
             }
         }
@@ -2794,7 +2867,8 @@ mod tests {
         let mut legacy = entry.clone();
         legacy.assets.clear();
         legacy.download_url = Some("skills/demo.zip".to_string());
-        let base = reqwest::Url::parse("https://lanx-x.github.io/xa-buddy-registry/index.json").ok();
+        let base =
+            reqwest::Url::parse("https://lanx-x.github.io/xa-buddy-registry/index.json").ok();
         let m4 = select_compatible_asset("macos", "aarch64", "darwin", &legacy, base.as_ref());
         assert!(m4.compatible);
         assert_eq!(m4.matched_platform.as_deref(), Some("any"));
@@ -2807,7 +2881,7 @@ mod tests {
     #[test]
     fn verifies_sha256_hex_strictly() {
         let data = b"hello xa-buddy registry";
-        let digest = xa_protocol::sha256_hex(data);
+        let digest = xa_agent_protocol::sha256_hex(data);
         assert!(verify_sha256_hex(data, &digest).is_ok());
         assert!(verify_sha256_hex(data, &digest.to_ascii_uppercase()).is_ok());
         assert!(verify_sha256_hex(data, &"0".repeat(64)).is_err());
@@ -3017,207 +3091,4 @@ fn validate_binary_for_host(bytes: &[u8], info: &SkillDeployInfo) -> Result<()> 
         _ => {}
     }
     Ok(())
-}
-
-// ============================================================================
-// Generic Per-Device Multi-Turn Voice Session Manager (Zero Business Coupling)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct ActiveVoiceSession {
-    skill_id: String,
-    generation: u64,
-    expires_at: tokio::time::Instant,
-}
-
-/// Manages active per-device multi-turn voice sessions requested by skills via
-/// `VoiceInvokeResponse::continue_session`. Completely business-agnostic.
-pub struct VoiceSessionManager {
-    sessions: std::sync::RwLock<HashMap<String, ActiveVoiceSession>>,
-    next_gen: std::sync::atomic::AtomicU64,
-}
-
-impl Default for VoiceSessionManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VoiceSessionManager {
-    pub fn new() -> Self {
-        Self {
-            sessions: std::sync::RwLock::new(HashMap::new()),
-            next_gen: std::sync::atomic::AtomicU64::new(1),
-        }
-    }
-
-    /// Returns the skill ID owning an unexpired voice session on `device_id`.
-    pub fn active_skill(&self, device_id: &str) -> Option<String> {
-        let now = tokio::time::Instant::now();
-        let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(device_id)
-            .filter(|s| s.expires_at > now)
-            .map(|s| s.skill_id.clone())
-    }
-
-    /// Checks whether `generation` is still the current unexpired session on `device_id`.
-    pub fn is_generation_current(&self, device_id: &str, generation: u64) -> bool {
-        let now = tokio::time::Instant::now();
-        let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(device_id)
-            .map(|s| s.generation == generation && s.expires_at > now)
-            .unwrap_or(false)
-    }
-
-    /// Activates or renews a multi-turn voice session for `(device_id, skill_id)` and
-    /// enables edge voice capture on `driver`. Returns the session generation token.
-    pub async fn activate(
-        self: &Arc<Self>,
-        device_id: String,
-        skill_id: String,
-        timeout: Duration,
-        driver: Option<Arc<dyn xa_driver::SpeakerDriver>>,
-    ) -> u64 {
-        let generation = self
-            .next_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let expires_at = tokio::time::Instant::now() + timeout;
-        {
-            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                device_id.clone(),
-                ActiveVoiceSession {
-                    skill_id: skill_id.clone(),
-                    generation,
-                    expires_at,
-                },
-            );
-        }
-        info!(
-            %device_id,
-            %skill_id,
-            timeout_secs = timeout.as_secs(),
-            "activated multi-turn voice session"
-        );
-        if let Some(ref drv) = driver {
-            if let Err(err) = drv.set_voice_capture(true).await {
-                warn!(%device_id, error = %err, "failed to enable speaker voice capture");
-            }
-        }
-
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            let expired = {
-                let mut guard = me.sessions.write().unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .get(&device_id)
-                    .map(|s| s.generation == generation)
-                    .unwrap_or(false)
-                {
-                    guard.remove(&device_id);
-                    true
-                } else {
-                    false
-                }
-            };
-            if expired {
-                info!(%device_id, %skill_id, "multi-turn voice session timed out");
-                if let Some(ref drv) = driver {
-                    let _ = drv.set_voice_capture(false).await;
-                }
-            }
-        });
-
-        generation
-    }
-
-    /// Clears any active voice session on `device_id` and disables edge voice capture.
-    pub async fn clear(
-        &self,
-        device_id: &str,
-        driver: Option<Arc<dyn xa_driver::SpeakerDriver>>,
-    ) {
-        let removed = {
-            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            guard.remove(device_id)
-        };
-        if let Some(prev) = removed {
-            info!(
-                %device_id,
-                skill_id = %prev.skill_id,
-                "cleared multi-turn voice session"
-            );
-            if let Some(ref drv) = driver {
-                let _ = drv.set_voice_capture(false).await;
-            }
-        }
-    }
-
-    /// Clears all active voice sessions owned by `skill_id` (e.g. when a skill stops).
-    pub async fn clear_for_skill(&self, skill_id: &str, devices: &crate::devices::DeviceManager) {
-        let affected: Vec<String> = {
-            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = guard
-                .iter()
-                .filter(|(_, s)| s.skill_id == skill_id)
-                .map(|(dev, _)| dev.clone())
-                .collect();
-            for dev in &ids {
-                guard.remove(dev);
-            }
-            ids
-        };
-        for dev_id in affected {
-            info!(device_id = %dev_id, %skill_id, "cleared multi-turn voice session on skill stop");
-            if let Some(drv) = devices.get_driver(&dev_id) {
-                let _ = drv.set_voice_capture(false).await;
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod voice_session_tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn session_activates_renews_and_expires() {
-        let mgr = Arc::new(VoiceSessionManager::new());
-        let g1 = mgr
-            .activate("dev-1".into(), "demo".into(), Duration::from_secs(30), None)
-            .await;
-        assert_eq!(mgr.active_skill("dev-1").as_deref(), Some("demo"));
-        assert!(mgr.is_generation_current("dev-1", g1));
-
-        tokio::time::advance(Duration::from_secs(20)).await;
-        let g2 = mgr
-            .activate("dev-1".into(), "demo".into(), Duration::from_secs(30), None)
-            .await;
-        assert!(!mgr.is_generation_current("dev-1", g1));
-        assert!(mgr.is_generation_current("dev-1", g2));
-
-        // Original timer fires at t=30s — must NOT clear renewed session g2
-        tokio::time::advance(Duration::from_secs(15)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(mgr.active_skill("dev-1").as_deref(), Some("demo"));
-
-        // Renewed timer fires at t=50s
-        tokio::time::advance(Duration::from_secs(20)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(mgr.active_skill("dev-1"), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn session_clear_removes_immediately() {
-        let mgr = Arc::new(VoiceSessionManager::new());
-        let g1 = mgr
-            .activate("dev-1".into(), "demo".into(), Duration::from_secs(60), None)
-            .await;
-        mgr.clear("dev-1", None).await;
-        assert_eq!(mgr.active_skill("dev-1"), None);
-        assert!(!mgr.is_generation_current("dev-1", g1));
-    }
 }

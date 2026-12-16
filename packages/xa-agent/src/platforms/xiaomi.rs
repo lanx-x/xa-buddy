@@ -17,8 +17,8 @@ use tracing::debug;
 #[cfg(target_os = "linux")]
 use tracing::{info, warn};
 #[cfg(target_os = "linux")]
-use xa_protocol::{AgentMessage, PcmFrame};
-use xa_protocol::{
+use xa_agent_protocol::{AgentMessage, PcmFrame};
+use xa_agent_protocol::{
     DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability, PlaybackStatus,
     SpeakerCapabilities,
 };
@@ -73,8 +73,8 @@ impl VoiceInput for XiaomiLogPollInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "xiaomi_log_poll".to_string(),
-            label: "小米日志监听".to_string(),
-            description: "原厂拾音+识别, 本地轮询日志获取语音内容, 官方响应和本地响应两者抢答"
+            label: "小爱语音监听".to_string(),
+            description: "从音箱记录中读取指令。小爱和技能可能同时回答。"
                 .to_string(),
             kind: InputKind::Transcript,
             diagram_svg: Some(XIAOMI_LOG_POLL_SVG.to_string()),
@@ -166,8 +166,8 @@ impl VoiceInput for XiaomiAivsHookInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "xiaomi_aivs_hook".to_string(),
-            label: "小米进程劫持".to_string(),
-            description: "原厂拾音+识别, 结果返回音箱时, 根据规则丢弃官方响应".to_string(),
+            label: "小爱语音接管".to_string(),
+            description: "使用小爱的语音识别，匹配的指令由技能优先回答。".to_string(),
             kind: InputKind::Transcript,
             diagram_svg: Some(XIAOMI_AIVS_HOOK_SVG.to_string()),
         }
@@ -253,8 +253,8 @@ impl VoiceInput for XiaomiAecUplinkInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "xiaomi_aec_uplink".to_string(),
-            label: "原厂拾音, 独立识别".to_string(),
-            description: "原厂拾音, 发送给第三方语音引擎识别. 独立唤醒词及响应链路".to_string(),
+            label: "独立语音识别".to_string(),
+            description: "使用自建语音引擎，支持自定义唤醒词。".to_string(),
             kind: InputKind::AudioStream,
             diagram_svg: Some(XIAOMI_AEC_UPLINK_SVG.to_string()),
         }
@@ -372,9 +372,9 @@ async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
     }
 
     std::fs::create_dir_all(PNS_HOOK_DIR)?;
-    let desired_sha = xa_protocol::sha256_hex(so_bytes);
+    let desired_sha = xa_agent_protocol::sha256_hex(so_bytes);
     let existing_matches = std::fs::read(PNS_HOOK_SO_PATH)
-        .map(|b| xa_protocol::sha256_hex(&b) == desired_sha)
+        .map(|b| xa_agent_protocol::sha256_hex(&b) == desired_sha)
         .unwrap_or(false);
 
     if !existing_matches {
@@ -627,10 +627,11 @@ impl SpeakerPlatform for XiaomiPlatform {
         "xiaomi"
     }
 
-    async fn device_info(&self, ws_port: u16, id_override: Option<&str>) -> DeviceInfo {
-        let mut info = self.executor.read_device_info(ws_port, id_override).await;
+    async fn device_info(&self, id_override: Option<&str>) -> DeviceInfo {
+        let mut info = self.executor.read_device_info(id_override).await;
         info.vendor = self.vendor().to_string();
         info.speaker_caps = SpeakerCapabilities {
+                reopen_mic:true,capture_all:true,send_udp:true,
             inputs: self.voice_inputs().iter().map(|i| i.descriptor()).collect(),
             outputs: self.output.capabilities(),
         };
@@ -658,9 +659,9 @@ impl SpeakerPlatform for XiaomiPlatform {
         self.media.clone()
     }
 
-    async fn set_indicator(&self, state: xa_protocol::IndicatorState) -> Result<()> {
+    async fn set_indicator(&self, state: xa_agent_protocol::IndicatorState) -> Result<()> {
         use std::sync::atomic::Ordering;
-        use xa_protocol::IndicatorState;
+        use xa_agent_protocol::IndicatorState;
         match state {
             IndicatorState::Listening => {
                 // Pause active media via normal `pause` (keeps HTTP stream position instead of
@@ -804,7 +805,7 @@ const XIAOMI_AIVS_HOOK_SVG: &str = r##"<svg viewBox="0 0 284 74" width="100%" he
   <line x1="64" y1="32" x2="96" y2="32" stroke="var(--sd-stroke)" stroke-width="1.6"/>
   <circle r="3" cy="32" fill="var(--sd-stroke)"><animate attributeName="cx" values="67;93" dur="1.3s" repeatCount="indefinite"/></circle>
   <rect x="96" y="10" width="68" height="44" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.6"/>
-  <text x="130" y="29" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">进程劫持</text>
+  <text x="130" y="29" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">语音接管</text>
   <text x="130" y="43" text-anchor="middle" font-size="7.5" font-weight="600" fill="var(--sd-accent)">按规则过滤</text>
   <line x1="130" y1="54" x2="130" y2="65" stroke="var(--sd-warn)" stroke-width="1.4" stroke-dasharray="2 2"/>
   <circle cx="130" cy="64" r="5" fill="var(--sd-warn)" opacity="0.22"><animate attributeName="r" values="4;6.5;4" dur="1.6s" repeatCount="indefinite"/></circle>

@@ -5,19 +5,49 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use xa_protocol::skill::{DriverMode, SkillTriggers};
+use xa_skill_protocol::{BackendKind, SkillTriggers};
+
+/// Durable bindings. Credentials belong to their account, never to a public snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum BackendBinding {
+    Agent {
+        external_id: String,
+        secret: Option<String>,
+    },
+    XiaomiCloud {
+        account_id: String,
+        device: xa_backend::XiaomiCloudDevice,
+    },
+}
+impl SpeakerConfig {
+    pub fn cloud(&self) -> Option<(&str, &xa_backend::XiaomiCloudDevice)> {
+        self.bindings.iter().find_map(|b| match b {
+            BackendBinding::XiaomiCloud { account_id, device } => {
+                Some((account_id.as_str(), device))
+            }
+            _ => None,
+        })
+    }
+    pub fn has_agent(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| matches!(b, BackendBinding::Agent { .. }))
+    }
+    pub fn agent_secret(&self) -> Option<&str> {
+        self.bindings.iter().find_map(|b| match b {
+            BackendBinding::Agent { secret, .. } => secret.as_deref(),
+            _ => None,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceRecord {
+pub struct SpeakerConfig {
     pub device_id: String,
     pub name: String,
-    pub mode: DriverMode,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default = "default_ws_port")]
-    pub ws_port: u16,
-    #[serde(default)]
-    pub secret: Option<String>,
+    pub mode: BackendKind,
+    pub bindings: Vec<BackendBinding>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -27,17 +57,7 @@ pub struct DeviceRecord {
     #[serde(default)]
     pub sn: Option<String>,
     #[serde(default)]
-    pub cloud_device: Option<xa_driver::XiaomiCloudDevice>,
-    #[serde(default)]
-    pub cloud_account_id: Option<String>,
-    #[serde(default)]
-    pub has_reverse: bool,
-    #[serde(default)]
     pub hidden: bool,
-}
-
-fn default_ws_port() -> u16 {
-    xa_protocol::AGENT_DEFAULT_WS_PORT
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,32 +278,32 @@ impl PersistentStore {
         self.skill_data_dir(skill_id).join("config.json")
     }
 
-    pub fn load_devices(&self) -> Result<Vec<DeviceRecord>> {
+    pub fn load_devices(&self) -> Result<Vec<SpeakerConfig>> {
         self.load_json_or_default(&self.root.join("devices.json"))
     }
 
-    pub fn save_devices(&self, devices: &[DeviceRecord]) -> Result<()> {
+    pub fn save_devices(&self, devices: &[SpeakerConfig]) -> Result<()> {
         self.save_json_atomic(&self.root.join("devices.json"), &devices)
     }
 
-    pub fn load_xiaomi_cloud_accounts(&self) -> Result<Vec<xa_driver::XiaomiCloudCredentials>> {
+    pub fn load_xiaomi_cloud_accounts(&self) -> Result<Vec<xa_backend::XiaomiCloudCredentials>> {
         let path = self.root.join("xiaomi_cloud.json");
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {path:?}"))?;
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("failed to read {path:?}"))?;
         if raw.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let accounts = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse {path:?}"))?;
+        let accounts =
+            serde_json::from_str(&raw).with_context(|| format!("failed to parse {path:?}"))?;
         Ok(accounts)
     }
 
     pub fn save_xiaomi_cloud_accounts(
         &self,
-        accounts: &[xa_driver::XiaomiCloudCredentials],
+        accounts: &[xa_backend::XiaomiCloudCredentials],
     ) -> Result<()> {
         let path = self.root.join("xiaomi_cloud.json");
         if accounts.is_empty() {
@@ -369,8 +389,8 @@ impl PersistentStore {
         if !path.exists() {
             return Ok(T::default());
         }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {path:?}"))?;
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("failed to read {path:?}"))?;
         if raw.trim().is_empty() {
             return Ok(T::default());
         }

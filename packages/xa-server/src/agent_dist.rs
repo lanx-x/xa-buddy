@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -113,9 +113,11 @@ pub fn inspect_hosted_agent(data_dir: &Path, requested_arch: Option<&str>) -> Ho
     let binary_bytes = std::fs::read(&path).ok();
     let sha256 = binary_bytes
         .as_deref()
-        .map(xa_protocol::sha256_hex)
+        .map(xa_agent_protocol::sha256_hex)
         .or(meta.sha256);
-    let embedded_ver = binary_bytes.as_deref().and_then(extract_embedded_agent_version);
+    let embedded_ver = binary_bytes
+        .as_deref()
+        .and_then(extract_embedded_agent_version);
     let version = if let Some(ver) = embedded_ver {
         ver
     } else if source == "uploaded" {
@@ -150,7 +152,10 @@ fn extract_embedded_agent_version(bytes: &[u8]) -> Option<String> {
     const PREFIX: &[u8] = b"XA_AGENT_VER=";
     let pos = bytes.windows(PREFIX.len()).position(|w| w == PREFIX)?;
     let rest = &bytes[pos + PREFIX.len()..];
-    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len().min(64));
+    let end = rest
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(rest.len().min(64));
     let s = std::str::from_utf8(&rest[..end.min(64)]).ok()?.trim();
     if s.is_empty() {
         None
@@ -166,7 +171,10 @@ pub fn save_uploaded_binary(
     bytes: &[u8],
 ) -> Result<HostedAgentInfo> {
     if bytes.len() < 4096 {
-        bail!("上传的文件过小（{} 字节），不是有效的 xa-agent 可执行文件", bytes.len());
+        bail!(
+            "上传的文件过小（{} 字节），不是有效的 xa-agent 可执行文件",
+            bytes.len()
+        );
     }
     if bytes.len() > MAX_AGENT_BINARY_BYTES {
         bail!("文件超过 64 MiB 大小限制");
@@ -177,7 +185,7 @@ pub fn save_uploaded_binary(
         .with_context(|| format!("failed to create {}", agent_dir.display()))?;
 
     let norm_arch = normalize_arch(arch);
-    let sha256 = xa_protocol::sha256_hex(bytes);
+    let sha256 = xa_agent_protocol::sha256_hex(bytes);
     let ver = version
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -254,20 +262,33 @@ pub fn derive_reverse_ws_url(server_base_url: &str) -> (String, bool) {
 /// Renders a POSIX `sh` bootstrap script compatible with LX06 OpenWrt BusyBox `ash`.
 pub fn render_install_script(
     server_base_url: &str,
-    ws_port: u16,
-    secret: Option<&str>,
+    requires_secret: bool,
     device_id: Option<&str>,
 ) -> String {
     let base = escape_sh_single(server_base_url.trim_end_matches('/'));
     let (reverse_ws_url, allow_insecure_ws) = derive_reverse_ws_url(server_base_url);
-    let reverse_ws_escaped = reverse_ws_url.replace('"', "\\\"");
-    let secret_line = match secret.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sec) => format!("secret = \"{}\"", sec.replace('"', "\\\"")),
-        None => "# secret = \"\"".to_string(),
-    };
-    let device_id_line = match device_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => format!("device_id = \"{}\"", id.replace('"', "\\\"")),
-        None => "# device_id = \"\"".to_string(),
+    let reverse_ws_escaped = serde_json::to_string(&reverse_ws_url).unwrap();
+    let device_id_line = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("device_id = {}", serde_json::to_string(id).unwrap()))
+        .unwrap_or_default();
+    let prompt = if requires_secret {
+        r#"
+if [ -z "$XA_AGENT_SECRET" ]; then
+  printf '请输入服务器连接密钥：' >/dev/tty
+  saved_tty=$(stty -g </dev/tty)
+  trap 'stty "$saved_tty" </dev/tty' EXIT
+  stty -echo </dev/tty
+  IFS= read -r XA_AGENT_SECRET </dev/tty
+  stty "$saved_tty" </dev/tty
+  trap - EXIT
+  printf '\n' >/dev/tty
+fi
+[ -n "$XA_AGENT_SECRET" ] || exit 1
+"#
+    } else {
+        ""
     };
 
     format!(
@@ -275,7 +296,8 @@ pub fn render_install_script(
 set -eu
 
 SERVER_URL='{base}'
-WS_PORT='{ws_port}'
+XA_AGENT_SECRET=${{XA_AGENT_SECRET:-}}
+{prompt}
 
 echo "==> [xa-agent] Detecting environment..."
 RAW_ARCH="$(uname -m 2>/dev/null || echo aarch64)"
@@ -326,6 +348,9 @@ cp "$TMP_PATH" "$BIN_PATH"
 chmod 755 "$BIN_PATH"
 rm -f "$TMP_PATH"
 
+umask 077
+touch "$CFG_PATH"
+chmod 600 "$CFG_PATH"
 cat > "$CFG_PATH" <<'EOF'
 {device_id_line}
 
@@ -339,21 +364,15 @@ default_interrupt_mode = "soft"
 suppress_mute_volume = true
 suppress_ttl_ms = 12000
 
-[listen]
-enabled = true
-bind_addr = "0.0.0.0:{ws_port}"
-{secret_line}
-
-[discovery]
-enabled = true
-udp_port = 19090
-
-[[remote_servers]]
-id = "primary"
-url = "{reverse_ws_escaped}"
+[server]
+url = {reverse_ws_escaped}
 allow_insecure_ws = {allow_insecure_ws}
-{secret_line}
 EOF
+if [ -n "$XA_AGENT_SECRET" ]; then
+  escaped=$(printf '%s' "$XA_AGENT_SECRET" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  printf 'secret = "%s"\n' "$escaped" >> "$CFG_PATH"
+fi
+unset XA_AGENT_SECRET
 
 START_SCRIPT="$INSTALL_DIR/start.sh"
 cat > "$START_SCRIPT" <<EOF
@@ -385,11 +404,54 @@ echo "==> [xa-agent] Starting xa-agent in background..."
 sleep 1
 
 if ps 2>/dev/null | grep -v grep | grep -q "$BIN_PATH"; then
-  echo "✅ xa-agent is running! (dir: $INSTALL_DIR, port: $WS_PORT)"
+  echo "✅ xa-agent is running! (dir: $INSTALL_DIR)"
   echo "   Logs: tail -f $LOG_PATH"
 else
   echo "⚠️  xa-agent started, check logs if not visible in ps: tail -n 30 $LOG_PATH"
 fi
 "#
     )
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    #[test]
+    fn installer_has_one_server_and_no_embedded_credentials() {
+        for (url, ws, prompt) in [
+            (
+                "https://example.local",
+                "wss://example.local/api/v1/agent/ws",
+                true,
+            ),
+            (
+                "http://example.local:37890",
+                "ws://example.local:37890/api/v1/agent/ws",
+                false,
+            ),
+        ] {
+            let script = render_install_script(url, prompt, Some("speaker-01"));
+            let raw = script
+                .split_once("<<'EOF'\n")
+                .unwrap()
+                .1
+                .split_once("\nEOF")
+                .unwrap()
+                .0;
+            let config: toml::Value = toml::from_str(raw).unwrap();
+            assert_eq!(config["server"]["url"].as_str(), Some(ws));
+            assert_eq!(
+                config["server"]["allow_insecure_ws"].as_bool(),
+                Some(!prompt)
+            );
+            assert!(config["server"].get("secret").is_none());
+            assert_eq!(script.contains("read -r XA_AGENT_SECRET"), prompt);
+            assert!(std::process::Command::new("sh")
+                .args(["-n", "-c", &script])
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
 }

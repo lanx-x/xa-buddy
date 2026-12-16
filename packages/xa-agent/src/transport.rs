@@ -1,33 +1,24 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::Router;
-use axum::extract::State;
-use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::get;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::{debug, info, warn};
-use xa_protocol::{
+use xa_agent_protocol::{
     AgentMessage, DeviceInfo, Envelope, PcmFrame, PlaybackAction, PlaybackEvent, ServerMessage,
 };
 
-use crate::config::{AgentConfig, RemoteServerConfig};
+use crate::config::{AgentConfig, ServerConfig};
 use crate::executor::{self, SpeakerExecutor};
 use crate::platform::{DialogSignal, InputRouter, SpeakerPlatform};
-use crate::wol;
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const AUTO_STANDBY_DELAY: Duration = Duration::from_secs(60);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOUND_QUEUE_CAP: usize = 128;
@@ -40,20 +31,19 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 struct StandbyState {
     active: bool,
-    active_sessions: usize,
     playback_monitor: Option<(watch::Sender<bool>, JoinHandle<()>)>,
-    idle_timer: Option<JoinHandle<()>>,
 }
 
 /// Manages active vs zero-footprint standby mode for `xa-agent`.
 /// In standby, all hooks/bind-mounts are unmounted, voice inputs & playback pollers
-/// are stopped, and only the WS listener remains alive so the speaker behaves 100% stock.
+/// are stopped, and only the outbound connection remains alive so the speaker behaves 100% stock.
 pub struct StandbyController {
     platform: Arc<dyn SpeakerPlatform>,
     inputs: InputRouter,
     event_tx: broadcast::Sender<AgentMessage>,
     poll_interval: Duration,
     state: AsyncMutex<StandbyState>,
+    playback: watch::Sender<Option<String>>,
 }
 
 impl StandbyController {
@@ -68,81 +58,38 @@ impl StandbyController {
             inputs,
             event_tx,
             poll_interval,
+            playback: watch::channel(None).0,
             state: AsyncMutex::new(StandbyState {
                 active: false,
-                active_sessions: 0,
                 playback_monitor: None,
-                idle_timer: None,
             }),
         })
     }
 
-    pub async fn on_session_connected(self: &Arc<Self>) {
-        let should_wake = {
-            let mut st = self.state.lock().await;
-            st.active_sessions += 1;
-            if let Some(timer) = st.idle_timer.take() {
-                timer.abort();
-            }
-            if !st.active {
-                st.active = true;
-                let (stop_tx, stop_rx) = watch::channel(false);
-                let handle = executor::spawn_playback_monitor(
-                    self.platform.media_control(),
-                    self.poll_interval,
-                    self.event_tx.clone(),
-                    stop_rx,
-                );
-                st.playback_monitor = Some((stop_tx, handle));
-                true
-            } else {
-                false
-            }
-        };
-
-        if should_wake {
-            info!("xa-agent waking from standby mode (server connected)");
-            let default_input = self.platform.default_input_id();
-            match self
-                .inputs
-                .switch_to(default_input, serde_json::Value::Null)
-                .await
-            {
-                Ok((active, detail)) => {
-                    info!(%active, %detail, "voice input provider activated after standby wake");
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to activate voice input provider on wake");
-                }
-            }
-        }
-    }
-
-    pub async fn on_session_disconnected(self: &Arc<Self>) {
+    pub async fn activate(&self) -> anyhow::Result<()> {
         let mut st = self.state.lock().await;
-        st.active_sessions = st.active_sessions.saturating_sub(1);
-        if st.active_sessions == 0 && st.active && st.idle_timer.is_none() {
-            let me = Arc::clone(self);
-            st.idle_timer = Some(tokio::spawn(async move {
-                tokio::time::sleep(AUTO_STANDBY_DELAY).await;
-                let should_sleep = {
-                    let st = me.state.lock().await;
-                    st.active_sessions == 0 && st.active
-                };
-                if should_sleep {
-                    me.enter_standby("idle timeout with no connected xa-server")
-                        .await;
-                }
-            }));
+        if st.active {
+            return Ok(());
         }
+        self.inputs
+            .switch_to(self.platform.default_input_id(), serde_json::Value::Null)
+            .await?;
+        let (tx, rx) = watch::channel(false);
+        let handle = executor::spawn_playback_monitor(
+            self.platform.media_control(),
+            self.poll_interval,
+            self.event_tx.clone(),
+            self.playback.subscribe(),
+            rx,
+        );
+        st.playback_monitor = Some((tx, handle));
+        st.active = true;
+        Ok(())
     }
 
     pub async fn enter_standby(&self, reason: &str) {
         let monitor = {
             let mut st = self.state.lock().await;
-            if let Some(timer) = st.idle_timer.take() {
-                timer.abort();
-            }
             if !st.active {
                 None
             } else {
@@ -156,12 +103,17 @@ impl StandbyController {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
 
+        self.playback.send_replace(None);
         self.inputs.shutdown().await;
         for input in self.platform.voice_inputs() {
             let _ = input.stop().await;
         }
-        self.platform.audio_output().pcm_streams().cancel_all().await;
-        info!(%reason, "xa-agent entered standby mode (hooks unmounted, pollers stopped, WS listener ready)");
+        self.platform
+            .audio_output()
+            .pcm_streams()
+            .cancel_all()
+            .await;
+        info!(%reason, "xa-agent entered standby mode (hooks unmounted, pollers stopped, outbound connection ready)");
     }
 }
 
@@ -183,8 +135,9 @@ impl AgentRuntime {
     async fn interrupt_all(
         &self,
         dialog_id: Option<&str>,
-        mode: xa_protocol::InterruptMode,
+        mode: xa_agent_protocol::InterruptMode,
     ) -> anyhow::Result<()> {
+        self.standby.playback.send_replace(None);
         self.platform.audio_output().stop_all(dialog_id, mode).await
     }
 
@@ -239,13 +192,19 @@ impl AgentRuntime {
                         dialog_id: meta.dialog_id.as_deref(),
                     })
                     .await;
+                self.standby.playback.send_replace(None);
                 let res = self.platform.audio_output().play_url(&url).await;
+                if res.is_ok() {
+                    self.standby.playback.send_replace(meta.playback_id.clone());
+                }
                 if res.is_ok() {
                     if let Some(target_ms) = seek_ms.filter(|&ms| ms >= 2_000) {
                         let platform = Arc::clone(&self.platform);
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(1_200)).await;
-                            if let Err(err) = platform.media_control().seek_position(target_ms).await {
+                            if let Err(err) =
+                                platform.media_control().seek_position(target_ms).await
+                            {
                                 debug!(error = %err, target_ms, "deferred seek_position after play_url failed");
                             } else {
                                 info!(target_ms, "applied seek_ms resume position after play_url");
@@ -280,6 +239,7 @@ impl AgentRuntime {
                     match self.platform.media_control().playback_snapshot().await {
                         Ok(snap) => {
                             if let Some(state_msg) = encode_agent_msg(AgentMessage::PlaybackState {
+                                playback_id: self.standby.playback.borrow().clone(),
                                 status: snap.status,
                                 event: PlaybackEvent::StateChanged,
                                 position_ms: snap.position_ms,
@@ -299,12 +259,8 @@ impl AgentRuntime {
                     }
                 }
             },
-            ServerMessage::SendWol {
-                mac,
-                broadcast,
-                port,
-            } => {
-                let res = wol::send_wol(&mac, &broadcast, port).await;
+            ServerMessage::SendUdp(packet) => {
+                let res = crate::udp::send(&packet).await;
                 if !send_ack(out_tx, reply_to, res) {
                     let _ = session_cancel_tx.send(true);
                 }
@@ -319,7 +275,14 @@ impl AgentRuntime {
                     Ok((staged_tmp, exe_path)) => {
                         let restart_res =
                             SpeakerExecutor::schedule_detached_restart(&staged_tmp, &exe_path);
-                        let ack_ok = send_ack(out_tx, reply_to, restart_res.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}")));
+                        let ack_ok = send_ack(
+                            out_tx,
+                            reply_to,
+                            restart_res
+                                .as_ref()
+                                .map(|_| ())
+                                .map_err(|e| anyhow::anyhow!("{e}")),
+                        );
                         if restart_res.is_ok() {
                             // Brief delay so the ACK frame flushes over WebSocket before exit
                             let shutdown_tx = self.shutdown_tx.clone();
@@ -394,8 +357,6 @@ where
     FEncodeBin: Fn(Vec<u8>) -> M + Send + 'static,
     FDecode: Fn(M) -> IncomingFrame,
 {
-    runtime.standby.on_session_connected().await;
-
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_CAP);
     let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(32);
 
@@ -482,7 +443,9 @@ where
     // Dedicated bounded interrupt worker: bypasses long-running Speak/PlayUrl commands
     // while bounding concurrency and cancelling cleanly on session disconnect.
     let (int_tx, mut int_rx) =
-        mpsc::channel::<(String, Option<String>, xa_protocol::InterruptMode)>(INTERRUPT_QUEUE_CAP);
+        mpsc::channel::<(String, Option<String>, xa_agent_protocol::InterruptMode)>(
+            INTERRUPT_QUEUE_CAP,
+        );
     let mut int_cancel_rx = session_cancel_tx.subscribe();
     let int_output = runtime.platform.audio_output();
     let int_out_tx = out_tx.clone();
@@ -642,7 +605,7 @@ where
         .inputs
         .notify(DialogSignal::VoiceCapture { active: false })
         .await;
-    runtime.standby.on_session_disconnected().await;
+    runtime.standby.enter_standby("disconnected").await;
 
     session_result
 }
@@ -652,7 +615,7 @@ async fn handle_incoming_text(
     session_id: u64,
     raw: &str,
     cmd_tx: &mpsc::Sender<(String, ServerMessage)>,
-    int_tx: &mpsc::Sender<(String, Option<String>, xa_protocol::InterruptMode)>,
+    int_tx: &mpsc::Sender<(String, Option<String>, xa_agent_protocol::InterruptMode)>,
     out_tx: &mpsc::Sender<String>,
 ) -> bool {
     if raw.len() > MAX_CONTROL_TEXT_BYTES {
@@ -676,6 +639,17 @@ async fn handle_incoming_text(
     let reply_to = env.msg_id.clone();
     let default_mode = runtime.config.playback.default_interrupt_mode;
 
+    if !matches!(
+        &env.body,
+        ServerMessage::Activate
+            | ServerMessage::EnterStandby
+            | ServerMessage::Ping
+            | ServerMessage::Pong
+            | ServerMessage::SelfUpdate { .. }
+    ) && !runtime.standby.state.lock().await.active
+    {
+        return send_ack(out_tx, reply_to, Err(anyhow::anyhow!("agent in standby")));
+    }
     match env.body {
         ServerMessage::Ping => {
             if let Some(msg) = encode_agent_msg(AgentMessage::Pong) {
@@ -772,15 +746,10 @@ async fn handle_incoming_text(
             let res = runtime.platform.set_indicator(state).await;
             send_ack(out_tx, reply_to, res)
         }
+        ServerMessage::Activate => send_ack(out_tx, reply_to, runtime.standby.activate().await),
         ServerMessage::EnterStandby => {
-            info!(session_id, "received EnterStandby from server; cleaning up hooks and pollers");
-            runtime
-                .standby
-                .enter_standby("server switched device to Cloud mode")
-                .await;
-            let _ = send_ack(out_tx, reply_to, Ok(()));
-            // Close this session cleanly after writer flushes Ack
-            false
+            runtime.standby.enter_standby("requested by server").await;
+            send_ack(out_tx, reply_to, Ok(()))
         }
         ServerMessage::StreamEnd { stream_id } => {
             let res = runtime
@@ -816,7 +785,9 @@ async fn handle_incoming_text(
                 return send_ack(
                     out_tx,
                     reply_to,
-                    Err(anyhow::anyhow!("agent interrupt queue full or session closing")),
+                    Err(anyhow::anyhow!(
+                        "agent interrupt queue full or session closing"
+                    )),
                 );
             }
             true
@@ -836,106 +807,19 @@ fn enqueue_command(
         return send_ack(
             out_tx,
             reply_to,
-            Err(anyhow::anyhow!("agent command queue full or session closing")),
+            Err(anyhow::anyhow!(
+                "agent command queue full or session closing"
+            )),
         );
     }
     true
 }
 
-pub fn spawn_ws_listener(
-    listener: TcpListener,
-    runtime: AgentRuntime,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_connector(target: ServerConfig, runtime: AgentRuntime) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut shutdown_rx = runtime.shutdown.clone();
-        if let Ok(addr) = listener.local_addr() {
-            info!(%addr, "xa-agent WebSocket listener ready");
-        }
-        let app = Router::new()
-            .route("/ws", get(ws_upgrade_handler))
-            .route("/health", get(|| async { "ok" }))
-            .with_state(runtime);
-
-        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        if let Err(err) = server.await {
-            warn!(error = %err, "axum WebSocket listener stopped with error");
-        }
-    })
-}
-
-async fn ws_upgrade_handler(
-    ws: WebSocketUpgrade,
-    headers: HeaderMap,
-    State(runtime): State<AgentRuntime>,
-) -> impl IntoResponse {
-    if *runtime.shutdown.borrow() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-
-    if let Some(expected) = runtime
-        .config
-        .listen
-        .secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        let authorized = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
-            .unwrap_or(false);
-        if !authorized {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-    }
-
-    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
-        .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_axum_ws(socket, runtime))
-        .into_response()
-}
-
-async fn handle_axum_ws(socket: WebSocket, runtime: AgentRuntime) {
-    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    info!(session_id, "server connected to agent WebSocket listener");
-    let (ws_tx, ws_rx) = socket.split();
-
-    let _ = run_session(
-        session_id,
-        "listen-ws",
-        ws_tx,
-        ws_rx,
-        &runtime,
-        |s| AxumWsMsg::Text(s.into()),
-        |b| AxumWsMsg::Binary(b.into()),
-        |msg| match msg {
-            AxumWsMsg::Text(text) => IncomingFrame::Text(text.to_string()),
-            AxumWsMsg::Binary(bytes) => IncomingFrame::Binary(bytes.to_vec()),
-            AxumWsMsg::Close(_) => IncomingFrame::Close,
-            AxumWsMsg::Ping(_) | AxumWsMsg::Pong(_) => IncomingFrame::KeepAlive,
-        },
-    )
-    .await;
-
-    info!(session_id, "server disconnected from agent WebSocket listener");
-}
-
-pub fn spawn_reverse_connector(
-    target: RemoteServerConfig,
-    runtime: AgentRuntime,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut shutdown_rx = runtime.shutdown.clone();
-        let initial_backoff_ms = target.reconnect_initial_ms.max(200);
-        let max_backoff_ms = target.reconnect_max_ms.max(initial_backoff_ms);
+        let initial_backoff_ms = 1000u64;
+        let max_backoff_ms = 30_000u64;
         let mut backoff_ms = initial_backoff_ms;
 
         loop {
@@ -943,18 +827,18 @@ pub fn spawn_reverse_connector(
                 break;
             }
 
-            info!(server_id = %target.id, url = %target.url, "connecting to remote xa-server");
+            info!(url = %target.url, "connecting to remote xa-server");
             let mut connected = false;
             match run_reverse_session(&target, &runtime, &mut connected).await {
                 Ok(()) => {
-                    info!(server_id = %target.id, "remote session closed cleanly");
+                    info!("remote session closed cleanly");
                     backoff_ms = initial_backoff_ms;
                 }
                 Err(err) => {
                     if connected {
                         backoff_ms = initial_backoff_ms;
                     }
-                    warn!(server_id = %target.id, error = %err, backoff_ms, "remote session failed, will retry");
+                    warn!(error = %err, backoff_ms, "remote session failed, will retry");
                 }
             }
 
@@ -977,20 +861,16 @@ pub fn spawn_reverse_connector(
 }
 
 async fn run_reverse_session(
-    target: &RemoteServerConfig,
+    target: &ServerConfig,
     runtime: &AgentRuntime,
     connected: &mut bool,
 ) -> anyhow::Result<()> {
     let mut req = target.url.as_str().into_client_request()?;
-    req.headers_mut().insert(
-        "x-device-id",
-        runtime.device_info.device_id.parse()?,
-    );
+    req.headers_mut()
+        .insert("x-device-id", runtime.device_info.device_id.parse()?);
     if let Some(secret) = target.secret.as_deref().filter(|s| !s.is_empty()) {
-        req.headers_mut().insert(
-            "authorization",
-            format!("Bearer {secret}").parse()?,
-        );
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {secret}").parse()?);
     }
 
     let ws_cfg = WebSocketConfig::default()
@@ -1006,12 +886,12 @@ async fn run_reverse_session(
 
     *connected = true;
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    info!(session_id, server_id = %target.id, "connected to remote xa-server");
+    info!(session_id, "connected to remote xa-server");
     let (ws_tx, ws_rx) = ws_stream.split();
 
     run_session(
         session_id,
-        &target.id,
+        "server",
         ws_tx,
         ws_rx,
         runtime,
@@ -1050,17 +930,6 @@ fn send_ack(tx: &mpsc::Sender<String>, reply_to: String, res: anyhow::Result<()>
         }
     }
     true
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn add_jitter(base_ms: u64) -> u64 {

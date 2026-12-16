@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast};
 use tracing::{info, warn};
-use xa_protocol::{
+use xa_agent_protocol::{
     AgentMessage, DeviceInfo, InputProviderDesc, InterruptMode, OutputCapability, PlaybackStatus,
 };
 
@@ -119,13 +119,13 @@ pub trait MediaControl: Send + Sync {
 #[async_trait]
 pub trait SpeakerPlatform: Send + Sync {
     fn vendor(&self) -> &'static str;
-    async fn device_info(&self, ws_port: u16, id_override: Option<&str>) -> DeviceInfo;
+    async fn device_info(&self, id_override: Option<&str>) -> DeviceInfo;
     fn voice_inputs(&self) -> Vec<Arc<dyn VoiceInput>>;
     fn default_input_id(&self) -> &'static str;
     fn audio_output(&self) -> Arc<dyn AudioOutput>;
     fn media_control(&self) -> Arc<dyn MediaControl>;
     /// Optional hardware indicator / media-ducking hook for dialog states (LED ring, etc.).
-    async fn set_indicator(&self, _state: xa_protocol::IndicatorState) -> Result<()> {
+    async fn set_indicator(&self, _state: xa_agent_protocol::IndicatorState) -> Result<()> {
         Ok(())
     }
     /// Optional programmatic mic-reopen hook for hands-free multi-turn conversation.

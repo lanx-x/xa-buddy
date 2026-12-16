@@ -8,15 +8,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use xa_protocol::skill::DriverMode;
-use xa_protocol::{
+use xa_agent_protocol::{
     DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability, PlaybackAction,
     PlaybackEvent, PlaybackStatus, SpeakerCapabilities,
 };
+use xa_speaker_types::BackendKind;
 
 use crate::{
-    DriverError, DriverEvent, DriverResult, PcmStreamHandle, PcmStreamParams, PlayUrlCmd, SpeakCmd,
-    SpeakerDriver,
+    BackendError, BackendEvent, BackendResult, PcmStreamHandle, PcmStreamParams, PlayUrlCmd,
+    SpeakCmd, SpeakerBackend,
 };
 
 const USER_AGENT: &str = "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103 MICO/iOSApp/appStore/6.0.103";
@@ -117,18 +117,18 @@ pub struct XiaomiCloudClient {
 }
 
 impl XiaomiCloudClient {
-    pub fn new() -> DriverResult<Self> {
+    pub fn new() -> BackendResult<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| DriverError::Transport(format!("build http client: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("build http client: {e}")))?;
         let http_no_redirect = Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| DriverError::Transport(format!("build no-redirect client: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("build no-redirect client: {e}")))?;
         Ok(Self {
             http,
             http_no_redirect,
@@ -136,9 +136,9 @@ impl XiaomiCloudClient {
     }
 
     /// Initiates a Xiaomi Passport QR code login session scoped to `sid=micoapi`.
-    pub async fn start_qr_login(&self) -> DriverResult<QrLoginSession> {
+    pub async fn start_qr_login(&self) -> BackendResult<QrLoginSession> {
         let client_device_id = random_client_device_id();
-        let dc = xa_protocol::now_ms().to_string();
+        let dc = xa_agent_protocol::now_ms().to_string();
         let url = "https://account.xiaomi.com/longPolling/loginUrl";
         let resp = self
             .http
@@ -164,12 +164,12 @@ impl XiaomiCloudClient {
             ])
             .send()
             .await
-            .map_err(|e| DriverError::Transport(format!("qr loginUrl request failed: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("qr loginUrl request failed: {e}")))?;
 
         let raw = resp
             .text()
             .await
-            .map_err(|e| DriverError::Transport(format!("read qr loginUrl body: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("read qr loginUrl body: {e}")))?;
         let json: serde_json::Value = parse_xiaomi_json(&raw)?;
         let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
@@ -178,7 +178,7 @@ impl XiaomiCloudClient {
                 .or_else(|| json.get("description"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown error");
-            return Err(DriverError::CommandFailed(format!(
+            return Err(BackendError::CommandFailed(format!(
                 "xiaomi loginUrl failed (code={code}): {desc}"
             )));
         }
@@ -201,7 +201,7 @@ impl XiaomiCloudClient {
         let timeout_sec = json.get("timeout").and_then(|v| v.as_u64()).unwrap_or(300);
 
         if qr_url.is_empty() || lp_url.is_empty() {
-            return Err(DriverError::CommandFailed(
+            return Err(BackendError::CommandFailed(
                 "xiaomi loginUrl response missing qr or lp url".into(),
             ));
         }
@@ -216,12 +216,12 @@ impl XiaomiCloudClient {
     }
 
     /// Performs one long-polling check against `session.lp_url`.
-    pub async fn poll_qr_once(&self, session: &QrLoginSession) -> DriverResult<QrPollOutcome> {
+    pub async fn poll_qr_once(&self, session: &QrLoginSession) -> BackendResult<QrPollOutcome> {
         let lp_client = Client::builder()
             .timeout(Duration::from_secs(35))
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| DriverError::Transport(e.to_string()))?;
+            .map_err(|e| BackendError::Transport(e.to_string()))?;
 
         let resp = match lp_client
             .get(&session.lp_url)
@@ -232,7 +232,7 @@ impl XiaomiCloudClient {
             Ok(r) => r,
             Err(err) if err.is_timeout() => return Ok(QrPollOutcome::Pending),
             Err(err) => {
-                return Err(DriverError::Transport(format!(
+                return Err(BackendError::Transport(format!(
                     "qr long-poll failed: {err}"
                 )));
             }
@@ -241,7 +241,7 @@ impl XiaomiCloudClient {
         let raw = resp
             .text()
             .await
-            .map_err(|e| DriverError::Transport(format!("read qr long-poll body: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("read qr long-poll body: {e}")))?;
         let json: serde_json::Value = match parse_xiaomi_json(&raw) {
             Ok(v) => v,
             Err(_) => return Ok(QrPollOutcome::Pending),
@@ -260,29 +260,29 @@ impl XiaomiCloudClient {
                 .or_else(|| json.get("description"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            return Err(DriverError::CommandFailed(format!(
+            return Err(BackendError::CommandFailed(format!(
                 "qr poll error code={code}: {desc}"
             )));
         }
 
         let user_id = json_value_to_string(json.get("userId"))
-            .ok_or_else(|| DriverError::CommandFailed("qr response missing userId".into()))?;
+            .ok_or_else(|| BackendError::CommandFailed("qr response missing userId".into()))?;
         let pass_token = json
             .get("passToken")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| DriverError::CommandFailed("qr response missing passToken".into()))?
+            .ok_or_else(|| BackendError::CommandFailed("qr response missing passToken".into()))?
             .to_string();
         let ssecurity = json
             .get("ssecurity")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| DriverError::CommandFailed("qr response missing ssecurity".into()))?
+            .ok_or_else(|| BackendError::CommandFailed("qr response missing ssecurity".into()))?
             .to_string();
         let nonce = json_value_to_string(json.get("nonce"))
-            .ok_or_else(|| DriverError::CommandFailed("qr response missing nonce".into()))?;
+            .ok_or_else(|| BackendError::CommandFailed("qr response missing nonce".into()))?;
         let location = json
             .get("location")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| DriverError::CommandFailed("qr response missing location".into()))?;
+            .ok_or_else(|| BackendError::CommandFailed("qr response missing location".into()))?;
 
         let service_token = self
             .exchange_location_for_service_token(location, &nonce, &ssecurity)
@@ -301,7 +301,7 @@ impl XiaomiCloudClient {
     pub async fn refresh_service_token(
         &self,
         creds: &XiaomiCloudCredentials,
-    ) -> DriverResult<XiaomiCloudCredentials> {
+    ) -> BackendResult<XiaomiCloudCredentials> {
         let cookie = format!(
             "userId={}; passToken={}; deviceId={}",
             creds.user_id, creds.pass_token, creds.client_device_id
@@ -313,15 +313,15 @@ impl XiaomiCloudClient {
             .header("Cookie", cookie)
             .send()
             .await
-            .map_err(|e| DriverError::Transport(format!("serviceLogin refresh failed: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("serviceLogin refresh failed: {e}")))?;
         let raw = resp
             .text()
             .await
-            .map_err(|e| DriverError::Transport(format!("read serviceLogin body: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("read serviceLogin body: {e}")))?;
         let json = parse_xiaomi_json(&raw)?;
         let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
-            return Err(DriverError::CommandFailed(format!(
+            return Err(BackendError::CommandFailed(format!(
                 "serviceLogin refresh rejected (code={code}); please re-scan QR code"
             )));
         }
@@ -332,11 +332,11 @@ impl XiaomiCloudClient {
             .unwrap_or(&creds.ssecurity)
             .to_string();
         let nonce = json_value_to_string(json.get("nonce"))
-            .ok_or_else(|| DriverError::CommandFailed("serviceLogin missing nonce".into()))?;
+            .ok_or_else(|| BackendError::CommandFailed("serviceLogin missing nonce".into()))?;
         let location = json
             .get("location")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| DriverError::CommandFailed("serviceLogin missing location".into()))?;
+            .ok_or_else(|| BackendError::CommandFailed("serviceLogin missing location".into()))?;
         let pass_token = json
             .get("passToken")
             .and_then(|v| v.as_str())
@@ -361,7 +361,7 @@ impl XiaomiCloudClient {
         location: &str,
         nonce: &str,
         ssecurity: &str,
-    ) -> DriverResult<String> {
+    ) -> BackendResult<String> {
         let sign = compute_client_sign(nonce, ssecurity);
         let sep = if location.contains('?') { '&' } else { '?' };
         let url = format!("{location}{sep}clientSign={}", url_encode(&sign));
@@ -371,7 +371,7 @@ impl XiaomiCloudClient {
             .get(&url)
             .send()
             .await
-            .map_err(|e| DriverError::Transport(format!("sts token exchange failed: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("sts token exchange failed: {e}")))?;
 
         for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
             if let Ok(s) = val.to_str() {
@@ -380,7 +380,7 @@ impl XiaomiCloudClient {
                 }
             }
         }
-        Err(DriverError::CommandFailed(
+        Err(BackendError::CommandFailed(
             "sts response did not include serviceToken cookie".into(),
         ))
     }
@@ -389,7 +389,7 @@ impl XiaomiCloudClient {
     pub async fn list_devices(
         &self,
         creds: &XiaomiCloudCredentials,
-    ) -> DriverResult<Vec<XiaomiCloudDevice>> {
+    ) -> BackendResult<Vec<XiaomiCloudDevice>> {
         let req_id = random_request_id();
         let resp = self
             .http
@@ -398,22 +398,22 @@ impl XiaomiCloudClient {
             .header("Cookie", mina_cookie(creds, None))
             .send()
             .await
-            .map_err(|e| DriverError::Transport(format!("mina device_list failed: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("mina device_list failed: {e}")))?;
 
         if resp.status().as_u16() == 401 {
-            return Err(DriverError::CommandFailed("401 unauthorized".into()));
+            return Err(BackendError::CommandFailed("401 unauthorized".into()));
         }
         let json: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| DriverError::Transport(format!("decode device_list json: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("decode device_list json: {e}")))?;
         let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
             let msg = json
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            return Err(DriverError::CommandFailed(format!(
+            return Err(BackendError::CommandFailed(format!(
                 "mina device_list error code={code}: {msg}"
             )));
         }
@@ -483,13 +483,13 @@ impl XiaomiCloudClient {
         path: &str,
         method: &str,
         message: &serde_json::Value,
-    ) -> DriverResult<serde_json::Value> {
+    ) -> BackendResult<serde_json::Value> {
         let req_id = random_request_id();
         // Xiaomi MiNA / speaker `messagingagent` sanitizes raw `&` characters in `message`
         // into spaces (corrupting URL query strings like `?static=true&api_key=...` into HTTP 400).
         // Escaping `&` as `\u0026` keeps valid JSON while avoiding raw `&` on the wire.
         let message_str = serde_json::to_string(message)
-            .map_err(|e| DriverError::CommandFailed(e.to_string()))?
+            .map_err(|e| BackendError::CommandFailed(e.to_string()))?
             .replace('&', "\\u0026");
         let resp = self
             .http
@@ -505,23 +505,23 @@ impl XiaomiCloudClient {
             .send()
             .await
             .map_err(|e| {
-                DriverError::Transport(format!("mina ubus {path}.{method} failed: {e}"))
+                BackendError::Transport(format!("mina ubus {path}.{method} failed: {e}"))
             })?;
 
         if resp.status().as_u16() == 401 {
-            return Err(DriverError::CommandFailed("401 unauthorized".into()));
+            return Err(BackendError::CommandFailed("401 unauthorized".into()));
         }
         let json: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| DriverError::Transport(format!("decode ubus response: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("decode ubus response: {e}")))?;
         let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
             let msg = json
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            return Err(DriverError::CommandFailed(format!(
+            return Err(BackendError::CommandFailed(format!(
                 "mina ubus {path}.{method} failed (code={code}): {msg}"
             )));
         }
@@ -535,8 +535,8 @@ impl XiaomiCloudClient {
         mina_device_id: &str,
         hardware: &str,
         limit: usize,
-    ) -> DriverResult<Vec<(u64, String)>> {
-        let ts = xa_protocol::now_ms().to_string();
+    ) -> BackendResult<Vec<(u64, String)>> {
+        let ts = xa_agent_protocol::now_ms().to_string();
         let lim = limit.max(1).to_string();
         let resp = self
             .http
@@ -550,21 +550,21 @@ impl XiaomiCloudClient {
             .header("Cookie", mina_cookie(creds, Some(mina_device_id)))
             .send()
             .await
-            .map_err(|e| DriverError::Transport(format!("mina conversation poll failed: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("mina conversation poll failed: {e}")))?;
 
         if resp.status().as_u16() == 401 {
-            return Err(DriverError::CommandFailed("401 unauthorized".into()));
+            return Err(BackendError::CommandFailed("401 unauthorized".into()));
         }
         let json: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| DriverError::Transport(format!("decode conversation json: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("decode conversation json: {e}")))?;
         let data_str = match json.get("data").and_then(|v| v.as_str()) {
             Some(s) if !s.is_empty() => s,
             _ => return Ok(Vec::new()),
         };
         let inner: serde_json::Value = serde_json::from_str(data_str)
-            .map_err(|e| DriverError::Transport(format!("decode inner conversation json: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("decode inner conversation json: {e}")))?;
         let mut records = Vec::new();
         if let Some(arr) = inner.get("records").and_then(|v| v.as_array()) {
             for rec in arr {
@@ -586,8 +586,8 @@ impl XiaomiCloudClient {
     }
 }
 
-/// Cloud-only `SpeakerDriver` communicating with Xiaomi MiNA official APIs (no SSH required).
-pub struct XiaomiCloudDriver {
+/// Cloud-only `SpeakerBackend` communicating with Xiaomi MiNA official APIs (no SSH required).
+pub struct XiaomiCloudBackend {
     device_id: String,
     cloud_dev: XiaomiCloudDevice,
     client: Arc<XiaomiCloudClient>,
@@ -595,23 +595,24 @@ pub struct XiaomiCloudDriver {
     online: Arc<AtomicBool>,
     playback_status: Arc<RwLock<PlaybackStatus>>,
     volume: Arc<RwLock<Option<u8>>>,
+    playback_id: RwLock<Option<String>>,
     last_play_started_at: Arc<RwLock<Option<std::time::Instant>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
-impl XiaomiCloudDriver {
+impl XiaomiCloudBackend {
     pub fn spawn(
         device_id: String,
         cloud_dev: XiaomiCloudDevice,
         client: Arc<XiaomiCloudClient>,
         creds: Arc<RwLock<XiaomiCloudCredentials>>,
-        event_tx: broadcast::Sender<DriverEvent>,
+        event_tx: broadcast::Sender<BackendEvent>,
     ) -> Arc<Self> {
         let initial_online = cloud_dev
             .presence
             .as_deref()
             .map(|p| p.eq_ignore_ascii_case("online"))
-            .unwrap_or(true);
+            .unwrap_or(false);
         let online = Arc::new(AtomicBool::new(initial_online));
         let playback_status = Arc::new(RwLock::new(PlaybackStatus::Idle));
         let volume = Arc::new(RwLock::new(None));
@@ -626,17 +627,19 @@ impl XiaomiCloudDriver {
             online: online.clone(),
             playback_status,
             volume,
+            playback_id: RwLock::new(None),
             last_play_started_at,
             shutdown_tx,
         });
 
         // Emit initial Connected event with cloud speaker capabilities
         let info = drv.build_device_info();
-        let _ = event_tx.send(DriverEvent::Connected {
+        let _ = event_tx.send(BackendEvent::Connected {
+            source: BackendKind::Cloud,
             device_id: device_id.clone(),
             info,
         });
-        let _ = event_tx.send(DriverEvent::InputProviderStatus {
+        let _ = event_tx.send(BackendEvent::InputProviderStatus {
             device_id: device_id.clone(),
             requested: "xiaomi_cloud_poll".to_string(),
             active: "xiaomi_cloud_poll".to_string(),
@@ -678,6 +681,7 @@ impl XiaomiCloudDriver {
                         continue;
                     }
 
+                    let playback_id = monitor_drv.playback_id.read().unwrap().clone();
                     if let Err(err) = monitor_drv.playback_ctrl(PlaybackAction::GetStatus).await {
                         debug!(
                             device_id = %monitor_drv.device_id,
@@ -699,7 +703,8 @@ impl XiaomiCloudDriver {
                             event = ?event,
                             "cloud playback status transition detected"
                         );
-                        let _ = monitor_event_tx.send(DriverEvent::PlaybackState {
+                        let _ = monitor_event_tx.send(BackendEvent::PlaybackState {
+                            playback_id,
                             device_id: monitor_drv.device_id.clone(),
                             status: cur,
                             event,
@@ -713,7 +718,7 @@ impl XiaomiCloudDriver {
 
         // Background conversation polling loop
         tokio::spawn(async move {
-            let mut last_ts_ms = xa_protocol::now_ms();
+            let mut last_ts_ms = xa_agent_protocol::now_ms();
             let mut consecutive_errors = 0u32;
             let mut poll_ticks = 0u64;
             info!(
@@ -757,21 +762,20 @@ impl XiaomiCloudDriver {
                         } else {
                             let parts: Vec<String> = records
                                 .iter()
-                                .map(|(ts, q)| format!("{ts}:\"{}\"", q.chars().take(40).collect::<String>()))
+                                .map(|(ts, q)| {
+                                    format!("{ts}:\"{}\"", q.chars().take(40).collect::<String>())
+                                })
                                 .collect();
                             format!("[{}]", parts.join(", "))
                         };
                         consecutive_errors = 0;
-                        if !online.swap(true, Ordering::AcqRel) {
-                            info!(%device_id, "xiaomi cloud speaker online");
-                        }
                         let mut new_count = 0usize;
                         for (ts, query) in records {
                             if ts > last_ts_ms {
                                 last_ts_ms = ts;
                                 new_count += 1;
                                 info!(%device_id, hardware = %cloud_dev.hardware, ts, %query, "xiaomi cloud conversation captured");
-                                let _ = event_tx.send(DriverEvent::VoiceCommand {
+                                let _ = event_tx.send(BackendEvent::VoiceCommand {
                                     device_id: device_id.clone(),
                                     dialog_id: format!("cloud-{ts}"),
                                     text: query,
@@ -822,16 +826,16 @@ impl XiaomiCloudDriver {
             vendor: "xiaomi".to_string(),
             model: self.cloud_dev.hardware.clone(),
             hostname: self.cloud_dev.name.clone(),
-            ws_port: 0,
+
             agent_version: "cloud-api".to_string(),
-            capabilities: vec!["tts".to_string(), "play_url".to_string()],
             speaker_caps: SpeakerCapabilities {
+                reopen_mic: false,
+                capture_all: false,
+                send_udp: false,
                 inputs: vec![InputProviderDesc {
                     id: "xiaomi_cloud_poll".to_string(),
-                    label: "小米云端轮询".to_string(),
-                    description:
-                        "通过小米官方云端 API 轮询对话记录, 无需刷改固件. 官方先回答, 本地再打断"
-                            .to_string(),
+                    label: "小米云端识别".to_string(),
+                    description: "从小米云端获取语音指令，小爱可能先于技能回答。".to_string(),
                     kind: InputKind::Transcript,
                     diagram_svg: Some(XIAOMI_CLOUD_POLL_SVG.to_string()),
                 }],
@@ -852,7 +856,7 @@ impl XiaomiCloudDriver {
         path: &str,
         method: &str,
         message: serde_json::Value,
-    ) -> DriverResult<serde_json::Value> {
+    ) -> BackendResult<serde_json::Value> {
         let cur = self.creds.read().unwrap_or_else(|e| e.into_inner()).clone();
         match self
             .client
@@ -879,13 +883,13 @@ impl XiaomiCloudDriver {
 }
 
 #[async_trait]
-impl SpeakerDriver for XiaomiCloudDriver {
+impl SpeakerBackend for XiaomiCloudBackend {
     fn device_id(&self) -> &str {
         &self.device_id
     }
 
-    fn mode(&self) -> DriverMode {
-        DriverMode::Cloud
+    fn mode(&self) -> BackendKind {
+        BackendKind::Cloud
     }
 
     fn is_online(&self) -> bool {
@@ -907,14 +911,14 @@ impl SpeakerDriver for XiaomiCloudDriver {
         *self.volume.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn speak(&self, cmd: SpeakCmd) -> DriverResult<()> {
+    async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()> {
         let preview: String = cmd.text.chars().take(80).collect();
         info!(
             device_id = %self.device_id,
             hardware = %self.cloud_dev.hardware,
             interrupt_first = cmd.interrupt_first,
             text = %preview,
-            "cloud driver sending speak via MiNA"
+            "cloud backend sending speak via MiNA"
         );
         if cmd.interrupt_first {
             let _ = self
@@ -941,22 +945,23 @@ impl SpeakerDriver for XiaomiCloudDriver {
             device_id = %self.device_id,
             hardware = %self.cloud_dev.hardware,
             mina_data = %resp_data,
-            "cloud driver MiNA speak response"
+            "cloud backend MiNA speak response"
         );
         Ok(())
     }
 
-    async fn play_url(&self, cmd: PlayUrlCmd) -> DriverResult<()> {
+    async fn play_url(&self, cmd: PlayUrlCmd) -> BackendResult<()> {
+        *self.playback_id.write().unwrap() = cmd.meta.playback_id.clone();
         if let Some(seek_ms) = cmd.seek_ms.filter(|&ms| ms > 0) {
             debug!(
                 device_id = %self.device_id,
                 seek_ms,
-                "cloud driver does not support remote seek_position; playing from start"
+                "cloud backend does not support remote seek_position; playing from start"
             );
         }
         const USE_PLAY_MUSIC_API: &[&str] = &[
-            "LX04", "LX05", "L05B", "L05C", "L06", "L06A", "X08A", "X10A", "X08C", "X08E",
-            "X8F", "X4B", "OH2", "OH2P", "X6A",
+            "LX04", "LX05", "L05B", "L05C", "L06", "L06A", "X08A", "X10A", "X08C", "X08E", "X8F",
+            "X4B", "OH2", "OH2P", "X6A",
         ];
         let hw = self.cloud_dev.hardware.to_ascii_uppercase();
         let use_music_api = USE_PLAY_MUSIC_API.contains(&hw.as_str());
@@ -989,13 +994,13 @@ impl SpeakerDriver for XiaomiCloudDriver {
                 "play_behavior": "REPLACE_ALL",
             });
             let music_str = serde_json::to_string(&music)
-                .map_err(|e| DriverError::CommandFailed(e.to_string()))?;
+                .map_err(|e| BackendError::CommandFailed(e.to_string()))?;
             info!(
                 device_id = %self.device_id,
                 hardware = %hw,
                 method = "player_play_music",
                 url = %safe_url,
-                "cloud driver sending play_url via MiNA"
+                "cloud backend sending play_url via MiNA"
             );
             self.ubus_with_refresh(
                 "mediaplayer",
@@ -1012,7 +1017,7 @@ impl SpeakerDriver for XiaomiCloudDriver {
                 hardware = %hw,
                 method = "player_play_url",
                 url = %safe_url,
-                "cloud driver sending play_url via MiNA"
+                "cloud backend sending play_url via MiNA"
             );
             self.ubus_with_refresh(
                 "mediaplayer",
@@ -1031,7 +1036,7 @@ impl SpeakerDriver for XiaomiCloudDriver {
             device_id = %self.device_id,
             hardware = %hw,
             mina_data = %resp_data,
-            "cloud driver MiNA play_url response"
+            "cloud backend MiNA play_url response"
         );
         *self
             .playback_status
@@ -1048,7 +1053,7 @@ impl SpeakerDriver for XiaomiCloudDriver {
         &self,
         _dialog_id: Option<String>,
         _mode: InterruptMode,
-    ) -> DriverResult<()> {
+    ) -> BackendResult<()> {
         self.ubus_with_refresh(
             "mediaplayer",
             "player_play_operation",
@@ -1062,7 +1067,7 @@ impl SpeakerDriver for XiaomiCloudDriver {
         Ok(())
     }
 
-    async fn playback_ctrl(&self, action: PlaybackAction) -> DriverResult<()> {
+    async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
         match action {
             PlaybackAction::Play => {
                 self.ubus_with_refresh(
@@ -1134,21 +1139,15 @@ impl SpeakerDriver for XiaomiCloudDriver {
                 )
                 .await?;
                 *self.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol);
-                info!(device_id = %self.device_id, volume = vol, "cloud driver set speaker volume");
+                info!(device_id = %self.device_id, volume = vol, "cloud backend set speaker volume");
             }
         }
         Ok(())
     }
 
-    async fn send_wol(&self, _mac: &str, _broadcast: &str, _port: u16) -> DriverResult<()> {
-        Err(DriverError::Unsupported(
-            "send_wol is handled by xa-server directly in cloud mode".into(),
-        ))
-    }
-
-    async fn open_pcm_stream(&self, _params: PcmStreamParams) -> DriverResult<PcmStreamHandle> {
-        Err(DriverError::Unsupported(
-            "real-time PCM stream is only supported in enhanced mode".into(),
+    async fn open_pcm_stream(&self, _params: PcmStreamParams) -> BackendResult<PcmStreamHandle> {
+        Err(BackendError::Unsupported(
+            "real-time PCM stream is only supported in agent mode".into(),
         ))
     }
 
@@ -1162,11 +1161,11 @@ impl SpeakerDriver for XiaomiCloudDriver {
 // Helpers: Xiaomi JSON prefix, Cookie extraction, URL encoding, SHA-1 & Base64
 // ============================================================================
 
-fn parse_xiaomi_json(raw: &str) -> DriverResult<serde_json::Value> {
+fn parse_xiaomi_json(raw: &str) -> BackendResult<serde_json::Value> {
     let trimmed = raw.trim();
     let body = trimmed.strip_prefix("&&&START&&&").unwrap_or(trimmed);
     serde_json::from_str(body)
-        .map_err(|e| DriverError::Transport(format!("parse xiaomi json failed: {e}")))
+        .map_err(|e| BackendError::Transport(format!("parse xiaomi json failed: {e}")))
 }
 
 fn json_value_to_string(v: Option<&serde_json::Value>) -> Option<String> {
@@ -1197,6 +1196,9 @@ fn extract_cookie_value(set_cookie_header: &str, name: &str) -> Option<String> {
 }
 
 fn redact_cloud_url(url: &str) -> String {
+    if url.contains("/audio/reply/") {
+        return "[audio relay]".into();
+    }
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();
     };
@@ -1205,7 +1207,10 @@ fn redact_cloud_url(url: &str) -> String {
         .map(|pair| {
             if let Some((k, _)) = pair.split_once('=') {
                 let kl = k.to_ascii_lowercase();
-                if matches!(kl.as_str(), "api_key" | "x-plex-token" | "p" | "token" | "t") {
+                if matches!(
+                    kl.as_str(),
+                    "api_key" | "x-plex-token" | "p" | "token" | "t"
+                ) {
                     return format!("{k}=***");
                 }
             }

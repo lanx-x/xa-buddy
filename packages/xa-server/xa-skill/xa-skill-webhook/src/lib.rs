@@ -6,32 +6,27 @@ use anyhow::Result;
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+
 use tracing::{info, warn};
 use uuid::Uuid;
-use xa_protocol::skill::{
-    CoreControlAction, CoreControlRequest, CoreDynamicTriggersRequest, CorePlayUrlRequest,
-    CoreSpeakRequest, VoiceInvokeRequest, VoiceInvokeResponse, priority,
+use xa_skill_sdk::{
+    CoreDynamicTriggersRequest, VoiceAction, VoiceInvokeRequest, VoiceInvokeResponse,
 };
 use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};
 
 const MAX_BUFFERED_AUDIO_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
-const BUFFERED_TTL: Duration = Duration::from_secs(5 * 60);
-const LIVE_PIPE_TTL: Duration = Duration::from_secs(60);
-const UPSTREAM_TTL: Duration = Duration::from_secs(2 * 3600);
+const SOURCE_TTL: Duration = Duration::from_secs(310);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct WebhookConfig {
-    #[serde(default)]
-    public_base_url: Option<String>,
     #[serde(default)]
     rules: Vec<WebhookRule>,
 }
@@ -68,48 +63,55 @@ fn default_timeout_ms() -> u64 {
     10_000
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ControlActionKind {
-    Play,
-    Pause,
-    Stop,
-    Volume,
+struct ActionPlan {
+    actions: Vec<VoiceAction>,
+    headers: HashMap<usize, HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WebhookAction {
-    Speak {
-        text: String,
-    },
-    Play {
-        url: String,
-        #[serde(default)]
-        proxy: bool,
-        #[serde(default)]
-        headers: HashMap<String, String>,
-    },
-    Control {
-        action: ControlActionKind,
-        #[serde(default)]
-        value: Option<u8>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-enum WebhookResponse {
-    Multi { actions: Vec<WebhookAction> },
-    Single(WebhookAction),
-}
-
-impl WebhookResponse {
-    fn into_actions(self) -> Vec<WebhookAction> {
-        match self {
-            WebhookResponse::Multi { actions } => actions,
-            WebhookResponse::Single(action) => vec![action],
+impl ActionPlan {
+    fn parse(raw: &str) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        let items = if value.get("actions").is_some() {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                actions: Vec<serde_json::Value>,
+            }
+            serde_json::from_value::<Batch>(value)?.actions
+        } else {
+            vec![value]
+        };
+        let mut actions = Vec::new();
+        let mut headers = HashMap::new();
+        for (idx, mut item) in items.into_iter().enumerate() {
+            if item.get("type").and_then(|v| v.as_str()) == Some("audio") {
+                if let Some(raw) = item.as_object_mut().and_then(|obj| obj.remove("headers")) {
+                    let fields: HashMap<String, String> = serde_json::from_value(raw)?;
+                    for (key, val) in &fields {
+                        header::HeaderName::from_bytes(key.as_bytes())?;
+                        header::HeaderValue::from_str(val)?;
+                    }
+                    if !fields.is_empty() {
+                        headers.insert(idx, fields);
+                    }
+                }
+            }
+            let action: VoiceAction = serde_json::from_value(item)?;
+            if let VoiceAction::Audio { url } = &action {
+                let url = reqwest::Url::parse(url)?;
+                anyhow::ensure!(
+                    matches!(url.scheme(), "http" | "https")
+                        && url.has_host()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && !url.path().starts_with("/audio/reply/"),
+                    "音频地址无效"
+                );
+            }
+            actions.push(action);
         }
+        VoiceAction::validate_sequence(&actions).map_err(anyhow::Error::msg)?;
+        Ok(Self { actions, headers })
     }
 }
 
@@ -139,6 +141,7 @@ fn classify_content_type(raw: &str) -> ResponseKind {
     }
 }
 
+#[derive(Clone)]
 enum StreamEntry {
     Upstream {
         url: String,
@@ -147,7 +150,7 @@ enum StreamEntry {
     },
     LivePipe {
         content_type: String,
-        rx: Arc<Mutex<Option<mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>>>>,
+        response: Arc<Mutex<Option<reqwest::Response>>>,
         expires_at: Instant,
     },
     Buffered {
@@ -177,6 +180,7 @@ struct LoadedState {
     compiled_rules: Vec<CompiledRule>,
 }
 
+#[derive(Clone)]
 struct WebhookSkill {
     state: Arc<RwLock<LoadedState>>,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
@@ -344,12 +348,9 @@ fn prepare_request(rule: &WebhookRule, vars: &TemplateVars<'_>) -> PreparedReque
 
 fn build_http_request(
     http: &reqwest::Client,
-    rule: &WebhookRule,
     prepared: &PreparedRequest,
 ) -> reqwest::RequestBuilder {
-    let mut builder = http
-        .request(prepared.method.clone(), &prepared.url)
-        .timeout(Duration::from_millis(rule.timeout_ms.clamp(500, 60_000)));
+    let mut builder = http.request(prepared.method.clone(), &prepared.url);
 
     for (k, v) in &prepared.headers {
         builder = builder.header(k, v);
@@ -394,14 +395,15 @@ fn parse_byte_range(range_header: &str, total: usize) -> Option<(usize, usize)> 
 impl WebhookSkill {
     fn new() -> Self {
         let http = reqwest::Client::builder()
+            .read_timeout(Duration::from_secs(15))
             .no_proxy()
             .danger_accept_invalid_certs(true)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("build reqwest client");
         let stream_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .danger_accept_invalid_certs(true)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("build reqwest stream client");
@@ -481,7 +483,11 @@ impl WebhookSkill {
             for re in &compiled.compiled_regex {
                 if let Some(caps) = re.captures(text) {
                     let groups = (0..caps.len())
-                        .map(|i| caps.get(i).map(|m| m.as_str().to_string()).unwrap_or_default())
+                        .map(|i| {
+                            caps.get(i)
+                                .map(|m| m.as_str().to_string())
+                                .unwrap_or_default()
+                        })
                         .collect();
                     return Some((compiled.rule.clone(), groups));
                 }
@@ -490,141 +496,58 @@ impl WebhookSkill {
         None
     }
 
-    fn register_stream(&self, entry: StreamEntry) -> String {
+    fn register_stream(&self, entry: StreamEntry) -> Result<String> {
         let token = Uuid::new_v4().simple().to_string();
         let now = Instant::now();
         let mut map = self.streams.write().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, v| v.expires_at() > now);
+        anyhow::ensure!(map.len() < 256, "too many pending audio sources");
+        if let StreamEntry::Buffered { bytes, .. } = &entry {
+            let used: usize = map
+                .values()
+                .filter_map(|v| match v {
+                    StreamEntry::Buffered { bytes, .. } => Some(bytes.len()),
+                    _ => None,
+                })
+                .sum();
+            anyhow::ensure!(
+                used + bytes.len() <= 128 * 1024 * 1024,
+                "webhook audio buffer full"
+            );
+        }
+        let expires_at = entry.expires_at();
         map.insert(token.clone(), entry);
-        token
+        let streams = Arc::downgrade(&self.streams);
+        let key = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires_at.into()).await;
+            if let Some(streams) = streams.upgrade() {
+                streams
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
+        });
+        Ok(token)
     }
 
-    fn build_proxy_url(&self, ctx: &SkillContext, token: &str) -> Result<String> {
-        let configured = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .config
-            .public_base_url
-            .clone();
-        let base = resolve_public_base(configured.as_deref(), ctx)?;
-        Ok(format!("{base}/skills/webhook/api/stream/{token}"))
-    }
-
-    async fn execute_actions(
+    fn action_reply(
         &self,
         ctx: &SkillContext,
-        req: &VoiceInvokeRequest,
-        rule_id: &str,
-        actions: Vec<WebhookAction>,
-    ) -> Option<String> {
-        let total = actions.len();
-        let mut final_reply: Option<String> = None;
-
-        for (idx, action) in actions.into_iter().enumerate() {
-            let is_last = idx + 1 == total;
-            match action {
-                WebhookAction::Speak { text } => {
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if is_last {
-                        final_reply = Some(trimmed.to_string());
-                    } else if let Err(err) = ctx
-                        .core
-                        .speak(
-                            &req.device_id,
-                            &CoreSpeakRequest {
-                                text: trimmed.to_string(),
-                                priority: Some(priority::VOICE),
-                                force: false,
-                                dialog_id: Some(req.dialog_id.clone()),
-                                interrupt_first: Some(false),
-                            },
-                        )
-                        .await
-                    {
-                        warn!(%rule_id, error = %err, "webhook action speak failed");
-                    }
-                }
-                WebhookAction::Play {
-                    url,
-                    proxy,
+        mut plan: ActionPlan,
+    ) -> Result<VoiceInvokeResponse> {
+        // Only the skill sees upstream credentials. The server receives a local URL.
+        for (idx, headers) in plan.headers {
+            if let VoiceAction::Audio { url } = &mut plan.actions[idx] {
+                let token = self.register_stream(StreamEntry::Upstream {
+                    url: std::mem::take(url),
                     headers,
-                } => {
-                    let raw_url = url.trim().to_string();
-                    if raw_url.is_empty() {
-                        continue;
-                    }
-                    let use_proxy = proxy || !headers.is_empty();
-                    let target_url = if use_proxy {
-                        let token = self.register_stream(StreamEntry::Upstream {
-                            url: raw_url.clone(),
-                            headers,
-                            expires_at: Instant::now() + UPSTREAM_TTL,
-                        });
-                        match self.build_proxy_url(ctx, &token) {
-                            Ok(u) => u,
-                            Err(err) => {
-                                warn!(%rule_id, error = %err, "failed to resolve public base url for webhook stream proxy");
-                                final_reply = Some("代理音频流地址配置无效".to_string());
-                                continue;
-                            }
-                        }
-                    } else {
-                        raw_url
-                    };
-                    info!(
-                        %rule_id,
-                        device_id = %req.device_id,
-                        proxied = use_proxy,
-                        url = %sanitize_url_for_log(&target_url),
-                        "executing webhook play action"
-                    );
-                    if let Err(err) = ctx
-                        .core
-                        .play_url(
-                            &req.device_id,
-                            &CorePlayUrlRequest {
-                                url: target_url,
-                                priority: Some(priority::VOICE),
-                                force: false,
-                                dialog_id: Some(req.dialog_id.clone()),
-                                interrupt_first: Some(true),
-                            },
-                        )
-                        .await
-                    {
-                        warn!(%rule_id, error = %err, "webhook play action failed");
-                        final_reply = Some("音频播放失败".to_string());
-                    }
-                }
-                WebhookAction::Control { action, value } => {
-                    let core_action = match action {
-                        ControlActionKind::Play => CoreControlAction::Play,
-                        ControlActionKind::Pause | ControlActionKind::Stop => {
-                            CoreControlAction::Pause
-                        }
-                        ControlActionKind::Volume => CoreControlAction::Volume,
-                    };
-                    if let Err(err) = ctx
-                        .core
-                        .control(
-                            &req.device_id,
-                            &CoreControlRequest {
-                                action: core_action,
-                                value: value.map(|v| v.min(100)),
-                            },
-                        )
-                        .await
-                    {
-                        warn!(%rule_id, ?action, error = %err, "webhook control action failed");
-                    }
-                }
+                    expires_at: Instant::now() + SOURCE_TTL,
+                })?;
+                *url = ctx.audio_url(&token);
             }
         }
-        final_reply
+        VoiceInvokeResponse::sequence(plan.actions).map_err(anyhow::Error::msg)
     }
 }
 
@@ -633,7 +556,7 @@ impl SkillHandler for WebhookSkill {
     async fn on_config_reload(&self, ctx: &SkillContext) -> Result<()> {
         let cfg: WebhookConfig = ctx.load_config()?;
         let rule_count = Self::apply_config(&self.state, cfg);
-        info!(rules = rule_count, "webhook v2 skill config loaded");
+        info!(rules = rule_count, "webhook skill config loaded");
         let triggers = Self::collect_dynamic_triggers(&self.state);
         let _ = ctx.core.update_dynamic_triggers(&triggers).await;
         Ok(())
@@ -676,18 +599,20 @@ impl SkillHandler for WebhookSkill {
             "forwarding voice command to webhook"
         );
 
-        let resp = build_http_request(&self.http, &rule, &prepared)
-            .send()
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "webhook `{}` ({} {}) failed: {}",
-                    rule.id,
-                    prepared.method_str,
-                    sanitized_target,
-                    err.without_url()
-                )
-            })?;
+        let resp = tokio::time::timeout(
+            Duration::from_millis(rule.timeout_ms.clamp(500, 60_000)),
+            build_http_request(&self.http, &prepared).send(),
+        )
+        .await?
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "webhook `{}` ({} {}) failed: {}",
+                rule.id,
+                prepared.method_str,
+                sanitized_target,
+                err.without_url()
+            )
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -731,81 +656,29 @@ impl SkillHandler for WebhookSkill {
                 } else {
                     content_type.clone()
                 };
-                let (token, mode_label) = if prepared.method == Method::GET {
-                    drop(resp);
-                    let tok = self.register_stream(StreamEntry::Upstream {
-                        url: prepared.url.clone(),
-                        headers: prepared.headers.clone(),
-                        expires_at: Instant::now() + UPSTREAM_TTL,
-                    });
-                    (tok, "upstream")
-                } else if let Some(len) = resp.content_length() {
-                    if len > 0 && len <= MAX_BUFFERED_AUDIO_BYTES {
-                        let bytes = resp.bytes().await.unwrap_or_default();
-                        let tok = self.register_stream(StreamEntry::Buffered {
-                            content_type: mime,
-                            bytes,
-                            expires_at: Instant::now() + BUFFERED_TTL,
-                        });
-                        (tok, "buffered")
-                    } else {
-                        let tok = spawn_live_pipe_entry(self, resp, mime);
-                        (tok, "live_pipe")
+                // Keep the original response, including GET. A signed URL or generated
+                // speech may only be fetched once.
+                let entry = if resp
+                    .content_length()
+                    .is_some_and(|n| n > 0 && n <= MAX_BUFFERED_AUDIO_BYTES)
+                {
+                    StreamEntry::Buffered {
+                        content_type: mime,
+                        bytes: resp.bytes().await?,
+                        expires_at: Instant::now() + SOURCE_TTL,
                     }
                 } else {
-                    let tok = spawn_live_pipe_entry(self, resp, mime);
-                    (tok, "live_pipe")
-                };
-
-                let stream_url = match self.build_proxy_url(ctx, &token) {
-                    Ok(u) => u,
-                    Err(err) => {
-                        warn!(rule_id = %rule.id, error = %err, "cannot build webhook audio stream URL");
-                        return Ok(VoiceInvokeResponse {
-                            handled: true,
-                            reply: Some("代理音频流地址未配置".to_string()),
-                            ..Default::default()
-                        });
+                    StreamEntry::LivePipe {
+                        content_type: mime,
+                        response: Arc::new(Mutex::new(Some(resp))),
+                        expires_at: Instant::now() + SOURCE_TTL,
                     }
                 };
-
-                info!(
-                    rule_id = %rule.id,
-                    device_id = %req.device_id,
-                    content_type = %content_type,
-                    mode = mode_label,
-                    stream_url = %stream_url,
-                    "dispatching webhook audio response to speaker"
-                );
-                if let Err(err) = ctx
-                    .core
-                    .play_url(
-                        &req.device_id,
-                        &CorePlayUrlRequest {
-                            url: stream_url,
-                            priority: Some(priority::VOICE),
-                            force: false,
-                            dialog_id: Some(req.dialog_id.clone()),
-                            interrupt_first: Some(true),
-                        },
-                    )
-                    .await
-                {
-                    warn!(rule_id = %rule.id, error = %err, "failed to play webhook audio stream");
-                    return Ok(VoiceInvokeResponse {
-                        handled: true,
-                        reply: Some("音频流播放失败".to_string()),
-                        ..Default::default()
-                    });
-                }
-                Ok(VoiceInvokeResponse {
-                    handled: true,
-                    reply: None,
-                    ..Default::default()
-                })
+                let token = self.register_stream(entry)?;
+                Ok(VoiceInvokeResponse::audio(ctx.audio_url(&token)))
             }
-            ResponseKind::Json => {
-                let body = resp.text().await.unwrap_or_default();
+            ResponseKind::Json | ResponseKind::Other => {
+                let body = resp.text().await?;
                 if body.trim().is_empty() {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
@@ -813,33 +686,16 @@ impl SkillHandler for WebhookSkill {
                         ..Default::default()
                     });
                 }
-                match serde_json::from_str::<WebhookResponse>(&body) {
-                    Ok(parsed) => {
-                        let actions = parsed.into_actions();
-                        if actions.is_empty() {
-                            return Ok(VoiceInvokeResponse {
-                                handled: true,
-                                reply: fallback,
-                                ..Default::default()
-                            });
-                        }
-                        let reply = self.execute_actions(ctx, &req, &rule.id, actions).await;
-                        Ok(VoiceInvokeResponse {
-                            handled: true,
-                            reply,
-                            ..Default::default()
-                        })
-                    }
+                match ActionPlan::parse(&body) {
+                    Ok(plan) => self.action_reply(ctx, plan),
                     Err(err) => {
-                        warn!(
-                            rule_id = %rule.id,
-                            error = %err,
-                            body = %truncate(&body, 200),
-                            "webhook JSON response does not match v2 action schema"
-                        );
+                        warn!(rule_id=%rule.id,error=%err,"invalid webhook response");
                         Ok(VoiceInvokeResponse {
                             handled: true,
-                            reply: Some("外部服务返回格式不符合 Webhook 协议".to_string()),
+                            reply: fallback.or_else(|| {
+                                (kind == ResponseKind::Json)
+                                    .then(|| "外部服务返回格式不符合 Webhook 协议".into())
+                            }),
                             ..Default::default()
                         })
                     }
@@ -859,32 +715,15 @@ impl SkillHandler for WebhookSkill {
                     ..Default::default()
                 })
             }
-            ResponseKind::Other => {
-                let body = resp.text().await.unwrap_or_default();
-                if body.trim().is_empty() {
-                    return Ok(VoiceInvokeResponse {
-                        handled: true,
-                        reply: fallback,
-                        ..Default::default()
-                    });
-                }
-                // If upstream omitted Content-Type but returned valid v2 JSON, accept it cleanly.
-                if let Ok(parsed) = serde_json::from_str::<WebhookResponse>(&body) {
-                    let actions = parsed.into_actions();
-                    let reply = self.execute_actions(ctx, &req, &rule.id, actions).await;
-                    return Ok(VoiceInvokeResponse {
-                        handled: true,
-                        reply: reply.or(fallback),
-                        ..Default::default()
-                    });
-                }
-                Ok(VoiceInvokeResponse {
-                    handled: true,
-                    reply: fallback,
-                    ..Default::default()
-                })
-            }
         }
+    }
+
+    fn audio_router(&self) -> Option<Router> {
+        Some(
+            Router::new()
+                .route("/{token}", get(api_stream))
+                .with_state(self.clone()),
+        )
     }
 
     fn api_router(&self, ctx: SkillContext) -> Option<Router> {
@@ -892,7 +731,6 @@ impl SkillHandler for WebhookSkill {
             state: self.state.clone(),
             streams: self.streams.clone(),
             http: self.http.clone(),
-            stream_http: self.stream_http.clone(),
             ctx,
         };
         Some(
@@ -900,40 +738,9 @@ impl SkillHandler for WebhookSkill {
                 .route("/status", get(api_status))
                 .route("/config", get(api_get_config).put(api_put_config))
                 .route("/test", post(api_test_rule))
-                .route("/stream/{token}", get(api_stream))
                 .with_state(api_state),
         )
     }
-}
-
-fn spawn_live_pipe_entry(
-    skill: &WebhookSkill,
-    resp: reqwest::Response,
-    content_type: String,
-) -> String {
-    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(16);
-    tokio::spawn(async move {
-        let mut upstream = resp.bytes_stream();
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    warn!(error = %err, "webhook live pipe upstream chunk error");
-                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
-                    break;
-                }
-            }
-        }
-    });
-    skill.register_stream(StreamEntry::LivePipe {
-        content_type,
-        rx: Arc::new(Mutex::new(Some(rx))),
-        expires_at: Instant::now() + LIVE_PIPE_TTL,
-    })
 }
 
 #[derive(Clone)]
@@ -941,20 +748,14 @@ struct ApiState {
     state: Arc<RwLock<LoadedState>>,
     streams: Arc<RwLock<HashMap<String, StreamEntry>>>,
     http: reqwest::Client,
-    stream_http: reqwest::Client,
     ctx: SkillContext,
 }
 
 async fn api_status(State(api): State<ApiState>) -> impl IntoResponse {
     let guard = api.state.read().unwrap_or_else(|e| e.into_inner());
-    let active_streams = api
-        .streams
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .len();
+    let active_streams = api.streams.read().unwrap_or_else(|e| e.into_inner()).len();
     Json(serde_json::json!({
         "rule_count": guard.config.rules.len(),
-        "public_base_url": guard.config.public_base_url,
         "active_streams": active_streams,
         "rules": guard.config.rules,
     }))
@@ -967,12 +768,8 @@ async fn api_get_config(State(api): State<ApiState>) -> impl IntoResponse {
 
 async fn api_put_config(
     State(api): State<ApiState>,
-    Json(mut cfg): Json<WebhookConfig>,
+    Json(cfg): Json<WebhookConfig>,
 ) -> impl IntoResponse {
-    cfg.public_base_url = cfg
-        .public_base_url
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
     if let Err(err) = api.ctx.save_config(&cfg) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -985,7 +782,7 @@ async fn api_put_config(
     if let Err(err) = api.ctx.core.update_dynamic_triggers(&triggers).await {
         warn!(error = %err, "failed to sync webhook dynamic triggers to core");
     }
-    info!(rules = count, "webhook v2 config updated via panel");
+    info!(rules = count, "webhook config updated via panel");
     Json(cfg).into_response()
 }
 
@@ -1013,18 +810,22 @@ async fn api_test_rule(
 
     let matched = if let Some(rid) = req.rule_id.as_deref().filter(|s| !s.trim().is_empty()) {
         let guard = api.state.read().unwrap_or_else(|e| e.into_inner());
-        guard.compiled_rules.iter().find(|c| c.rule.id == rid).map(|c| {
-            let mut caps = Vec::new();
-            for re in &c.compiled_regex {
-                if let Some(m) = re.captures(&text) {
-                    caps = (0..m.len())
-                        .map(|i| m.get(i).map(|g| g.as_str().to_string()).unwrap_or_default())
-                        .collect();
-                    break;
+        guard
+            .compiled_rules
+            .iter()
+            .find(|c| c.rule.id == rid)
+            .map(|c| {
+                let mut caps = Vec::new();
+                for re in &c.compiled_regex {
+                    if let Some(m) = re.captures(&text) {
+                        caps = (0..m.len())
+                            .map(|i| m.get(i).map(|g| g.as_str().to_string()).unwrap_or_default())
+                            .collect();
+                        break;
+                    }
                 }
-            }
-            (c.rule.clone(), caps)
-        })
+                (c.rule.clone(), caps)
+            })
     } else {
         WebhookSkill::match_rule(&api.state, &text)
     };
@@ -1065,7 +866,11 @@ async fn api_test_rule(
         .into_response();
     }
 
-    match build_http_request(&api.http, &rule, &prepared).send().await {
+    match build_http_request(&api.http, &prepared)
+        .timeout(Duration::from_millis(rule.timeout_ms.clamp(500, 60_000)))
+        .send()
+        .await
+    {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ok = resp.status().is_success();
@@ -1102,12 +907,11 @@ async fn api_test_rule(
             }
 
             if kind == ResponseKind::Audio {
-                let mode = if prepared.method == Method::GET {
-                    "upstream (GET 实时透传代理)"
-                } else if content_length.is_some_and(|l| l > 0 && l <= MAX_BUFFERED_AUDIO_BYTES) {
-                    "buffered (短时内存缓存 + Range)"
+                let mode = if content_length.is_some_and(|l| l > 0 && l <= MAX_BUFFERED_AUDIO_BYTES)
+                {
+                    "短时缓存，支持分段读取"
                 } else {
-                    "live_pipe (POST 边收边播流式管道)"
+                    "边收边播"
                 };
                 return Json(serde_json::json!({
                     "matched": true,
@@ -1135,9 +939,9 @@ async fn api_test_rule(
                     if raw_body.trim().is_empty() {
                         (None, fallback, None)
                     } else {
-                        match serde_json::from_str::<WebhookResponse>(&raw_body) {
-                            Ok(parsed) => (Some(parsed.into_actions()), None, None),
-                            Err(err) => (None, None, Some(format!("JSON 不符合 v2 Action 协议：{err}"))),
+                        match ActionPlan::parse(&raw_body) {
+                            Ok(parsed) => (Some(parsed.actions), None, None),
+                            Err(err) => (None, None, Some(format!("JSON 不符合动作协议：{err}"))),
                         }
                     }
                 }
@@ -1154,14 +958,21 @@ async fn api_test_rule(
                     )
                 }
                 _ => {
-                    if let Ok(parsed) = serde_json::from_str::<WebhookResponse>(&raw_body) {
-                        (Some(parsed.into_actions()), None, None)
+                    if let Ok(parsed) = ActionPlan::parse(&raw_body) {
+                        (Some(parsed.actions), None, None)
                     } else {
                         (None, fallback, None)
                     }
                 }
             };
 
+            // The parsed preview already omits audio credentials. Do not echo
+            // them a second time through the raw response field.
+            let preview = if actions.is_some() || parse_error.is_some() {
+                "[请查看解析结果，原始动作可能包含鉴权信息]"
+            } else {
+                &raw_body
+            };
             Json(serde_json::json!({
                 "matched": true,
                 "ok": ok,
@@ -1171,7 +982,7 @@ async fn api_test_rule(
                 "actions": actions,
                 "reply": reply,
                 "parse_error": parse_error,
-                "raw_body": truncate(&raw_body, 2000),
+                "raw_body": truncate(preview, 2000),
                 "rule": rule,
                 "captures": captures,
                 "request": req_preview,
@@ -1191,60 +1002,47 @@ async fn api_test_rule(
 }
 
 async fn api_stream(
-    State(api): State<ApiState>,
+    State(api): State<WebhookSkill>,
+    method: Method,
     Path(token): Path<String>,
     req_headers: HeaderMap,
 ) -> Response {
     let now = Instant::now();
-    enum Resolved {
-        Upstream(String, HashMap<String, String>),
-        LivePipe(String, Arc<Mutex<Option<mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>>>>),
-        Buffered(String, Bytes),
-    }
-
-    let resolved = {
-        let map = api.streams.read().unwrap_or_else(|e| e.into_inner());
-        match map.get(&token) {
-            Some(entry) if entry.expires_at() > now => match entry {
-                StreamEntry::Upstream { url, headers, .. } => {
-                    Some(Resolved::Upstream(url.clone(), headers.clone()))
-                }
-                StreamEntry::LivePipe {
-                    content_type, rx, ..
-                } => Some(Resolved::LivePipe(content_type.clone(), rx.clone())),
-                StreamEntry::Buffered {
-                    content_type,
-                    bytes,
-                    ..
-                } => Some(Resolved::Buffered(content_type.clone(), bytes.clone())),
-            },
-            _ => None,
-        }
-    };
+    let resolved = api
+        .streams
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token)
+        .filter(|entry| entry.expires_at() > now)
+        .cloned();
 
     let Some(resolved) = resolved else {
         return (StatusCode::NOT_FOUND, "stream token expired or not found").into_response();
     };
 
     match resolved {
-        Resolved::Upstream(url, custom_headers) => {
-            let mut builder = api.stream_http.get(&url);
+        StreamEntry::Upstream {
+            url,
+            headers: custom_headers,
+            ..
+        } => {
+            let mut builder = api.stream_http.request(method, &url);
             for (k, v) in &custom_headers {
                 builder = builder.header(k, v);
             }
             if let Some(range) = req_headers.get(header::RANGE) {
                 builder = builder.header(header::RANGE, range);
             }
-            info!(token = %token, target = %sanitize_url_for_log(&url), "webhook upstream stream proxy request");
+            info!(target = %sanitize_url_for_log(&url), "webhook upstream stream proxy request");
             let upstream = match builder.send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    warn!(token = %token, error = %err, "webhook upstream stream fetch failed");
+                    warn!(error = %err.without_url(), "webhook upstream stream fetch failed");
                     return (StatusCode::BAD_GATEWAY, "upstream stream failed").into_response();
                 }
             };
-            let status = StatusCode::from_u16(upstream.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut resp_builder = Response::builder().status(status);
             for h in [
                 header::CONTENT_TYPE,
@@ -1263,31 +1061,32 @@ async fn api_stream(
                 .body(Body::from_stream(body_stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Resolved::LivePipe(content_type, rx_slot) => {
-            let rx = rx_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            let Some(rx) = rx else {
-                return (StatusCode::GONE, "live pipe stream already consumed").into_response();
+        StreamEntry::LivePipe {
+            content_type,
+            response: slot,
+            ..
+        } => {
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                let Some(resp) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                    return (StatusCode::GONE, "audio already consumed").into_response();
+                };
+                Body::from_stream(resp.bytes_stream())
             };
-            info!(token = %token, content_type = %content_type, "speaker connected to webhook live_pipe stream");
-            let byte_stream = stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|item| (item, rx))
-            });
             Response::builder()
-                .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::CACHE_CONTROL, "no-store")
-                .body(Body::from_stream(byte_stream))
+                .body(body)
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Resolved::Buffered(content_type, bytes) => {
+        StreamEntry::Buffered {
+            content_type,
+            bytes,
+            ..
+        } => {
             let total = bytes.len();
-            if let Some(range_str) = req_headers
-                .get(header::RANGE)
-                .and_then(|v| v.to_str().ok())
-            {
+            if let Some(range_str) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
                 if let Some((start, end)) = parse_byte_range(range_str, total) {
                     let slice = bytes.slice(start..=end);
                     return Response::builder()
@@ -1295,7 +1094,10 @@ async fn api_stream(
                         .header(header::CONTENT_TYPE, content_type)
                         .header(header::ACCEPT_RANGES, "bytes")
                         .header(header::CONTENT_LENGTH, slice.len())
-                        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        )
                         .body(Body::from(slice))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                 }
@@ -1314,34 +1116,6 @@ async fn api_stream(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
-}
-
-fn resolve_public_base(configured: Option<&str>, ctx: &SkillContext) -> Result<String> {
-    if let Some(base) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(base.trim_end_matches('/').to_string());
-    }
-    if let Some(detected) = detect_lan_base_from_core_url(&ctx.env.core_api_url) {
-        return Ok(detected);
-    }
-    anyhow::bail!("无法自动探测局域网地址，请在 Webhook 设置中填写代理流基地址")
-}
-
-fn detect_lan_base_from_core_url(core_api_url: &str) -> Option<String> {
-    let rest = core_api_url
-        .strip_prefix("http://")
-        .or_else(|| core_api_url.strip_prefix("https://"))?;
-    let host_port = rest.split('/').next()?;
-    let port = host_port
-        .rsplit_once(':')
-        .map(|(_, p)| p)
-        .unwrap_or("37890");
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
-        return None;
-    }
-    Some(format!("http://{ip}:{port}"))
 }
 
 fn sanitize_url_for_log(raw: &str) -> String {
@@ -1386,7 +1160,10 @@ mod tests {
             voiceprint_name: None,
             captures: &captures,
         };
-        let url = render_url_template("http://10.0.0.2/q?city={{match.1}}&unused={{match.2}}", &vars);
+        let url = render_url_template(
+            "http://10.0.0.2/q?city={{match.1}}&unused={{match.2}}",
+            &vars,
+        );
         assert!(url.starts_with("http://10.0.0.2/q?city=%E5%8C%97%E4%BA%AC%22"));
         assert!(url.ends_with("&unused="));
 
@@ -1396,28 +1173,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_v2_single_and_multi_actions_and_rejects_legacy() {
-        let single: WebhookResponse =
-            serde_json::from_str(r#"{"type":"speak","text":"你好"}"#).unwrap();
-        assert_eq!(
-            single.into_actions(),
-            vec![WebhookAction::Speak {
-                text: "你好".into()
-            }]
-        );
-
-        let multi: WebhookResponse = serde_json::from_str(
-            r#"{"actions":[
-                {"type":"control","action":"volume","value":40},
-                {"type":"play","url":"https://radio.example/live.mp3","proxy":true}
-            ]}"#,
-        )
-        .unwrap();
-        assert_eq!(multi.into_actions().len(), 2);
-
-        // Legacy fields must NOT parse under v2 strict schema
-        assert!(serde_json::from_str::<WebhookResponse>(r#"{"reply":"old"}"#).is_err());
-        assert!(serde_json::from_str::<WebhookResponse>(r#"{"url":"http://a.mp3"}"#).is_err());
+    fn action_plan_validates_every_step_and_keeps_credentials_local() {
+        let plan = ActionPlan::parse(r#"{"actions":[
+            {"type":"set_volume","value":0},
+            {"type":"audio","url":"http://example.local/test","headers":{"Authorization":"test-secret"}},
+            {"type":"resume"}
+        ]}"#).unwrap();
+        assert_eq!(plan.headers[&1]["Authorization"], "test-secret");
+        assert!(!serde_json::to_string(&plan.actions)
+            .unwrap()
+            .contains("test-secret"));
+        for bad in [
+            r#"{"actions":[]}"#,
+            r#"{"type":"control","action":"volume"}"#,
+            r#"{"type":"play","url":"https://example.local"}"#,
+            r#"{"type":"pause","value":42}"#,
+            r#"{"type":"set_volume","value":101}"#,
+            r#"{"type":"audio","url":"file:///etc/test"}"#,
+            r#"{"actions":[{"type":"stop"},{"type":"pause"}]}"#,
+        ] {
+            assert!(ActionPlan::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use serde::Serialize;
-use xa_protocol::PlaybackStatus;
+use xa_agent_protocol::PlaybackStatus;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event_type", rename_all = "snake_case")]

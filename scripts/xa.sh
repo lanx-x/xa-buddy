@@ -7,7 +7,7 @@ cd "$ROOT_DIR"
 WEB_DIR="$ROOT_DIR/packages/xa-web"
 VOICE_DIR="$ROOT_DIR/packages/xa-voice"
 
-BIND_ADDR="${XA_DEV_BIND:-0.0.0.0:37891}"
+BIND_ADDR="${XA_DEV_BIND:-0.0.0.0:37890}"
 PORT="${BIND_ADDR##*:}"
 PID_FILE="${XA_DEV_PID:-$ROOT_DIR/data/xa-server-dev.pid}"
 LOG_FILE="${XA_DEV_LOG:-$ROOT_DIR/data/xa-server-dev.log}"
@@ -26,9 +26,10 @@ xa-buddy 统一开发、构建与镜像发布脚本
 Usage: ./scripts/xa.sh <command> [subcommand/options]
 
 Commands:
+  docker-dev [start|stop|web|agent|logs|shell|runtime]  Docker 增量开发
   dev <action> [options]
       start   [--build] [--release] [--with-voice] [-- <xa-server args...>]
-              启动本地开发服务（默认端口 37891；--build 重建前端+全部 Rust 项目+音箱端 xa-agent；--with-voice 同时启动 xa-voice）
+              启动本地开发服务（默认端口 37890；--build 重建前端+全部 Rust 项目+音箱端 xa-agent；--with-voice 同时启动 xa-voice）
       stop    停止本地开发服务（xa-server 与 xa-voice）
       restart [--build] [--release] [--with-voice] [-- <xa-server args...>]
               重启本地开发服务
@@ -67,7 +68,7 @@ Commands:
       清理 target/ 与 packages/xa-web/dist
 
 Environment variables:
-  XA_DEV_BIND        dev xa-server 监听地址（默认 0.0.0.0:37891）
+  XA_DEV_BIND        dev xa-server 监听地址（默认 0.0.0.0:37890）
   XA_DEV_WITH_VOICE  设为 1 时 dev start 默认同时启动 xa-voice
   RUST_LOG           Tracing 日志级别（默认 info,xa_server=debug）
   GHCR_USER          GitHub 用户名/组织名（用于 ghcr.io/<user>/...）
@@ -101,6 +102,10 @@ stop_pid_cleanly() {
   local pid
   pid="$(read_pid_file "$pid_file")"
 
+  if is_pid_running "$pid" && [[ "$(ps -p "$pid" -o comm= 2>/dev/null || true)" != *"$match_proc"* ]]; then
+    echo "Ignoring stale $name PID file." >&2
+    pid=""
+  fi
   if [[ -z "$pid" ]] || ! is_pid_running "$pid"; then
     rm -f "$pid_file"
     local existing
@@ -675,6 +680,7 @@ subcmd="${1:-}"
 shift || true
 
 case "$subcmd" in
+  docker-dev)          source "$ROOT_DIR/scripts/docker-dev.sh" "$@" ;;
   dev)                 cmd_dev "$@" ;;
   build)               cmd_build "$@" ;;
   push-docker|publish) cmd_push_docker "$@" ;;
