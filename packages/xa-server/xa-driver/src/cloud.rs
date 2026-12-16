@@ -703,6 +703,8 @@ impl XiaomiCloudDriver {
                             device_id: monitor_drv.device_id.clone(),
                             status: cur,
                             event,
+                            position_ms: None,
+                            duration_ms: None,
                         });
                     }
                 }
@@ -945,6 +947,13 @@ impl SpeakerDriver for XiaomiCloudDriver {
     }
 
     async fn play_url(&self, cmd: PlayUrlCmd) -> DriverResult<()> {
+        if let Some(seek_ms) = cmd.seek_ms.filter(|&ms| ms > 0) {
+            debug!(
+                device_id = %self.device_id,
+                seek_ms,
+                "cloud driver does not support remote seek_position; playing from start"
+            );
+        }
         const USE_PLAY_MUSIC_API: &[&str] = &[
             "LX04", "LX05", "L05B", "L05C", "L06", "L06A", "X08A", "X10A", "X08C", "X08E",
             "X8F", "X4B", "OH2", "OH2P", "X6A",

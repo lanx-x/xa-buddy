@@ -852,6 +852,7 @@ fn to_summary(entry: &ManagedDevice) -> CoreDeviceSummary {
         has_reverse: entry.record.has_reverse || entry.record.mode == DriverMode::EnhancedReverse,
         has_cloud: entry.record.cloud_device.is_some(),
         hidden: entry.record.hidden,
+        active_media: None,
     }
 }
 

@@ -55,6 +55,7 @@ typedef int (*our_reader_parse_fn)(void *reader, const char *start, const char *
 #ifndef XA_HOOK_UNIT_TEST
 static int g_active = 0;
 static our_reader_parse_fn g_real_parse = NULL;
+static our_reader_parse_fn g_real_reader_parse = NULL;
 #endif
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_sock_fd = -1;
@@ -73,6 +74,7 @@ static size_t g_keyword_count = 0;
 static regex_t g_regexes[MAX_REGEXES];
 static char g_regex_pats[MAX_REGEXES][MAX_REGEX_PAT_LEN];
 static size_t g_regex_count = 0;
+static int g_capture_all = 0;
 
 typedef struct {
     char dialog_id[96];
@@ -432,6 +434,118 @@ static void emit_preempt_event(const char *stage, const char *dialog_id,
     }
 }
 
+static void emit_dialog_event(const char *dialog_id, const char *phase, int is_factory,
+                              unsigned long estimated_tts_ms) {
+    char buf[512];
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "{\"type\":\"dialog_event\",\"dialog_id\":");
+    pos = append_json_escaped(buf, sizeof(buf), pos, dialog_id ? dialog_id : "");
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ",\"phase\":");
+    pos = append_json_escaped(buf, sizeof(buf), pos, phase ? phase : "");
+    if (estimated_tts_ms > 0) {
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+                                ",\"is_factory\":%s,\"estimated_tts_ms\":%lu}",
+                                is_factory ? "true" : "false", estimated_tts_ms);
+    } else {
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ",\"is_factory\":%s}",
+                                is_factory ? "true" : "false");
+    }
+    if (pos < sizeof(buf)) {
+        send_datagram(buf, pos);
+    }
+}
+
+typedef struct {
+    char dialog_id[96];
+    char last_msg_id[64];
+    size_t chars;
+    int finish_reported;
+    uint64_t ts_ms;
+} factory_tts_slot_t;
+
+static factory_tts_slot_t g_factory_tts[16];
+
+static size_t count_utf8_nonspace(const char *s) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if ((*p & 0xC0) == 0x80) continue; /* UTF-8 continuation byte */
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') continue;
+        n++;
+    }
+    return n;
+}
+
+static factory_tts_slot_t *get_or_alloc_factory_slot_locked(const char *dialog_id, uint64_t now_ms) {
+    int empty = -1, oldest = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (g_factory_tts[i].dialog_id[0] &&
+            strcmp(g_factory_tts[i].dialog_id, dialog_id) == 0 &&
+            now_ms - g_factory_tts[i].ts_ms <= 60000) {
+            return &g_factory_tts[i];
+        }
+        if (empty < 0 && (!g_factory_tts[i].dialog_id[0] || now_ms - g_factory_tts[i].ts_ms > 60000)) {
+            empty = i;
+        }
+        if (g_factory_tts[i].ts_ms < g_factory_tts[oldest].ts_ms) oldest = i;
+    }
+    int idx = empty >= 0 ? empty : oldest;
+    memset(&g_factory_tts[idx], 0, sizeof(g_factory_tts[idx]));
+    strncpy(g_factory_tts[idx].dialog_id, dialog_id, sizeof(g_factory_tts[idx].dialog_id) - 1);
+    g_factory_tts[idx].ts_ms = now_ms;
+    return &g_factory_tts[idx];
+}
+
+static void record_factory_tts_locked(const char *dialog_id, const char *msg_id,
+                                      const char *text, uint64_t now_ms) {
+    size_t add = count_utf8_nonspace(text);
+    if (add == 0) return;
+    factory_tts_slot_t *s = get_or_alloc_factory_slot_locked(dialog_id, now_ms);
+    if (msg_id && msg_id[0] && strcmp(s->last_msg_id, msg_id) == 0) {
+        return; /* duplicate parse of same instruction via OurReader + Reader */
+    }
+    if (msg_id && msg_id[0]) {
+        strncpy(s->last_msg_id, msg_id, sizeof(s->last_msg_id) - 1);
+        s->last_msg_id[sizeof(s->last_msg_id) - 1] = '\0';
+    }
+    s->chars += add;
+    s->ts_ms = now_ms;
+}
+
+/* Returns 1 if this is the first Dialog.Finish for dialog_id (and sets *out_tts_ms), 0 if duplicate. */
+static int claim_factory_finish_locked(const char *dialog_id, uint64_t now_ms,
+                                       unsigned long *out_tts_ms) {
+    factory_tts_slot_t *s = get_or_alloc_factory_slot_locked(dialog_id, now_ms);
+    if (s->finish_reported) {
+        *out_tts_ms = 0;
+        return 0;
+    }
+    s->finish_reported = 1;
+    s->ts_ms = now_ms;
+    size_t chars = s->chars;
+    if (chars == 0) {
+        *out_tts_ms = 0;
+    } else {
+        unsigned long ms = (unsigned long)(chars * 240UL);
+        if (ms < 1500) ms = 1500;
+        if (ms > 35000) ms = 35000;
+        *out_tts_ms = ms;
+    }
+    return 1;
+}
+
+static void emit_factory_media_started(const char *dialog_id) {
+    char buf[384];
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+                            "{\"type\":\"factory_media_started\",\"dialog_id\":");
+    pos = append_json_escaped(buf, sizeof(buf), pos, dialog_id ? dialog_id : "");
+    if (pos + 2 < sizeof(buf)) {
+        buf[pos++] = '}';
+        buf[pos] = '\0';
+        send_datagram(buf, pos);
+    }
+}
+
 static void emit_voice_command(const char *dialog_id, const char *text,
                                const char *voiceprint, int hook_suppressed,
                                const char *matched_rule) {
@@ -463,6 +577,7 @@ static void free_compiled_regexes_locked(void) {
     }
     g_regex_count = 0;
     g_keyword_count = 0;
+    g_capture_all = 0;
 }
 
 static int agent_alive_locked(void) {
@@ -516,6 +631,8 @@ static int refresh_triggers_locked(uint64_t now_ms) {
             if (len == 0) continue;
             if (strncmp(line, "PID=", 4) == 0) {
                 g_agent_pid = (pid_t)atol(line + 4);
+            } else if (strcmp(line, "CAPTURE_ALL=1") == 0) {
+                g_capture_all = 1;
             } else if (strncmp(line, "K:", 2) == 0 && line[2] != '\0') {
                 if (g_keyword_count < MAX_KEYWORDS) {
                     snprintf(g_keywords[g_keyword_count], MAX_KEYWORD_LEN, "%s", line + 2);
@@ -560,6 +677,10 @@ static int match_triggers_locked(const char *text, char *matched_out, size_t mat
             snprintf(matched_out, matched_cap, "re:%s", g_regex_pats[i]);
             return 1;
         }
+    }
+    if (g_capture_all) {
+        snprintf(matched_out, matched_cap, "session:capture_all");
+        return 1;
     }
     return 0;
 }
@@ -714,6 +835,7 @@ static int xa_hook_inspect(const char *start, size_t len) {
                 if (matched) {
                     emit_preempt_event("suppressed", dialog_id, ns, name, matched_rule);
                 }
+                emit_dialog_event(dialog_id, "started", !matched, 0);
                 emit_voice_command(dialog_id, text, vp, matched, matched_rule);
                 return 1;
             }
@@ -725,7 +847,29 @@ static int xa_hook_inspect(const char *start, size_t len) {
     /* 3. For any suppressed dialog_id: drop factory output/actions, pass through Dialog.Finish */
     dialog_slot_t *slot = find_suppressed_locked(dialog_id, now_ms);
     if (!slot) {
+        /* Unsuppressed (factory) dialog: observe Speak/SpeakStream length, AudioPlayer.Play & Dialog.Finish */
+        if (strcmp(ns, "SpeechSynthesizer") == 0 &&
+            (strcmp(name, "Speak") == 0 || strcmp(name, "SpeakStream") == 0)) {
+            const char *payload = find_json_member(start, end, "payload");
+            char tts_text[1024] = {0};
+            char msg_id[64] = {0};
+            get_json_string(header, end, "id", msg_id, sizeof(msg_id));
+            if (payload && get_json_string(payload, end, "text", tts_text, sizeof(tts_text)) && tts_text[0]) {
+                record_factory_tts_locked(dialog_id, msg_id, tts_text, now_ms);
+            }
+            pthread_mutex_unlock(&g_lock);
+            return 1;
+        }
+        int is_factory_media = (strcmp(ns, "AudioPlayer") == 0 && strcmp(name, "Play") == 0);
+        int is_dialog_finish = (strcmp(ns, "Dialog") == 0 && strcmp(name, "Finish") == 0);
+        unsigned long est_tts_ms = 0;
+        int report_finish = is_dialog_finish ? claim_factory_finish_locked(dialog_id, now_ms, &est_tts_ms) : 0;
         pthread_mutex_unlock(&g_lock);
+        if (is_factory_media) {
+            emit_factory_media_started(dialog_id);
+        } else if (report_finish) {
+            emit_dialog_event(dialog_id, "finished", 1, est_tts_ms);
+        }
         return 1;
     }
 
@@ -735,6 +879,7 @@ static int xa_hook_inspect(const char *start, size_t len) {
         pthread_mutex_unlock(&g_lock);
         if (report) {
             emit_preempt_event("dialog_finish", dialog_id, ns, name, "passed_through");
+            emit_dialog_event(dialog_id, "finished", 0, 0);
         }
         return 1;
     }
@@ -760,9 +905,13 @@ static void xa_hook_init(void) {
     if (n > 0 && strcmp(exe, "/usr/bin/mico_aivs_lab") == 0) {
         g_real_parse = (our_reader_parse_fn)dlsym(
             RTLD_NEXT, "_ZN4Json9OurReader5parseEPKcS2_RNS_5ValueEb");
-        g_active = (g_real_parse != NULL);
-        char detail[64];
-        snprintf(detail, sizeof(detail), "pid=%ld", (long)getpid());
+        g_real_reader_parse = (our_reader_parse_fn)dlsym(
+            RTLD_NEXT, "_ZN4Json6Reader5parseEPKcS2_RNS_5ValueEb");
+        g_active = (g_real_parse != NULL || g_real_reader_parse != NULL);
+        char detail[96];
+        snprintf(detail, sizeof(detail), "pid=%ld our=%d reader=%d",
+                 (long)getpid(), g_real_parse != NULL ? 1 : 0,
+                 g_real_reader_parse != NULL ? 1 : 0);
         hook_log("xa-aivs-hook initialized active=%d %s", g_active, detail);
         if (g_active) {
             emit_preempt_event("hook_ready", "", "Hook", "Init", detail);
@@ -781,6 +930,29 @@ int xa_our_reader_parse(void *reader, const char *start, const char *end,
         fn = (our_reader_parse_fn)dlsym(
             RTLD_NEXT, "_ZN4Json9OurReader5parseEPKcS2_RNS_5ValueEb");
         g_real_parse = fn;
+    }
+    if (!fn) {
+        return 0;
+    }
+    if (g_active && start && end && end > start) {
+        if (!xa_hook_inspect(start, (size_t)(end - start))) {
+            return 0;
+        }
+    }
+    return fn(reader, start, end, json, comments);
+}
+
+int xa_reader_parse(void *reader, const char *start, const char *end,
+                    void *json, int comments)
+    __asm__("_ZN4Json6Reader5parseEPKcS2_RNS_5ValueEb");
+
+int xa_reader_parse(void *reader, const char *start, const char *end,
+                    void *json, int comments) {
+    our_reader_parse_fn fn = g_real_reader_parse;
+    if (!fn) {
+        fn = (our_reader_parse_fn)dlsym(
+            RTLD_NEXT, "_ZN4Json6Reader5parseEPKcS2_RNS_5ValueEb");
+        g_real_reader_parse = fn;
     }
     if (!fn) {
         return 0;
@@ -861,19 +1033,26 @@ int main(void) {
         "\"payload\":{\"text\":\"已向电脑发送唤醒信号\"}}";
     assert(xa_hook_inspect(our_speak, strlen(our_speak)) == 1);
 
-    /* 7. Non-matching native query MUST PASS THROUGH (1) */
+    /* 7. Non-matching native query MUST PASS THROUGH (1) and emit factory dialog/media events */
     const char *rec_native =
         "{\"header\":{\"dialog_id\":\"dlg-native\",\"namespace\":\"SpeechRecognizer\",\"name\":\"RecognizeResult\"},"
-        "\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"今天天气怎么样\"}]}}";
+        "\"payload\":{\"is_final\":true,\"results\":[{\"text\":\"放一首林俊杰\"}]}}";
     assert(xa_hook_inspect(rec_native, strlen(rec_native)) == 1);
     const char *speak_native =
         "{\"header\":{\"dialog_id\":\"dlg-native\",\"namespace\":\"SpeechSynthesizer\",\"name\":\"Speak\"},"
-        "\"payload\":{\"text\":\"今天晴\"}}";
+        "\"payload\":{\"text\":\"好的，为你播放\"}}";
     assert(xa_hook_inspect(speak_native, strlen(speak_native)) == 1);
+    const char *play_native =
+        "{\"header\":{\"dialog_id\":\"dlg-native\",\"namespace\":\"AudioPlayer\",\"name\":\"Play\"},\"payload\":{}}";
+    assert(xa_hook_inspect(play_native, strlen(play_native)) == 1);
+    const char *fin_native =
+        "{\"header\":{\"dialog_id\":\"dlg-native\",\"namespace\":\"Dialog\",\"name\":\"Finish\"},\"payload\":{}}";
+    assert(xa_hook_inspect(fin_native, strlen(fin_native)) == 1);
 
     /* 8. Verify datagram events were received */
     char rx[4096];
     int got_suppressed = 0, got_voice = 0, got_dropped = 0, got_finish = 0;
+    int got_factory_start = 0, got_factory_finish = 0, got_factory_media = 0;
     for (;;) {
         ssize_t n = recv(srv, rx, sizeof(rx) - 1, MSG_DONTWAIT);
         if (n <= 0) break;
@@ -882,11 +1061,17 @@ int main(void) {
         if (strstr(rx, "\"type\":\"voice_command\"") && strstr(rx, "Alice")) got_voice++;
         if (strstr(rx, "\"stage\":\"dropped\"")) got_dropped++;
         if (strstr(rx, "\"stage\":\"dialog_finish\"")) got_finish++;
+        if (strstr(rx, "\"type\":\"dialog_event\"") && strstr(rx, "\"dlg-native\"") && strstr(rx, "\"phase\":\"started\"") && strstr(rx, "\"is_factory\":true")) got_factory_start++;
+        if (strstr(rx, "\"type\":\"dialog_event\"") && strstr(rx, "\"dlg-native\"") && strstr(rx, "\"phase\":\"finished\"") && strstr(rx, "\"is_factory\":true")) got_factory_finish++;
+        if (strstr(rx, "\"type\":\"factory_media_started\"") && strstr(rx, "\"dlg-native\"")) got_factory_media++;
     }
     assert(got_suppressed == 1);
     assert(got_voice == 1);
     assert(got_dropped == 2);
     assert(got_finish == 1);
+    assert(got_factory_start == 1);
+    assert(got_factory_finish == 1);
+    assert(got_factory_media == 1);
 
     close(srv);
     unlink(trig_path);

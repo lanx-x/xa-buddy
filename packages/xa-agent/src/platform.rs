@@ -29,6 +29,9 @@ pub enum DialogSignal<'a> {
         dialog_id: &'a str,
         handled: bool,
     },
+    VoiceCapture {
+        active: bool,
+    },
 }
 
 /// Event sink handed to `VoiceInput::start` so any input provider can emit
@@ -123,6 +126,10 @@ pub trait SpeakerPlatform: Send + Sync {
     fn media_control(&self) -> Arc<dyn MediaControl>;
     /// Optional hardware indicator / media-ducking hook for dialog states (LED ring, etc.).
     async fn set_indicator(&self, _state: xa_protocol::IndicatorState) -> Result<()> {
+        Ok(())
+    }
+    /// Optional programmatic mic-reopen hook for hands-free multi-turn conversation.
+    async fn reopen_mic(&self) -> Result<()> {
         Ok(())
     }
     async fn self_update(

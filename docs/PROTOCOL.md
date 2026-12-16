@@ -115,7 +115,6 @@ ui_dir = "ui"                 # 可选，存在时自动挂载至 /skills/music/
 priority = 100                # 数值越高优先级越高
 keywords = ["播放歌曲", "本地播放", "下一首", "上一首"]
 regex = ["^播放(.+)$"]
-events = ["playback_finished"]
 
 [[crons]]                     # 可选，由 Core 统一按 cron 定时触发
 id = "daily_refresh"
@@ -134,20 +133,39 @@ expr = "0 0 4 * * *"
 - `XA_CONFIG_PATH`：当前 Skill 配置文件路径
 
 ### 2.4 Core → Skill 标准回调接口（由 `xa-skill-sdk` 自动实现）
-- `GET /health`：存活探测，返回 `200 OK`
-- `POST /invoke/voice`：传入 `{ device_id, dialog_id, text, voiceprint_name }`，返回 `{ handled: bool, reply?: string }`
-- `POST /invoke/event`：传入设备事件（如 `playback_finished`）
+除 `/health` 外均携带 `Authorization: Bearer $XA_SKILL_SECRET`：
+- `GET /health`：存活探测，返回 `{"status":"ok","skill_id":"...","dynamic_triggers":{"keywords":[...],"regex":[...]}?}`
+- `POST /invoke/voice`：
+  - Request：`{"device_id":"...","dialog_id":"...","text":"...","voiceprint_name":"...","in_session":false}`
+  - Response：`{"handled":true,"reply":"...","continue_session":false,"session_timeout_secs":60}`（除 `handled` 外均为可选；`continue_session: true` 声明开启多轮连续对话，由底座自动托管会话路由、边缘全量拦截以及播报完毕后的自动开麦）
+- `POST /invoke/media`：**媒体焦点定向回调**（仅发送给当前持有或刚失去该设备媒体焦点的 Skill，返回 `{"ok":true}`）：
+  - `{"device_id":"...","session_id":"ms-1","event":"track_finished"}` — 曲目自然播完（或 `duration_sec + 2s` 底座看门狗触发）
+  - `{"device_id":"...","session_id":"ms-1","event":"resume_requested","position_ms":42919}` — 对话/主动播报等前景中断彻底结束，技能可刷新签名 URL / 构造偏移流（如 Jellyfin `startTimeTicks`、Subsonic `timeOffset`）并携带同一 `session_id` 与可选 `seek_ms` 续播；若不想处理断点偏移则直接重播原曲目即可
+  - `{"device_id":"...","session_id":"ms-1","event":"focus_lost","reason":"replaced_by_skill"|"replaced_by_factory"|"stopped_by_user"|"device_offline","by":"radio"}` — 失去全局唯一媒体焦点，须立即停止自身活跃状态
 - `POST /invoke/cron`：传入 `{ cron_id, triggered_at }`
 - `POST /config/reload`：配置更新后通知 Skill 热重载
 - `ANY /api/*`：来自主站 `/skills/<skill_id>/api/*` 的透明反向代理，供 Skill 自身 `ui/` 调用
 
 ### 2.5 Skill → Core 内部能力 API（携带 `XA_SKILL_SECRET`）
-所有播报/播放请求均自动经过 Core 静音时段（DND）检查与串行队列仲裁：
-- `GET /internal/v1/devices`：获取当前可用音箱列表与状态
-- `POST /internal/v1/speaker/{device_id}/speak`：`{ text, priority?, force?, dialog_id? }`
-- `POST /internal/v1/speaker/{device_id}/play_url`：`{ url, priority?, force?, dialog_id? }`
-- `POST /internal/v1/speaker/{device_id}/control`：`{ action: "play" | "pause" | "volume", value? }`
-- `POST /internal/v1/speaker/{device_id}/wol`：`{ mac, via_device_id? }`
+所有播报/播放请求均自动经过 Core 静音时段（DND）检查与串行队列仲裁；`device_id` 支持传 `"default"` 自动解析在线音箱：
+- `GET /internal/v1/devices`：获取当前可用音箱列表、播放状态与 `active_media: { owner_kind, owner_id?, title, state } | null`
+- `POST /internal/v1/speaker/{device_id}/speak`：前景瞬时 TTS 播报
+  - Request：`{ text, priority?, force?, dialog_id?, interrupt_first? }`（自动挂起背景媒体，按估算播报时长结束后恢复）
+  - Response：`{ accepted: bool, skipped_reason?: "dnd_active" }`
+- `POST /internal/v1/speaker/{device_id}/play_url`：前景瞬时音频 URL（短音效/Webhook 短音频，不抢占背景持久媒体焦点）
+  - Request：`{ url, priority?, force?, dialog_id?, interrupt_first? }`
+  - Response：`{ accepted: bool, skipped_reason?: string }`
+- `POST /internal/v1/media/play`：背景持久媒体（申请焦点 / 连播切歌 / 断点续播）
+  - Request：`{ device_id, session_id?, url, title?, duration_sec?, seek_ms?, resumable?, force?, dialog_id? }`
+    - 新发起播放不传 `session_id`；切歌或响应 `resume_requested` 必须回传原 `session_id`。
+    - 传 `duration_sec > 0` 自动托管 `duration_sec + 2s` EOF 看门狗（配合 `seek_ms` 自动扣除已播时长）。
+  - Response：`{ accepted: bool, session_id?: string, skipped_reason?: "stale_session" }`
+- `POST /internal/v1/media/stop`：主动停止并释放背景媒体焦点
+  - Request：`{ device_id, session_id? }` → Response：`{ ok: true }`
+- `POST /internal/v1/speaker/{device_id}/control`：播放与音量控制
+  - Request：`{ action: "play" | "pause" | "get_status" | "volume", value?: 0..100 }` → Response：`{ ok: true, volume?: u8 }`
+- `POST /internal/v1/speaker/{device_id}/wol`：`{ mac, broadcast?, port?, via_device_id? }` → Response：`{ ok: true, via: string }`
+- `PUT /internal/v1/triggers`：动态上报触发词 `{ keywords: string[], regex: string[] }` → Response：`{ ok: true }`
 - `WS /internal/v1/speaker/{device_id}/stream`：建立实时流式音频通道（先发 JSON `stream_start`，再发原始音频/PCM Binary 帧）
 
 ---
@@ -175,7 +193,7 @@ expr = "0 0 4 * * *"
   - `POST /api/v1/skill-sources/install`：`{ "download_url": "https://...", "sha256": "<optional-64-hex>" }` 下载远程 `.zip` 技能包、校验 SHA-256 并热安装
 
 #### Skill Registry 索引 JSON 规范（v1）
-技能仓库索引（默认官方源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url`、旧版 `download_url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
+技能仓库索引（默认官方源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
 ```json
 {
   "schema_version": 1,
@@ -213,8 +231,7 @@ expr = "0 0 4 * * *"
 - **宿主机自动匹配优先级**：
   1. 精确匹配 `{os}-{arch}-{libc}`（Linux）或 `{os}-{arch}`（macOS / Windows）；
   2. Linux `glibc` 宿主回退匹配 `{os}-{arch}-musl`；
-  3. 通用回退匹配 `any`；
-  4. 向后兼容旧版单字段 `download_url`（等价于 `any`）。
+  3. 通用回退匹配 `any`。
 - **完整性校验**：当匹配资产提供 `sha256`（64 位十六进制）时，`xa-server` 下载后强制校验哈希，不匹配将拒绝安装。
 - **全局策略**
   - `GET / PUT /api/v1/system/dnd`：读取/更新全局静音时段与插播恢复策略

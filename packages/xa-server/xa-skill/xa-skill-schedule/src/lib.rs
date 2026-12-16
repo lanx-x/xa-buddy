@@ -416,6 +416,7 @@ impl SkillHandler for ScheduleSkill {
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some(self.shared.format_day_summary("明天", tomorrow)),
+                ..Default::default()
             });
         }
 
@@ -439,6 +440,7 @@ impl SkillHandler for ScheduleSkill {
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some(reply),
+                ..Default::default()
             });
         }
 
@@ -446,12 +448,14 @@ impl SkillHandler for ScheduleSkill {
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some(self.shared.format_day_summary("今天", today)),
+                ..Default::default()
             });
         }
 
         Ok(VoiceInvokeResponse {
             handled: false,
             reply: None,
+            ..Default::default()
         })
     }
 

@@ -50,6 +50,10 @@ struct LlmConfig {
     pub system_prompt: String,
     #[serde(default = "default_history_turns")]
     pub max_history_turns: usize,
+    #[serde(default = "default_true")]
+    pub multi_turn_enabled: bool,
+    #[serde(default = "default_session_timeout_secs")]
+    pub session_timeout_secs: u64,
     #[serde(default)]
     pub providers: Vec<LlmProvider>,
 }
@@ -60,6 +64,8 @@ impl Default for LlmConfig {
             default_provider: String::new(),
             system_prompt: default_system_prompt(),
             max_history_turns: default_history_turns(),
+            multi_turn_enabled: true,
+            session_timeout_secs: default_session_timeout_secs(),
             providers: Vec::new(),
         }
     }
@@ -75,6 +81,10 @@ fn default_system_prompt() -> String {
 
 fn default_history_turns() -> usize {
     6
+}
+
+fn default_session_timeout_secs() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -490,13 +500,36 @@ impl SkillHandler for LlmSkill {
         req: VoiceInvokeRequest,
     ) -> Result<VoiceInvokeResponse> {
         let text = req.text.trim();
+        let (multi_turn, session_timeout_secs) = {
+            let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.multi_turn_enabled && cfg.max_history_turns > 0,
+                cfg.session_timeout_secs.clamp(5, 300),
+            )
+        };
+
+        // 0. Exit active multi-turn conversation
+        if is_exit_conversation_command(text, req.in_session) {
+            return Ok(VoiceInvokeResponse {
+                handled: true,
+                reply: Some("好的，已退出对话".to_string()),
+                continue_session: false,
+                session_timeout_secs: None,
+            });
+        }
 
         // 1. Clear conversation context
         if text.contains("清空对话") || text.contains("重新开始对话") || text.contains("忘记刚才的对话") {
             self.shared.clear_history(Some(&req.device_id));
             return Ok(VoiceInvokeResponse {
                 handled: true,
-                reply: Some("已清空当前对话上下文".to_string()),
+                reply: Some(if req.in_session && multi_turn {
+                    "已清空对话上下文，请继续提问".to_string()
+                } else {
+                    "已清空当前对话上下文".to_string()
+                }),
+                continue_session: req.in_session && multi_turn,
+                session_timeout_secs: Some(session_timeout_secs),
             });
         }
 
@@ -524,21 +557,26 @@ impl SkillHandler for LlmSkill {
                 return Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: Some(format!("已将默认大模型切换为 {}", target.name)),
+                    continue_session: req.in_session && multi_turn,
+                    session_timeout_secs: Some(session_timeout_secs),
                 });
             }
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some("未找到对应的大模型，请先在控制台添加".to_string()),
+                ..Default::default()
             });
         }
 
         // 3. Extract optional explicit provider + prompt
         let (explicit_provider, prompt) = self.shared.extract_provider_from_utterance(text);
+        let prompt = if prompt.trim().is_empty() && req.in_session {
+            text.to_string()
+        } else {
+            prompt
+        };
         if prompt.trim().is_empty() {
-            return Ok(VoiceInvokeResponse {
-                handled: false,
-                reply: None,
-            });
+            return Ok(VoiceInvokeResponse::default());
         }
 
         let explicit_id = explicit_provider.as_ref().map(|p| p.id.as_str());
@@ -546,12 +584,19 @@ impl SkillHandler for LlmSkill {
             Ok((_provider, reply)) => Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some(reply),
+                continue_session: multi_turn,
+                session_timeout_secs: if multi_turn {
+                    Some(session_timeout_secs)
+                } else {
+                    None
+                },
             }),
             Err(err) => {
                 warn!(error = %err, "LLM voice chat failed");
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: Some(format!("大模型调用失败：{}", err)),
+                    ..Default::default()
                 })
             }
         }
@@ -617,6 +662,8 @@ async fn api_list_providers(State(st): State<ApiState>) -> impl IntoResponse {
         "default_provider": cfg.default_provider,
         "system_prompt": cfg.system_prompt,
         "max_history_turns": cfg.max_history_turns,
+        "multi_turn_enabled": cfg.multi_turn_enabled,
+        "session_timeout_secs": cfg.session_timeout_secs,
         "providers": providers,
     }))
 }
@@ -627,6 +674,10 @@ struct PutSettingsReq {
     system_prompt: Option<String>,
     #[serde(default)]
     max_history_turns: Option<usize>,
+    #[serde(default)]
+    multi_turn_enabled: Option<bool>,
+    #[serde(default)]
+    session_timeout_secs: Option<u64>,
     #[serde(default)]
     default_provider: Option<String>,
 }
@@ -642,6 +693,12 @@ async fn api_put_settings(
         }
         if let Some(turns) = req.max_history_turns {
             cfg.max_history_turns = turns.min(50);
+        }
+        if let Some(mt) = req.multi_turn_enabled {
+            cfg.multi_turn_enabled = mt;
+        }
+        if let Some(secs) = req.session_timeout_secs {
+            cfg.session_timeout_secs = secs.clamp(5, 300);
         }
         if let Some(dp) = req.default_provider {
             cfg.default_provider = dp.trim().to_string();
@@ -660,6 +717,8 @@ async fn api_put_settings(
         "default_provider": updated.default_provider,
         "system_prompt": updated.system_prompt,
         "max_history_turns": updated.max_history_turns,
+        "multi_turn_enabled": updated.multi_turn_enabled,
+        "session_timeout_secs": updated.session_timeout_secs,
     }))
     .into_response()
 }
@@ -926,6 +985,44 @@ async fn api_clear_history(
     Json(serde_json::json!({ "ok": true }))
 }
 
+fn is_exit_conversation_command(text: &str, in_session: bool) -> bool {
+    let trimmed = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '？' | '?' | '，' | ',' | '.' | ' '));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        "退出对话" | "结束对话" | "停止对话" | "关闭对话" | "退出多轮对话" | "结束多轮对话"
+    ) || trimmed.contains("退出对话")
+        || trimmed.contains("结束对话")
+        || trimmed.contains("停止对话")
+    {
+        return true;
+    }
+    if !in_session {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "退出"
+            | "结束"
+            | "再见"
+            | "拜拜"
+            | "不用了"
+            | "没事了"
+            | "好了"
+            | "就这样"
+            | "就这样吧"
+            | "不聊了"
+            | "谢谢"
+            | "谢谢你"
+            | "算了"
+            | "退下"
+    )
+}
+
 pub async fn run() -> Result<()> {
     SkillRuntime::run(LlmSkill::new()?).await
 }
@@ -933,6 +1030,24 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_enables_multi_turn() {
+        let cfg: LlmConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.multi_turn_enabled);
+        assert_eq!(cfg.session_timeout_secs, 60);
+        assert_eq!(cfg.max_history_turns, 6);
+    }
+
+    #[test]
+    fn detects_exit_conversation_commands() {
+        assert!(is_exit_conversation_command("退出对话", false));
+        assert!(is_exit_conversation_command("结束对话吧", false));
+        assert!(!is_exit_conversation_command("谢谢", false));
+        assert!(is_exit_conversation_command("谢谢。", true));
+        assert!(is_exit_conversation_command("不用了", true));
+        assert!(!is_exit_conversation_command("谢谢你，再给我讲讲东京", true));
+    }
 
     #[test]
     fn builds_chat_completions_endpoint_cleanly() {

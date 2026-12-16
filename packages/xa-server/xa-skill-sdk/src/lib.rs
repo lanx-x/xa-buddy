@@ -16,7 +16,8 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use xa_protocol::skill::{
     ArbiterOutcome, CoreControlRequest, CoreDeviceSummary, CoreDynamicTriggersRequest,
-    CorePlayUrlRequest, CoreSpeakRequest, CoreWolRequest, CronInvokeRequest, EventInvokeRequest,
+    CoreMediaPlayOutcome, CoreMediaPlayRequest, CoreMediaStopRequest, CorePlayUrlRequest,
+    CoreSpeakRequest, CoreWolRequest, CronInvokeRequest, EventInvokeRequest, MediaEventRequest,
     VoiceInvokeRequest, VoiceInvokeResponse, env_vars,
 };
 
@@ -149,6 +150,63 @@ impl CoreClient {
         Ok(outcome)
     }
 
+    pub async fn media_play(&self, req: &CoreMediaPlayRequest) -> Result<CoreMediaPlayOutcome> {
+        let url = format!("{}/media/play", self.base_url);
+        let safe_url = redact_sdk_url(&req.url);
+        info!(
+            device_id = %req.device_id,
+            session_id = ?req.session_id,
+            duration_sec = ?req.duration_sec,
+            seek_ms = ?req.seek_ms,
+            resumable = req.resumable,
+            url = %safe_url,
+            "core.media_play request"
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("authorization", self.auth_header())
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!(device_id = %req.device_id, %status, body = %body, "core.media_play failed");
+            bail!("Core media_play failed ({status}): {body}");
+        }
+        let outcome: CoreMediaPlayOutcome = resp.json().await.context("decode media_play outcome")?;
+        info!(
+            device_id = %req.device_id,
+            accepted = outcome.accepted,
+            session_id = ?outcome.session_id,
+            skipped = ?outcome.skipped_reason,
+            "core.media_play completed"
+        );
+        Ok(outcome)
+    }
+
+    pub async fn media_stop(&self, req: &CoreMediaStopRequest) -> Result<()> {
+        let url = format!("{}/media/stop", self.base_url);
+        info!(device_id = %req.device_id, session_id = ?req.session_id, "core.media_stop request");
+        let resp = self
+            .http
+            .post(&url)
+            .header("authorization", self.auth_header())
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!(device_id = %req.device_id, %status, body = %body, "core.media_stop failed");
+            bail!("Core media_stop failed ({status}): {body}");
+        }
+        Ok(())
+    }
+
     pub async fn control(&self, device_id: &str, req: &CoreControlRequest) -> Result<()> {
         let url = format!("{}/speaker/{}/control", self.base_url, device_id);
         info!(%device_id, action = ?req.action, value = ?req.value, "core.control request");
@@ -256,10 +314,17 @@ pub trait SkillHandler: Send + Sync + 'static {
         Ok(VoiceInvokeResponse {
             handled: false,
             reply: None,
+            ..Default::default()
         })
     }
 
     async fn on_event(&self, _ctx: &SkillContext, _req: EventInvokeRequest) -> Result<()> {
+        Ok(())
+    }
+
+    /// Targeted Media Session v2 callback (`POST /invoke/media`) delivered ONLY when this skill
+    /// holds (or just lost) global media focus on a device.
+    async fn on_media_event(&self, _ctx: &SkillContext, _req: MediaEventRequest) -> Result<()> {
         Ok(())
     }
 
@@ -332,6 +397,7 @@ impl SkillRuntime {
             .route("/health", get(handle_health::<H>))
             .route("/invoke/voice", post(handle_voice::<H>))
             .route("/invoke/event", post(handle_event::<H>))
+            .route("/invoke/media", post(handle_media_event::<H>))
             .route("/invoke/cron", post(handle_cron::<H>))
             .route("/config/reload", post(handle_config_reload::<H>))
             .with_state(RuntimeState {
@@ -446,6 +512,34 @@ async fn handle_event<H: SkillHandler>(
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(err) => {
             warn!(skill = %state.ctx.env.skill_id, error = %err, "on_event failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_media_event<H: SkillHandler>(
+    State(state): State<RuntimeState<H>>,
+    headers: HeaderMap,
+    Json(req): Json<MediaEventRequest>,
+) -> impl IntoResponse {
+    if !check_core_auth(&headers, &state.ctx.env.skill_secret) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"})))
+            .into_response();
+    }
+    info!(
+        device_id = %req.device_id,
+        session_id = %req.session_id,
+        kind = ?req.kind,
+        "on_media_event received"
+    );
+    match state.handler.on_media_event(&state.ctx, req).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(err) => {
+            warn!(skill = %state.ctx.env.skill_id, error = %err, "on_media_event failed");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": err.to_string()})),

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 use xa_protocol::skill::{
-    CoreControlAction, CoreControlRequest, CoreDynamicTriggersRequest, CorePlayUrlRequest,
-    VoiceInvokeRequest, VoiceInvokeResponse, priority,
+    CoreDynamicTriggersRequest, CoreMediaPlayRequest, CoreMediaStopRequest, MediaEventKind,
+    MediaEventRequest, VoiceInvokeRequest, VoiceInvokeResponse,
 };
 use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};
 
@@ -61,6 +61,8 @@ pub struct RadioConfig {
 #[derive(Debug, Clone, Serialize)]
 struct NowPlaying {
     device_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
     content_id: String,
     province_code: String,
     title: String,
@@ -149,6 +151,7 @@ impl RadioSkill {
         province_code: &str,
         fallback_title: Option<&str>,
         dialog_id: Option<String>,
+        session_id: Option<String>,
     ) -> Result<NowPlaying> {
         let remote = self
             .client
@@ -189,21 +192,22 @@ impl RadioSkill {
             subtitle = %remote.subtitle,
             proxied,
             url = %sanitize_url_for_log(&play_url),
-            "dispatching radio station play_url"
+            "dispatching radio station media_play"
         );
 
         let outcome = ctx
             .core
-            .play_url(
-                device_id,
-                &CorePlayUrlRequest {
-                    url: play_url,
-                    priority: Some(priority::MUSIC),
-                    force: false,
-                    dialog_id,
-                    interrupt_first: Some(true),
-                },
-            )
+            .media_play(&CoreMediaPlayRequest {
+                device_id: device_id.to_string(),
+                session_id,
+                url: play_url,
+                title: title.clone(),
+                duration_sec: None,
+                seek_ms: None,
+                resumable: true,
+                force: false,
+                dialog_id,
+            })
             .await?;
 
         if !outcome.accepted {
@@ -215,6 +219,7 @@ impl RadioSkill {
 
         let np = NowPlaying {
             device_id: device_id.to_string(),
+            session_id: outcome.session_id,
             content_id: remote.content_id,
             province_code: province_code.to_string(),
             title,
@@ -232,19 +237,18 @@ impl RadioSkill {
 
     async fn stop_on_device(&self, ctx: &SkillContext, device_id: &str) -> Result<()> {
         info!(device_id = %device_id, "stopping radio playback");
-        ctx.core
-            .control(
-                device_id,
-                &CoreControlRequest {
-                    action: CoreControlAction::Pause,
-                    value: None,
-                },
-            )
-            .await?;
-        self.now_playing
+        let session_id = self
+            .now_playing
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(device_id);
+            .remove(device_id)
+            .and_then(|np| np.session_id);
+        ctx.core
+            .media_stop(&CoreMediaStopRequest {
+                device_id: device_id.to_string(),
+                session_id,
+            })
+            .await?;
         Ok(())
     }
 
@@ -430,6 +434,7 @@ impl SkillHandler for RadioSkill {
             return Ok(VoiceInvokeResponse {
                 handled: false,
                 reply: None,
+                ..Default::default()
             });
         };
 
@@ -440,11 +445,13 @@ impl SkillHandler for RadioSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: Some("停止电台失败".to_string()),
+                        ..Default::default()
                     });
                 }
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: Some("已关闭电台".to_string()),
+                    ..Default::default()
                 })
             }
             VoiceIntent::Switch { delta } => {
@@ -452,6 +459,7 @@ impl SkillHandler for RadioSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: Some("你还没有添加收藏电台频道，请在网页端网络电台面板中添加".to_string()),
+                        ..Default::default()
                     });
                 };
                 match self
@@ -462,6 +470,7 @@ impl SkillHandler for RadioSkill {
                         &next.province_code,
                         Some(&next.title),
                         Some(req.dialog_id),
+                        None,
                     )
                     .await
                 {
@@ -470,6 +479,7 @@ impl SkillHandler for RadioSkill {
                         Ok(VoiceInvokeResponse {
                             handled: true,
                             reply: None,
+                            ..Default::default()
                         })
                     }
                     Err(err) => {
@@ -477,6 +487,7 @@ impl SkillHandler for RadioSkill {
                         Ok(VoiceInvokeResponse {
                             handled: true,
                             reply: Some(format!("切换电台失败：{}", next.title)),
+                            ..Default::default()
                         })
                     }
                 }
@@ -536,6 +547,7 @@ impl SkillHandler for RadioSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: Some("暂时无法获取电台列表，请稍后再试".to_string()),
+                        ..Default::default()
                     });
                 }
 
@@ -561,15 +573,70 @@ impl SkillHandler for RadioSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: false,
                         reply: None,
+                        ..Default::default()
                     });
                 }
 
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: Some(format!("没有找到名为{q}的电台频道，请在网页端网络电台面板中收藏该频道")),
+                    ..Default::default()
                 })
             }
         }
+    }
+
+    async fn on_media_event(&self, ctx: &SkillContext, req: MediaEventRequest) -> Result<()> {
+        match req.kind {
+            MediaEventKind::FocusLost { reason } => {
+                let mut map = self.now_playing.write().unwrap_or_else(|e| e.into_inner());
+                let matches = map
+                    .get(&req.device_id)
+                    .and_then(|np| np.session_id.as_deref())
+                    == Some(req.session_id.as_str());
+                if matches {
+                    info!(
+                        device_id = %req.device_id,
+                        session_id = %req.session_id,
+                        ?reason,
+                        "radio lost media focus; clearing now_playing"
+                    );
+                    map.remove(&req.device_id);
+                }
+            }
+            MediaEventKind::ResumeRequested { .. } => {
+                let current = {
+                    let map = self.now_playing.read().unwrap_or_else(|e| e.into_inner());
+                    map.get(&req.device_id).cloned()
+                };
+                if let Some(np) = current {
+                    if np.session_id.as_deref() == Some(req.session_id.as_str()) {
+                        info!(
+                            device_id = %req.device_id,
+                            session_id = %req.session_id,
+                            title = %np.title,
+                            "reconnecting radio stream on resume_requested"
+                        );
+                        if let Err(err) = self
+                            .play_station_on_device(
+                                ctx,
+                                &req.device_id,
+                                &np.content_id,
+                                &np.province_code,
+                                Some(&np.title),
+                                None,
+                                Some(req.session_id),
+                            )
+                            .await
+                        {
+                            warn!(device_id = %req.device_id, error = %err, "radio resume_requested failed");
+                        }
+                    }
+                }
+            }
+            MediaEventKind::TrackFinished => {}
+        }
+        Ok(())
     }
 
     fn api_router(&self, ctx: SkillContext) -> Option<Router> {
@@ -616,6 +683,7 @@ impl RadioSkill {
                 province_code,
                 Some(title),
                 Some(dialog_id),
+                None,
             )
             .await
         {
@@ -624,6 +692,7 @@ impl RadioSkill {
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: None,
+                    ..Default::default()
                 })
             }
             Err(err) => {
@@ -631,6 +700,7 @@ impl RadioSkill {
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: Some(format!("播放电台{title}失败")),
+                    ..Default::default()
                 })
             }
         }
@@ -834,6 +904,7 @@ async fn api_play(State(st): State<ApiState>, Json(req): Json<PlayRequest>) -> i
             req.content_id.trim(),
             req.province_code.trim(),
             req.title.as_deref(),
+            None,
             None,
         )
         .await

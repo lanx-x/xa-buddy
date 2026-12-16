@@ -5,6 +5,7 @@ mod config;
 mod devices;
 mod events;
 mod log_hub;
+mod playback;
 mod skills;
 mod store;
 mod voice_engine;
@@ -24,7 +25,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use xa_driver::DriverEvent;
-use xa_protocol::PlaybackStatus;
+use xa_protocol::{DialogPhase, PlaybackStatus};
 use xa_protocol::skill::{DriverMode, EventInvokeRequest, VoiceInvokeRequest, priority};
 
 use crate::api::{AppState, build_router};
@@ -33,6 +34,7 @@ use crate::config::{Cli, ServerConfig};
 use crate::devices::DeviceManager;
 use crate::events::SseEvent;
 use crate::log_hub::ServerLogHub;
+use crate::playback::PlaybackCoordinator;
 use crate::skills::SkillManager;
 use crate::store::{DeviceRecord, PersistentStore};
 
@@ -60,7 +62,6 @@ async fn main() -> Result<()> {
         store.clone(),
         driver_event_tx.clone(),
     )?);
-    let arbiter = Arc::new(AudioArbiter::new(store.clone())?);
     let voice_engine = crate::voice_engine::VoiceEngineBridge::new(
         store.clone(),
         devices.clone(),
@@ -88,15 +89,24 @@ async fn main() -> Result<()> {
         store.clone(),
         sse_tx.clone(),
     )?;
+    let playback = PlaybackCoordinator::new(skills.clone());
+    let arbiter = Arc::new(AudioArbiter::with_playback(
+        store.clone(),
+        Some(playback.clone()),
+    )?);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let voice_sessions = Arc::new(crate::skills::VoiceSessionManager::new());
 
     let state = AppState {
         config: config.clone(),
         store: Arc::new(store),
         devices: devices.clone(),
         arbiter: arbiter.clone(),
+        playback: playback.clone(),
         skills: skills.clone(),
+        voice_sessions: voice_sessions.clone(),
         voice_engine: voice_engine.clone(),
         xiaomi_cloud: xiaomi_cloud.clone(),
         log_hub: log_hub.clone(),
@@ -228,6 +238,12 @@ async fn run_driver_event_loop(
             Ok(DriverEvent::Disconnected { device_id }) => {
                 info!(%device_id, "speaker offline");
                 state.voice_engine.on_device_disconnected(&device_id);
+                state.voice_sessions.clear(&device_id, None).await;
+                let playback = state.playback.clone();
+                let dev_id = device_id.clone();
+                tokio::spawn(async move {
+                    playback.on_device_offline(&dev_id).await;
+                });
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
                     device_id,
                     online: false,
@@ -238,20 +254,79 @@ async fn run_driver_event_loop(
                 device_id,
                 status,
                 event,
+                position_ms,
+                duration_ms,
             }) => {
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
                     device_id: device_id.clone(),
                     online: true,
                     playback_status: status,
                 });
+                let playback = state.playback.clone();
+                let driver = state.devices.get_driver(&device_id);
                 let skills = state.skills.clone();
                 tokio::spawn(async move {
+                    playback
+                        .on_playback_state(
+                            &device_id,
+                            status,
+                            event,
+                            position_ms,
+                            duration_ms,
+                            driver,
+                        )
+                        .await;
                     skills
                         .dispatch_event(EventInvokeRequest {
                             device_id,
                             event,
                             status,
                         })
+                        .await;
+                });
+            }
+            Ok(DriverEvent::DialogEvent {
+                device_id,
+                dialog_id,
+                phase,
+                is_factory,
+                estimated_tts_ms,
+            }) => {
+                let playback = state.playback.clone();
+                let driver = state.devices.get_driver(&device_id);
+                tokio::spawn(async move {
+                    match phase {
+                        DialogPhase::Started => {
+                            if is_factory {
+                                playback
+                                    .begin_foreground_dialog(&device_id, dialog_id, true, None)
+                                    .await;
+                            }
+                        }
+                        DialogPhase::Finished => {
+                            if is_factory {
+                                let extra = estimated_tts_ms
+                                    .filter(|&ms| ms > 0)
+                                    .map(std::time::Duration::from_millis);
+                                playback.end_foreground_dialog_with_delay(
+                                    &device_id,
+                                    &dialog_id,
+                                    driver,
+                                    extra,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+            Ok(DriverEvent::FactoryMediaStarted {
+                device_id,
+                dialog_id,
+            }) => {
+                let playback = state.playback.clone();
+                tokio::spawn(async move {
+                    playback
+                        .on_factory_media_started(&device_id, &dialog_id)
                         .await;
                 });
             }
@@ -386,27 +461,17 @@ async fn handle_voice_command(
     info!(%device_id, %dialog_id, %text, "routing voice command to skills");
 
     // Global built-in quiet/stop interception: immediately silence active music/TTS/factory audio
-    // and notify subscribed skills (e.g. xa-skill-music) to halt auto-advance.
+    // and revoke media focus + any active multi-turn voice session cleanly.
     if crate::skills::is_global_quiet_command(&text) {
         info!(%device_id, %dialog_id, %text, "handling global quiet/stop command in core");
-        state
-            .skills
-            .dispatch_event(EventInvokeRequest {
-                device_id: device_id.clone(),
-                event: xa_protocol::PlaybackEvent::StateChanged,
-                status: PlaybackStatus::Paused,
-            })
-            .await;
-
-        if let Some(driver) = state.devices.get_driver(&device_id) {
-            let _ = driver.dialog_claimed(dialog_id.clone()).await;
-            let _ = driver
-                .interrupt(Some(dialog_id.clone()), xa_protocol::InterruptMode::Soft)
-                .await;
-            let _ = driver
-                .playback_ctrl(xa_protocol::PlaybackAction::Pause)
-                .await;
-            let _ = driver.dialog_finished(dialog_id.clone(), true).await;
+        let driver = state.devices.get_driver(&device_id);
+        state.voice_sessions.clear(&device_id, driver.clone()).await;
+        if let Some(ref drv) = driver {
+            let _ = drv.dialog_claimed(dialog_id.clone()).await;
+        }
+        state.playback.on_global_stop(&device_id, driver.clone()).await;
+        if let Some(ref drv) = driver {
+            let _ = drv.dialog_finished(dialog_id.clone(), true).await;
         }
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -423,14 +488,54 @@ async fn handle_voice_command(
         return;
     }
 
-    // Notify speaker early when a concrete skill trigger matches (each platform decides
-    // internally whether any edge preemption is needed; server stays vendor-agnostic).
-    let claimed_early = if target_skill.is_some() || state.skills.has_specific_voice_match(&text).await {
-        if let Some(driver) = state.devices.get_driver(&device_id) {
+    let driver = state.devices.get_driver(&device_id);
+
+    // Resolve active multi-turn voice session (if any):
+    // - If an explicit target_skill was provided (e.g. dedicated wake word), use it.
+    // - Else if an active session exists on this device AND no other skill has a concrete
+    //   trigger matching `text`, route directly to the session's skill with `in_session = true`.
+    // - If another skill DOES have a concrete trigger match, exit the active session so the
+    //   user can seamlessly switch tasks (e.g. "播放本地音乐..." while in a chat session).
+    let active_session_skill = state.voice_sessions.active_skill(&device_id);
+    let (effective_target_skill, in_session) = if target_skill.is_some() {
+        (target_skill, false)
+    } else if let Some(ref sess_skill) = active_session_skill {
+        if state
+            .skills
+            .has_specific_voice_match_excluding(&text, Some(sess_skill.as_str()))
+            .await
+        {
+            info!(
+                %device_id,
+                session_skill = %sess_skill,
+                %text,
+                "explicit trigger from another skill preempted active voice session"
+            );
+            state.voice_sessions.clear(&device_id, driver.clone()).await;
+            (None, false)
+        } else {
+            (Some(sess_skill.clone()), true)
+        }
+    } else {
+        (None, false)
+    };
+
+    // Notify speaker early when a concrete skill trigger or active session matches (each platform
+    // decides internally whether any edge preemption is needed; server stays vendor-agnostic).
+    let claimed_early = if effective_target_skill.is_some()
+        || state.skills.has_specific_voice_match(&text).await
+    {
+        if let Some(ref drv) = driver {
+            let drv_clone = drv.clone();
             let dlg = dialog_id.clone();
             tokio::spawn(async move {
-                let _ = driver.dialog_claimed(dlg).await;
+                let _ = drv_clone.dialog_claimed(dlg).await;
             });
+            // Suspend background media immediately so LLM thinking / skill execution never collides with music.
+            state
+                .playback
+                .begin_foreground_dialog(&device_id, dialog_id.clone(), false, Some(drv.clone()))
+                .await;
             true
         } else {
             false
@@ -444,21 +549,60 @@ async fn handle_voice_command(
         dialog_id: dialog_id.clone(),
         text: text.clone(),
         voiceprint_name: voiceprint_name.clone(),
+        in_session,
     };
 
     let dispatched = state
         .skills
-        .dispatch_voice(req, target_skill.as_deref())
+        .dispatch_voice(req, effective_target_skill.as_deref())
         .await;
-    let (matched_skill, handled, reply) = match dispatched {
-        Some((skill_id, resp)) => (Some(skill_id), resp.handled, resp.reply),
-        None => (None, false, None),
+    let (matched_skill, handled, reply, continue_session, session_timeout_secs) = match dispatched {
+        Some((skill_id, resp)) => (
+            Some(skill_id),
+            resp.handled,
+            resp.reply,
+            resp.continue_session,
+            resp.session_timeout_secs,
+        ),
+        None => (None, false, None, false, None),
     };
 
-    if let Some(driver) = state.devices.get_driver(&device_id) {
+    // Update multi-turn voice session state BEFORE speaking so capture-all is already active
+    // if the user interrupts or speaks immediately.
+    let session_gen = if handled && continue_session {
+        if let Some(ref skill_id) = matched_skill {
+            let timeout = std::time::Duration::from_secs(
+                session_timeout_secs.unwrap_or(60).clamp(5, 300),
+            );
+            Some(
+                state
+                    .voice_sessions
+                    .activate(
+                        device_id.clone(),
+                        skill_id.clone(),
+                        timeout,
+                        driver.clone(),
+                    )
+                    .await,
+            )
+        } else {
+            None
+        }
+    } else {
+        if in_session || active_session_skill.is_some() {
+            state.voice_sessions.clear(&device_id, driver.clone()).await;
+        }
+        None
+    };
+
+    if let Some(driver) = driver {
         if handled {
             if !claimed_early {
                 let _ = driver.dialog_claimed(dialog_id.clone()).await;
+                state
+                    .playback
+                    .begin_foreground_dialog(&device_id, dialog_id.clone(), false, Some(driver.clone()))
+                    .await;
             }
             if let Some(reply_text) = reply.as_deref().filter(|s| !s.trim().is_empty()) {
                 if let Err(err) = state
@@ -468,7 +612,7 @@ async fn handle_voice_command(
                         AudioAction::Speak {
                             text: reply_text.to_string(),
                             dialog_id: Some(dialog_id.clone()),
-                            interrupt_first: driver.mode() == xa_protocol::skill::DriverMode::Cloud,
+                            interrupt_first: driver.mode() == DriverMode::Cloud,
                         },
                         priority::VOICE,
                         TriggerSource::Voice,
@@ -480,8 +624,54 @@ async fn handle_voice_command(
                 }
             }
             let _ = driver.dialog_finished(dialog_id.clone(), true).await;
+            let should_reopen_mic = continue_session
+                && session_gen
+                    .map(|g| state.voice_sessions.is_generation_current(&device_id, g))
+                    .unwrap_or(false);
+            if should_reopen_mic {
+                // Delay background media resume past the hands-free mic-open window (~6s).
+                state.playback.end_foreground_dialog_with_delay(
+                    &device_id,
+                    &dialog_id,
+                    Some(driver.clone()),
+                    Some(std::time::Duration::from_secs(6)),
+                );
+                let drv_mic = driver.clone();
+                let sessions = state.voice_sessions.clone();
+                let dev_for_mic = device_id.clone();
+                let expected_gen = session_gen.unwrap_or(0);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if sessions.is_generation_current(&dev_for_mic, expected_gen) {
+                        if let Err(err) = drv_mic.reopen_mic().await {
+                            warn!(device_id = %dev_for_mic, error = %err, "failed to reopen mic for multi-turn follow-up");
+                        }
+                    }
+                });
+            } else {
+                state
+                    .playback
+                    .end_foreground_dialog(&device_id, &dialog_id, Some(driver.clone()));
+            }
         } else {
             let _ = driver.dialog_finished(dialog_id.clone(), false).await;
+            if driver.mode() == DriverMode::Cloud {
+                state
+                    .playback
+                    .begin_cloud_factory_dialog(
+                        &device_id,
+                        dialog_id.clone(),
+                        driver.clone(),
+                        crate::playback::DEFAULT_CLOUD_FACTORY_DIALOG_WINDOW,
+                    )
+                    .await;
+            } else if claimed_early {
+                // Early-claimed utterance turned out unhandled -> hand back to factory dialog tracking
+                state
+                    .playback
+                    .begin_foreground_dialog(&device_id, dialog_id.clone(), true, None)
+                    .await;
+            }
         }
         if dialog_id.starts_with("xv-") {
             let _ = driver
@@ -509,7 +699,17 @@ async fn run_trigger_sync_loop(
 ) {
     loop {
         match sse_rx.recv().await {
-            Ok(SseEvent::SkillStatus { .. }) => {
+            Ok(SseEvent::SkillStatus {
+                skill_id,
+                status,
+                ..
+            }) => {
+                if status != "running" {
+                    state
+                        .voice_sessions
+                        .clear_for_skill(&skill_id, &state.devices)
+                        .await;
+                }
                 let (keywords, regex) = state.skills.collect_specific_preempt_triggers().await;
                 let wake_routes = state.skills.collect_wake_word_routes().await;
                 state.voice_engine.update_skill_wake_words(wake_routes);

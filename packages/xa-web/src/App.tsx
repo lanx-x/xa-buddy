@@ -1712,6 +1712,26 @@ export default function App() {
                                           </span>
                                           <span>·</span>
                                           <span>{modeLabel}</span>
+                                          {dev.active_media && (
+                                            <span
+                                              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-accent-50 text-accent-700 font-medium"
+                                              title={`音频焦点: ${dev.active_media.owner_kind === 'factory' ? '官方小爱' : (dev.active_media.owner_id ?? 'skill')} (${dev.active_media.state})`}
+                                            >
+                                              <span aria-hidden="true">
+                                                {dev.active_media.state === 'playing'
+                                                  ? '▶'
+                                                  : dev.active_media.state === 'suspended'
+                                                    ? '⏳'
+                                                    : '⏸'}
+                                              </span>
+                                              <span>
+                                                {dev.active_media.owner_kind === 'factory'
+                                                  ? '官方媒体'
+                                                  : (skills.find((s) => s.id === dev.active_media?.owner_id)?.name ?? dev.active_media.owner_id ?? '技能')}
+                                                {dev.active_media.title ? ` · ${dev.active_media.title}` : ''}
+                                              </span>
+                                            </span>
+                                          )}
                                           {(dev.has_lan || dev.has_reverse) && dev.has_cloud && (
                                             <span className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 ml-1">
                                               <button

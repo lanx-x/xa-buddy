@@ -11,9 +11,10 @@ use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, oneshot};
 use tracing::{debug, info, warn};
 use xa_driver::{PlayUrlCmd, SpeakCmd, SpeakerDriver};
-use xa_protocol::skill::{ArbiterOutcome, DriverMode, priority};
-use xa_protocol::{PlaybackAction, PlaybackStatus, RoutingMeta};
+use xa_protocol::skill::ArbiterOutcome;
+use xa_protocol::RoutingMeta;
 
+use crate::playback::PlaybackCoordinator;
 use crate::store::{DndDaySlot, DndPolicy, PersistentStore};
 
 const MAX_QUEUE_DEPTH: usize = 32;
@@ -110,7 +111,12 @@ impl DeviceQueue {
         })
     }
 
-    fn spawn_worker(self: &Arc<Self>, device_id: String, dnd: Arc<RwLock<DndPolicy>>) {
+    fn spawn_worker(
+        self: &Arc<Self>,
+        device_id: String,
+        dnd: Arc<RwLock<DndPolicy>>,
+        playback: Option<Arc<PlaybackCoordinator>>,
+    ) {
         let queue = self.clone();
         tokio::spawn(async move {
             loop {
@@ -158,17 +164,12 @@ impl DeviceQueue {
                 }
                 queue.last_seq.store(item.seq, AtomicOrdering::Release);
 
-                let res = execute_audio_item(
-                    &device_id,
-                    &item,
-                    policy.resume_music_after_interrupt,
-                    queue.last_seq.clone(),
-                )
-                .await
-                .map(|()| ArbiterOutcome {
-                    accepted: true,
-                    skipped_reason: None,
-                });
+                let res = execute_audio_item(&device_id, &item, playback.as_ref())
+                    .await
+                    .map(|()| ArbiterOutcome {
+                        accepted: true,
+                        skipped_reason: None,
+                    });
                 let _ = item.done_tx.send(res);
 
                 {
@@ -189,40 +190,24 @@ fn estimate_tts_duration(text: &str) -> Duration {
 async fn execute_audio_item(
     device_id: &str,
     item: &QueuedItem,
-    resume_music: bool,
-    last_seq: Arc<AtomicU64>,
+    playback: Option<&Arc<PlaybackCoordinator>>,
 ) -> Result<()> {
-    let is_cloud = item.driver.mode() == DriverMode::Cloud;
-    let is_high_prio_speak =
-        matches!(item.action, AudioAction::Speak { .. }) && item.priority > priority::MUSIC;
+    let is_proactive_foreground = item.source == TriggerSource::Proactive;
+    let wait_for_eof = matches!(item.action, AudioAction::PlayUrl { .. });
 
-    // For Cloud proactive speaks (e.g. schedule reminders), query live playback status first
-    // so we don't rely on stale cached status, pause before TTS, and resume asynchronously
-    // after the estimated TTS duration so TTS is never cut off.
-    let should_cloud_delayed_resume = if is_cloud
-        && is_high_prio_speak
-        && resume_music
-        && item.source == TriggerSource::Proactive
-    {
-        if let Err(err) = item.driver.playback_ctrl(PlaybackAction::GetStatus).await {
-            debug!(%device_id, error = %err, "failed to refresh cloud playback status before proactive speak");
+    let announcement_seq = if is_proactive_foreground {
+        if let Some(coord) = playback {
+            Some(
+                coord
+                    .begin_announcement(device_id, item.driver.clone(), wait_for_eof)
+                    .await,
+            )
+        } else {
+            None
         }
-        item.driver.playback_status() == PlaybackStatus::Playing
     } else {
-        false
+        None
     };
-
-    let should_sync_pause_resume = !is_cloud
-        && is_high_prio_speak
-        && resume_music
-        && item.driver.playback_status() == PlaybackStatus::Playing;
-
-    if should_sync_pause_resume || should_cloud_delayed_resume {
-        debug!(%device_id, cloud = is_cloud, "pausing playing music before high-priority speak");
-        if let Err(err) = item.driver.playback_ctrl(PlaybackAction::Pause).await {
-            warn!(%device_id, error = %err, "failed to pause music before speak");
-        }
-    }
 
     let exec_res = match &item.action {
         AudioAction::Speak {
@@ -257,6 +242,7 @@ async fn execute_audio_item(
                         priority: item.priority,
                     },
                     interrupt_first: *interrupt_first,
+                    seek_ms: None,
                 })
                 .await;
             if let Err(ref err) = res {
@@ -266,37 +252,23 @@ async fn execute_audio_item(
         }
     };
 
-    if should_sync_pause_resume {
-        debug!(%device_id, "resuming music after high-priority speak");
-        if let Err(err) = item.driver.playback_ctrl(PlaybackAction::Play).await {
-            warn!(%device_id, error = %err, "failed to resume music after speak");
-        }
-    } else if should_cloud_delayed_resume && exec_res.is_ok() {
-        if let AudioAction::Speak { text, .. } = &item.action {
-            let delay = estimate_tts_duration(text);
-            let driver = item.driver.clone();
-            let dev_id = device_id.to_string();
-            let expected_seq = item.seq;
-            info!(
-                device_id = %dev_id,
-                delay_ms = delay.as_millis() as u64,
-                "scheduling delayed cloud music/radio resume after proactive TTS"
-            );
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                if last_seq.load(AtomicOrdering::Acquire) != expected_seq {
-                    debug!(
-                        device_id = %dev_id,
-                        "skipping delayed cloud resume because a newer audio item ran"
-                    );
-                    return;
+    if let (Some(coord), Some(seq)) = (playback, announcement_seq) {
+        if !wait_for_eof || exec_res.is_err() {
+            // Enhanced `xa-agent` waits for `play_status_broadcast_event` (status 1 -> 0)
+            // before ACKing `Speak`, so TTS has already finished. Cloud MiNA returns
+            // asynchronously and falls back to `estimate_tts_duration`.
+            let delayed_resume =
+                if exec_res.is_ok() && item.driver.mode() == xa_protocol::skill::DriverMode::Cloud {
+                match &item.action {
+                    AudioAction::Speak { text, .. } => Some(estimate_tts_duration(text)),
+                    _ => None,
                 }
-                if let Err(err) = driver.playback_ctrl(PlaybackAction::Play).await {
-                    warn!(device_id = %dev_id, error = %err, "failed to resume cloud playback after proactive TTS");
-                } else {
-                    info!(device_id = %dev_id, "resumed cloud playback after proactive TTS");
-                }
-            });
+            } else {
+                None
+            };
+            coord
+                .end_announcement(device_id, seq, Some(item.driver.clone()), delayed_resume)
+                .await;
         }
     }
 
@@ -309,18 +281,31 @@ pub struct AudioArbiter {
     dnd_write_lock: Mutex<()>,
     queues: Mutex<HashMap<String, Arc<DeviceQueue>>>,
     seq: AtomicU64,
+    playback: Option<Arc<PlaybackCoordinator>>,
 }
 
 impl AudioArbiter {
+    #[allow(dead_code)]
     pub fn new(store: PersistentStore) -> Result<Self> {
+        Self::with_playback(store, None)
+    }
+
+    pub fn with_playback(
+        store: PersistentStore,
+        playback: Option<Arc<PlaybackCoordinator>>,
+    ) -> Result<Self> {
         let mut dnd = store.load_dnd()?;
         normalize_dnd_policy(&mut dnd);
+        if let Some(ref coord) = playback {
+            coord.set_resume_after_interrupt(dnd.resume_music_after_interrupt);
+        }
         Ok(Self {
             store,
             dnd: Arc::new(RwLock::new(dnd)),
             dnd_write_lock: Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
+            playback,
         })
     }
 
@@ -343,6 +328,9 @@ impl AudioArbiter {
         {
             let mut guard = self.dnd.write().unwrap_or_else(|e| e.into_inner());
             *guard = policy.clone();
+        }
+        if let Some(ref coord) = self.playback {
+            coord.set_resume_after_interrupt(policy.resume_music_after_interrupt);
         }
         info!(
             enabled = policy.enabled,
@@ -381,7 +369,11 @@ impl AudioArbiter {
         map.entry(device_id.to_string())
             .or_insert_with(|| {
                 let q = DeviceQueue::new();
-                q.spawn_worker(device_id.to_string(), self.dnd.clone());
+                q.spawn_worker(
+                    device_id.to_string(),
+                    self.dnd.clone(),
+                    self.playback.clone(),
+                );
                 q
             })
             .clone()
@@ -586,6 +578,8 @@ pub fn is_in_dnd_window(policy: &DndPolicy, now: NaiveTime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xa_protocol::skill::priority;
+    use xa_protocol::{PlaybackAction, PlaybackStatus};
     use crate::store::default_dnd_schedule;
     use async_trait::async_trait;
     use std::sync::atomic::AtomicBool;
@@ -850,12 +844,8 @@ mod tests {
         assert_eq!(
             driver.events(),
             vec![
-                "ctrl:Pause",
                 "speak:urgent",
-                "ctrl:Play",
-                "ctrl:Pause",
                 "speak:voice-reply",
-                "ctrl:Play",
             ]
         );
 
@@ -895,7 +885,8 @@ mod tests {
         assert!(out.accepted);
         assert_eq!(driver.events(), vec!["speak:今天共有1项安排"]);
 
-        // Proactive reminder on Cloud refreshes GetStatus, pauses, speaks, and does NOT immediately Play
+        // Without a PlaybackCoordinator attached, AudioArbiter never blindly sends Pause/Play
+        // (focus suspension & resume are owned exclusively by PlaybackCoordinator).
         let out2 = arbiter
             .submit(
                 driver.clone(),
@@ -915,8 +906,6 @@ mod tests {
             driver.events(),
             vec![
                 "speak:今天共有1项安排",
-                "ctrl:GetStatus",
-                "ctrl:Pause",
                 "speak:日程提醒：马上开会",
             ]
         );

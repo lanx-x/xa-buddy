@@ -168,6 +168,16 @@
           <label>上下文记忆轮数（0 表示单轮无记忆，默认 6）</label>
           <input id="gMaxTurns" type="number" min="0" max="50" value="6" />
         </div>
+        <div class="field">
+          <label class="row" style="cursor:pointer;">
+            <input id="gMultiTurn" type="checkbox" checked style="width:auto;" />
+            <span>默认开启多轮连续对话（回复后自动保持会话，无需重复触发词）</span>
+          </label>
+        </div>
+        <div class="field">
+          <label>多轮会话超时时间（秒，默认 60）</label>
+          <input id="gSessionTimeout" type="number" min="5" max="300" value="60" />
+        </div>
         <div class="xa-actions">
           <button onclick="saveGlobalSettings()">保存对话设置</button>
         </div>
@@ -208,6 +218,8 @@
       providersCache = list;
       document.getElementById('gSysPrompt').value = data.system_prompt ?? '';
       document.getElementById('gMaxTurns').value = data.max_history_turns ?? 6;
+      document.getElementById('gMultiTurn').checked = data.multi_turn_enabled ?? true;
+      document.getElementById('gSessionTimeout').value = data.session_timeout_secs ?? 60;
 
       const sel = document.getElementById('providerSelect');
       if (!list.length) {
@@ -365,10 +377,12 @@
     async function saveGlobalSettings() {
       const system_prompt = document.getElementById('gSysPrompt').value.trim();
       const max_history_turns = Math.max(0, Math.min(50, parseInt(document.getElementById('gMaxTurns').value, 10) || 0));
+      const multi_turn_enabled = document.getElementById('gMultiTurn').checked;
+      const session_timeout_secs = Math.max(5, Math.min(300, parseInt(document.getElementById('gSessionTimeout').value, 10) || 60));
       const res = await fetch(`${API}/settings`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ system_prompt, max_history_turns }),
+        body: JSON.stringify({ system_prompt, max_history_turns, multi_turn_enabled, session_timeout_secs }),
       });
       if (res.ok) {
         notify('success', '已保存全局对话设置');

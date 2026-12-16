@@ -17,8 +17,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 use xa_protocol::PlaybackEvent;
 use xa_protocol::skill::{
-    CoreDynamicTriggersRequest, EventInvokeRequest, SkillManifest, SkillTriggers,
-    VoiceInvokeRequest, VoiceInvokeResponse, env_vars,
+    CoreDynamicTriggersRequest, EventInvokeRequest, MediaEventRequest, SkillManifest,
+    SkillTriggers, VoiceInvokeRequest, VoiceInvokeResponse, env_vars,
 };
 
 use crate::events::SseEvent;
@@ -1106,10 +1106,23 @@ impl SkillManager {
     /// Returns true if any enabled & running skill matches `text` via a concrete keyword
     /// or a non-catch-all regex (used for immediate preemptive speaker interrupt).
     pub async fn has_specific_voice_match(&self, text: &str) -> bool {
+        self.has_specific_voice_match_excluding(text, None).await
+    }
+
+    /// Like `has_specific_voice_match`, optionally excluding a skill ID (used to let an
+    /// explicit command for another skill preempt an active multi-turn voice session).
+    pub async fn has_specific_voice_match_excluding(
+        &self,
+        text: &str,
+        exclude_skill_id: Option<&str>,
+    ) -> bool {
         let map = self.skills.read().await;
         for skill in map.values() {
             if !skill.enabled || skill.status != SkillRunStatus::Running || skill.running.is_none()
             {
+                continue;
+            }
+            if exclude_skill_id == Some(skill.manifest.id.as_str()) {
                 continue;
             }
             for kw in skill
@@ -1227,6 +1240,40 @@ impl SkillManager {
     }
 
     /// Dispatches a speaker playback event (e.g., `playback_finished`) to subscribed running skills.
+    /// Targeted media event callback (`POST /invoke/media`) delivered ONLY to the skill that
+    /// currently owns (or just lost) media focus.
+    pub async fn dispatch_media_event(&self, skill_id: &str, req: MediaEventRequest) {
+        let target = {
+            let map = self.skills.read().await;
+            map.get(skill_id).and_then(|s| {
+                if s.enabled && s.status == SkillRunStatus::Running {
+                    s.running
+                        .as_ref()
+                        .map(|r| (r.listen_addr.clone(), r.secret.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let Some((addr, secret)) = target else {
+            debug!(%skill_id, "skipping media event delivery because skill is not running");
+            return;
+        };
+
+        let url = format!("http://{addr}/invoke/media");
+        if let Err(err) = self
+            .http
+            .post(&url)
+            .header("authorization", format!("Bearer {secret}"))
+            .json(&req)
+            .send()
+            .await
+        {
+            warn!(%skill_id, error = %err, "skill media event dispatch failed");
+        }
+    }
+
     pub async fn dispatch_event(&self, req: EventInvokeRequest) {
         let event_key = match req.event {
             PlaybackEvent::Finished => "playback_finished",
@@ -1901,6 +1948,13 @@ impl SkillManager {
             record.trigger_overrides = overrides.clone();
         }
         self.store.save_skills_state(&record)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::playback::MediaEventSink for SkillManager {
+    async fn send_media_event(&self, skill_id: &str, event: MediaEventRequest) {
+        self.dispatch_media_event(skill_id, event).await;
     }
 }
 
@@ -2735,4 +2789,207 @@ fn validate_binary_for_host(bytes: &[u8], info: &SkillDeployInfo) -> Result<()> 
         _ => {}
     }
     Ok(())
+}
+
+// ============================================================================
+// Generic Per-Device Multi-Turn Voice Session Manager (Zero Business Coupling)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ActiveVoiceSession {
+    skill_id: String,
+    generation: u64,
+    expires_at: tokio::time::Instant,
+}
+
+/// Manages active per-device multi-turn voice sessions requested by skills via
+/// `VoiceInvokeResponse::continue_session`. Completely business-agnostic.
+pub struct VoiceSessionManager {
+    sessions: std::sync::RwLock<HashMap<String, ActiveVoiceSession>>,
+    next_gen: std::sync::atomic::AtomicU64,
+}
+
+impl Default for VoiceSessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceSessionManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: std::sync::RwLock::new(HashMap::new()),
+            next_gen: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Returns the skill ID owning an unexpired voice session on `device_id`.
+    pub fn active_skill(&self, device_id: &str) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(device_id)
+            .filter(|s| s.expires_at > now)
+            .map(|s| s.skill_id.clone())
+    }
+
+    /// Checks whether `generation` is still the current unexpired session on `device_id`.
+    pub fn is_generation_current(&self, device_id: &str, generation: u64) -> bool {
+        let now = tokio::time::Instant::now();
+        let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(device_id)
+            .map(|s| s.generation == generation && s.expires_at > now)
+            .unwrap_or(false)
+    }
+
+    /// Activates or renews a multi-turn voice session for `(device_id, skill_id)` and
+    /// enables edge voice capture on `driver`. Returns the session generation token.
+    pub async fn activate(
+        self: &Arc<Self>,
+        device_id: String,
+        skill_id: String,
+        timeout: Duration,
+        driver: Option<Arc<dyn xa_driver::SpeakerDriver>>,
+    ) -> u64 {
+        let generation = self
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let expires_at = tokio::time::Instant::now() + timeout;
+        {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                device_id.clone(),
+                ActiveVoiceSession {
+                    skill_id: skill_id.clone(),
+                    generation,
+                    expires_at,
+                },
+            );
+        }
+        info!(
+            %device_id,
+            %skill_id,
+            timeout_secs = timeout.as_secs(),
+            "activated multi-turn voice session"
+        );
+        if let Some(ref drv) = driver {
+            if let Err(err) = drv.set_voice_capture(true).await {
+                warn!(%device_id, error = %err, "failed to enable speaker voice capture");
+            }
+        }
+
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let expired = {
+                let mut guard = me.sessions.write().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(&device_id)
+                    .map(|s| s.generation == generation)
+                    .unwrap_or(false)
+                {
+                    guard.remove(&device_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if expired {
+                info!(%device_id, %skill_id, "multi-turn voice session timed out");
+                if let Some(ref drv) = driver {
+                    let _ = drv.set_voice_capture(false).await;
+                }
+            }
+        });
+
+        generation
+    }
+
+    /// Clears any active voice session on `device_id` and disables edge voice capture.
+    pub async fn clear(
+        &self,
+        device_id: &str,
+        driver: Option<Arc<dyn xa_driver::SpeakerDriver>>,
+    ) {
+        let removed = {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(device_id)
+        };
+        if let Some(prev) = removed {
+            info!(
+                %device_id,
+                skill_id = %prev.skill_id,
+                "cleared multi-turn voice session"
+            );
+            if let Some(ref drv) = driver {
+                let _ = drv.set_voice_capture(false).await;
+            }
+        }
+    }
+
+    /// Clears all active voice sessions owned by `skill_id` (e.g. when a skill stops).
+    pub async fn clear_for_skill(&self, skill_id: &str, devices: &crate::devices::DeviceManager) {
+        let affected: Vec<String> = {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, s)| s.skill_id == skill_id)
+                .map(|(dev, _)| dev.clone())
+                .collect();
+            for dev in &ids {
+                guard.remove(dev);
+            }
+            ids
+        };
+        for dev_id in affected {
+            info!(device_id = %dev_id, %skill_id, "cleared multi-turn voice session on skill stop");
+            if let Some(drv) = devices.get_driver(&dev_id) {
+                let _ = drv.set_voice_capture(false).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_session_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn session_activates_renews_and_expires() {
+        let mgr = Arc::new(VoiceSessionManager::new());
+        let g1 = mgr
+            .activate("dev-1".into(), "demo".into(), Duration::from_secs(30), None)
+            .await;
+        assert_eq!(mgr.active_skill("dev-1").as_deref(), Some("demo"));
+        assert!(mgr.is_generation_current("dev-1", g1));
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let g2 = mgr
+            .activate("dev-1".into(), "demo".into(), Duration::from_secs(30), None)
+            .await;
+        assert!(!mgr.is_generation_current("dev-1", g1));
+        assert!(mgr.is_generation_current("dev-1", g2));
+
+        // Original timer fires at t=30s — must NOT clear renewed session g2
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(mgr.active_skill("dev-1").as_deref(), Some("demo"));
+
+        // Renewed timer fires at t=50s
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(mgr.active_skill("dev-1"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_clear_removes_immediately() {
+        let mgr = Arc::new(VoiceSessionManager::new());
+        let g1 = mgr
+            .activate("dev-1".into(), "demo".into(), Duration::from_secs(60), None)
+            .await;
+        mgr.clear("dev-1", None).await;
+        assert_eq!(mgr.active_skill("dev-1"), None);
+        assert!(!mgr.is_generation_current("dev-1", g1));
+    }
 }

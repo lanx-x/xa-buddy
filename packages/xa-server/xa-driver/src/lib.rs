@@ -6,8 +6,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use xa_protocol::skill::DriverMode;
 use xa_protocol::{
-    DeviceInfo, InterruptMode, PcmFrame, PlaybackAction, PlaybackEvent, PlaybackStatus,
-    RoutingMeta, ServerMessage,
+    DeviceInfo, DialogPhase, InterruptMode, PcmFrame, PlaybackAction, PlaybackEvent,
+    PlaybackStatus, RoutingMeta, ServerMessage,
 };
 
 pub use cloud::{
@@ -53,6 +53,19 @@ pub enum DriverEvent {
         device_id: String,
         status: PlaybackStatus,
         event: PlaybackEvent,
+        position_ms: Option<u64>,
+        duration_ms: Option<u64>,
+    },
+    DialogEvent {
+        device_id: String,
+        dialog_id: String,
+        phase: DialogPhase,
+        is_factory: bool,
+        estimated_tts_ms: Option<u64>,
+    },
+    FactoryMediaStarted {
+        device_id: String,
+        dialog_id: String,
     },
     PreemptEvent {
         device_id: String,
@@ -99,6 +112,7 @@ pub struct PlayUrlCmd {
     pub url: String,
     pub meta: RoutingMeta,
     pub interrupt_first: bool,
+    pub seek_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +244,12 @@ pub trait SpeakerDriver: Send + Sync {
         _keywords: Vec<String>,
         _regex: Vec<String>,
     ) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn set_voice_capture(&self, _active: bool) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn reopen_mic(&self) -> DriverResult<()> {
         Ok(())
     }
     async fn dialog_claimed(&self, _dialog_id: String) -> DriverResult<()> {

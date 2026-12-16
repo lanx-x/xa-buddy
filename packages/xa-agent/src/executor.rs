@@ -159,40 +159,18 @@ impl SpeakerExecutor {
     }
 
     /// Best-effort seek to `position_ms` on Xiaomi `mediaplayer`.
-    /// Tries Xiaomi's `player_set_positon` (typo in stock LX06 firmware), then
-    /// `player_set_position`, then `player_play_operation` with `action: "seek"`.
+    /// Tries Xiaomi's `player_set_positon` (typo in stock LX06 firmware).
+    /// NOTE: Never falls back to `player_play_operation { action: "seek" }` because on LX06
+    /// that stops `player_play_url` streams (`status: 0`).
     pub async fn seek_position(&self, position_ms: u64) -> Result<()> {
         let pos_payload = serde_json::to_string(&json!({ "position": position_ms }))?;
-        for method in ["player_set_positon", "player_set_position"] {
-            if let Ok(out) = run_capture(
-                "ubus",
-                &["-t2", "call", "mediaplayer", method, &pos_payload],
-                Duration::from_secs(3),
-            )
-            .await
-            {
-                if check_optional_json_ok(method, &out).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let op_payload = serde_json::to_string(&json!({
-            "action": "seek",
-            "position": position_ms,
-        }))?;
         let out = run_capture(
             "ubus",
-            &[
-                "-t2",
-                "call",
-                "mediaplayer",
-                "player_play_operation",
-                &op_payload,
-            ],
+            &["-t2", "call", "mediaplayer", "player_set_positon", &pos_payload],
             Duration::from_secs(3),
         )
         .await?;
-        check_optional_json_ok("ubus player_play_operation seek", &out)
+        check_optional_json_ok("ubus player_set_positon", &out)
     }
 
     pub async fn set_volume_pct(&self, volume: u8) -> Result<()> {
@@ -450,6 +428,18 @@ impl SpeakerExecutor {
     }
 
     pub async fn speak(&self, text: &str) -> Result<()> {
+        // Subscribe to `play_status_broadcast_event` BEFORE invoking `text_to_speech` so we
+        // can wait for the exact event-driven TTS completion (`status: 1` -> `status: 0/2`)
+        // instead of guessing duration from character count.
+        let mut listener = Command::new("ubus")
+            .args(["listen", "play_status_broadcast_event"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok();
+
         // Call `mibrain text_to_speech` directly via ubus with JSON serialized by serde_json:
         // avoids both missing shebang in `/usr/sbin/tts_play.sh` and shell-quoting issues.
         let payload = serde_json::to_string(&json!({ "text": text, "save": 0 }))?;
@@ -459,7 +449,16 @@ impl SpeakerExecutor {
             CMD_TIMEOUT_SPEAK,
         )
         .await?;
-        check_optional_json_ok("ubus mibrain text_to_speech", &out)
+        check_optional_json_ok("ubus mibrain text_to_speech", &out)?;
+
+        if let Some(ref mut child) = listener {
+            if let Some(stdout) = child.stdout.take() {
+                wait_for_tts_playback_finish(stdout).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        Ok(())
     }
 
     pub async fn play_url(&self, url: &str) -> Result<()> {
@@ -821,9 +820,7 @@ pub fn spawn_playback_monitor(
     event_tx: broadcast::Sender<AgentMessage>,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    const RESUME_TTL: Duration = Duration::from_secs(120);
     const MIN_RESUME_POS_MS: u64 = 3_000;
-    const RESTART_DETECT_THRESHOLD_MS: u64 = 5_000;
     const NATURAL_END_TOLERANCE_MS: u64 = 8_000;
 
     tokio::spawn(async move {
@@ -831,8 +828,7 @@ pub fn spawn_playback_monitor(
         let mut last_gen: u64 = media.playback_generation();
         let mut last_pos_ms: Option<u64> = None;
         let mut last_dur_ms: Option<u64> = None;
-        // (saved_pos_ms, saved_dur_ms, saved_at)
-        let mut pending_resume: Option<(u64, u64, std::time::Instant)> = None;
+        let mut last_progress_emit = std::time::Instant::now();
         let mut ticker = tokio::time::interval(poll_interval);
         loop {
             tokio::select! {
@@ -847,7 +843,6 @@ pub fn spawn_playback_monitor(
                         last_gen = cur_gen;
                         last_pos_ms = None;
                         last_dur_ms = None;
-                        pending_resume = None;
                     }
 
                     let snap = match media.playback_snapshot().await {
@@ -859,45 +854,18 @@ pub fn spawn_playback_monitor(
                     };
                     let now = std::time::Instant::now();
                     let status = snap.status;
-
-                    // If playback resumed from 0:00 after a wake-up/TTS interruption,
-                    // seek back to the saved position ONLY when the resumed stream reports
-                    // a matching track duration (never seek live streams or short TTS clips).
                     if status == PlaybackStatus::Playing {
-                        if let Some((saved_ms, saved_dur, saved_at)) = pending_resume {
-                            if now.saturating_duration_since(saved_at) > RESUME_TTL {
-                                pending_resume = None;
-                            } else if !matches!(last_status, Some(PlaybackStatus::Playing)) {
-                                let cur_pos = snap.position_ms.unwrap_or(0);
-                                let cur_dur = snap.duration_ms.unwrap_or(0);
-                                let same_track_dur = cur_dur > saved_ms.saturating_add(5_000)
-                                    && cur_dur.abs_diff(saved_dur) <= 5_000;
-                                if same_track_dur
-                                    && cur_pos < RESTART_DETECT_THRESHOLD_MS
-                                    && saved_ms >= MIN_RESUME_POS_MS
-                                {
-                                    pending_resume = None;
-                                    info!(
-                                        saved_ms,
-                                        saved_dur,
-                                        cur_pos,
-                                        cur_dur,
-                                        "restoring interrupted playback position after wake-up/TTS"
-                                    );
-                                    if let Err(err) = media.seek_position(saved_ms).await {
-                                        debug!(error = %err, saved_ms, "seek_position restore failed");
-                                    }
-                                } else {
-                                    // Different track, live radio, or short TTS clip; do not seek.
-                                    pending_resume = None;
-                                }
-                            }
-                        }
                         last_pos_ms = snap.position_ms;
                         last_dur_ms = snap.duration_ms.filter(|&d| d > 0);
                     }
 
-                    if last_status != Some(status) {
+                    let status_changed = last_status != Some(status);
+                    let periodic_progress = !status_changed
+                        && status == PlaybackStatus::Playing
+                        && snap.position_ms.is_some()
+                        && now.saturating_duration_since(last_progress_emit) >= Duration::from_secs(5);
+
+                    if status_changed {
                         let was_playing = matches!(last_status, Some(PlaybackStatus::Playing));
                         let event = if was_playing && status == PlaybackStatus::Idle {
                             let interrupted_mid_track = match (last_pos_ms, last_dur_ms) {
@@ -906,34 +874,49 @@ pub fn spawn_playback_monitor(
                                         && pos >= MIN_RESUME_POS_MS
                                         && pos.saturating_add(NATURAL_END_TOLERANCE_MS) < dur =>
                                 {
-                                    pending_resume = Some((pos, dur, now));
                                     true
                                 }
                                 _ => false,
                             };
-                            last_pos_ms = None;
-                            last_dur_ms = None;
                             if interrupted_mid_track {
                                 debug!(
-                                    "suppressed premature PlaybackEvent::Finished on mid-track interruption"
+                                    pos_ms = ?last_pos_ms,
+                                    dur_ms = ?last_dur_ms,
+                                    "reporting mid-track interruption as StateChanged (not Finished)"
                                 );
                                 PlaybackEvent::StateChanged
                             } else {
-                                pending_resume = None;
                                 PlaybackEvent::Finished
                             }
                         } else {
-                            if was_playing && status == PlaybackStatus::Paused {
-                                if let (Some(pos), Some(dur)) = (last_pos_ms, last_dur_ms) {
-                                    if dur > 15_000 && pos >= MIN_RESUME_POS_MS {
-                                        pending_resume = Some((pos, dur, now));
-                                    }
-                                }
-                            }
                             PlaybackEvent::StateChanged
                         };
+                        let report_pos = if status == PlaybackStatus::Playing {
+                            snap.position_ms
+                        } else {
+                            last_pos_ms
+                        };
+                        let report_dur = snap.duration_ms.or(last_dur_ms);
+                        if status == PlaybackStatus::Idle {
+                            last_pos_ms = None;
+                            last_dur_ms = None;
+                        }
                         last_status = Some(status);
-                        let _ = event_tx.send(AgentMessage::PlaybackState { status, event });
+                        last_progress_emit = now;
+                        let _ = event_tx.send(AgentMessage::PlaybackState {
+                            status,
+                            event,
+                            position_ms: report_pos,
+                            duration_ms: report_dur,
+                        });
+                    } else if periodic_progress {
+                        last_progress_emit = now;
+                        let _ = event_tx.send(AgentMessage::PlaybackState {
+                            status,
+                            event: PlaybackEvent::StateChanged,
+                            position_ms: snap.position_ms,
+                            duration_ms: snap.duration_ms.or(last_dur_ms),
+                        });
                     }
                 }
             }
@@ -1218,9 +1201,69 @@ fn check_optional_json_ok(label: &str, stdout: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parses a single line from `ubus listen play_status_broadcast_event`, e.g.:
+/// `{ "play_status_broadcast_event": {"status":1} }`
+fn parse_ubus_broadcast_play_status(line: &str) -> Option<i64> {
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
+    val.get("play_status_broadcast_event")
+        .and_then(|v| v.get("status"))
+        .and_then(|s| s.as_i64())
+}
+
+/// Waits on `ubus listen play_status_broadcast_event` until native TTS finishes playing
+/// (`status: 1` -> `status != 1`). Bounded by safe start/playback timeouts so it never hangs.
+async fn wait_for_tts_playback_finish(stdout: tokio::process::ChildStdout) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(stdout).lines();
+    let mut seen_playing = false;
+    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let max_deadline = tokio::time::Instant::now() + Duration::from_secs(55);
+
+    loop {
+        let deadline = if seen_playing {
+            max_deadline
+        } else {
+            start_deadline
+        };
+        match tokio::time::timeout_at(deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Some(status) = parse_ubus_broadcast_play_status(&line) {
+                    debug!(status, seen_playing, "observed ubus play_status_broadcast_event during TTS");
+                    if status == 1 {
+                        seen_playing = true;
+                    } else if seen_playing {
+                        debug!(status, "native TTS finished playback (ubus event)");
+                        return;
+                    }
+                }
+            }
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                debug!(seen_playing, "exiting TTS ubus wait loop");
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_ubus_broadcast_play_status_lines() {
+        assert_eq!(
+            parse_ubus_broadcast_play_status(r#"{ "play_status_broadcast_event": {"status":1} }"#),
+            Some(1)
+        );
+        assert_eq!(
+            parse_ubus_broadcast_play_status(r#"{ "play_status_broadcast_event": {"status":0} }"#),
+            Some(0)
+        );
+        assert_eq!(
+            parse_ubus_broadcast_play_status(r#"{ "other_event": {"status":1} }"#),
+            None
+        );
+    }
 
     #[test]
     fn parses_mute_stat_accurately() {

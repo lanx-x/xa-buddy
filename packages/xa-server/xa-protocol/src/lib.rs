@@ -185,6 +185,13 @@ pub enum PlaybackEvent {
     Finished,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogPhase {
+    Started,
+    Finished,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum AgentMessage {
@@ -202,6 +209,24 @@ pub enum AgentMessage {
     PlaybackState {
         status: PlaybackStatus,
         event: PlaybackEvent,
+        #[serde(default)]
+        position_ms: Option<u64>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    /// Lifecycle signal for speaker dialogs (including unmatched factory dialogs).
+    DialogEvent {
+        dialog_id: String,
+        phase: DialogPhase,
+        #[serde(default)]
+        is_factory: bool,
+        #[serde(default)]
+        estimated_tts_ms: Option<u64>,
+    },
+    /// Notifies server that official speaker firmware started persistent media playback
+    /// (e.g. `AudioPlayer.Play` during an unmatched factory dialog).
+    FactoryMediaStarted {
+        dialog_id: String,
     },
     /// Observability event for edge voice interception / input provider diagnostics.
     PreemptEvent {
@@ -302,6 +327,8 @@ pub enum ServerMessage {
         url: String,
         #[serde(default)]
         interrupt_first: bool,
+        #[serde(default)]
+        seek_ms: Option<u64>,
     },
     PlaybackCtrl {
         action: PlaybackAction,
@@ -337,6 +364,13 @@ pub enum ServerMessage {
         #[serde(default)]
         regex: Vec<String>,
     },
+    /// Enable or disable temporary catch-all voice interception on the speaker
+    /// during an active multi-turn skill session.
+    SetVoiceCapture {
+        active: bool,
+    },
+    /// Ask the speaker to programmatically open the microphone for a follow-up turn.
+    ReopenMic,
     /// Server notifies speaker that it has claimed this dialog turn.
     DialogClaimed {
         dialog_id: String,

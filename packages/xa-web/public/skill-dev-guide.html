@@ -436,7 +436,6 @@ entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路�
 priority = 50                         # 匹配优先级（越大越先匹配）
 keywords = ["这瓜保熟吗"]               # 命中即触发并同步到音箱端边缘预抢占
 regex = []                            # 可选：Rust 正则表达式（非通配正则同步到边缘预抢占）
-events = []                           # 可选订阅：["playback_finished", "playback_state_changed"]
 wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词</code></pre>
       </section>
 
@@ -460,32 +459,343 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 
       <section id="callbacks">
         <h2>4. Core → Skill HTTP 回调协议</h2>
-        <p>技能进程需在 <code>XA_SKILL_LISTEN_ADDR</code> 上提供以下端点（除 <code>/health</code> 外，建议校验 <code>Authorization: Bearer $XA_SKILL_SECRET</code>）：</p>
-        <ul>
-          <li><code>GET /health</code>（必填）：启动后 6 秒内返回 HTTP 200（如 <code>{"status":"ok"}</code>），否则视为启动失败。若技能有动态触发词，可返回 <code>{"status":"ok","dynamic_triggers":{"keywords":[...],"regex":[...]}}</code>。</li>
-          <li><code>POST /invoke/voice</code>（核心）：语音命中触发规则时调用。
-            <pre><code class="lang-json">// Request
-{"device_id": "lx06-xxx", "dialog_id": "dlg-1", "text": "这瓜保熟吗", "voiceprint_name": ""}
+        <p>技能进程需在 <code>XA_SKILL_LISTEN_ADDR</code> 上提供以下 HTTP 端点。除 <code>GET /health</code> 外，所有回调均携带请求头 <code>Authorization: Bearer $XA_SKILL_SECRET</code>，建议强制校验。</p>
 
-// Response（handled=true 表示已接管，reply 非空时自动通过音箱播报）
-{"handled": true, "reply": "我开水果摊的，能卖给你生瓜蛋子"}</code></pre>
-          </li>
-          <li><code>POST /invoke/event</code>（可选）：订阅了 <code>events</code> 时收到播放状态事件。</li>
-          <li><code>POST /config/reload</code>（可选）：用户在 Web 弹窗保存配置后通知热重载。</li>
-          <li><code>/api/*</code>（可选）：自动由 <code>xa-server</code> 反向代理为 <code>/skills/&lt;id&gt;/api/*</code>，供 <code>ui/index.html</code> 面板调用。</li>
+        <h3>4.1 <code>GET /health</code>（必填 · 健康检查与动态触发词）</h3>
+        <p>启动后 <strong>6 秒内</strong>必须返回 HTTP 200，否则视为启动失败。Core 每 10 秒探测一次，连续失败 3 次将标记为异常。</p>
+        <pre><code class="lang-json">// Response (200 OK)
+{
+  "status": "ok",
+  "skill_id": "gua-skill",
+  // 可选：当技能的触发规则来自用户运行时配置（而非静态 skill.toml）时返回
+  "dynamic_triggers": {
+    "keywords": ["播放中国之声", "打开新闻广播"],
+    "regex": ["^帮我查一下(.+)$"]
+  }
+}</code></pre>
+
+        <h3>4.2 <code>POST /invoke/voice</code>（核心 · 语音指令回调）</h3>
+        <p>当用户语音命中该技能的 <code>keywords</code> / <code>regex</code> / <code>wake_words</code> 时调用。</p>
+        <table>
+          <thead>
+            <tr><th>请求字段</th><th>类型</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>device_id</code></td><td>string</td><td>触发语音的音箱 ID（如 <code>lx06-a9zh56770</code>）</td></tr>
+            <tr><td><code>dialog_id</code></td><td>string</td><td>本次对话唯一 ID，可用于后续回传给 Core 的播报/播放接口关联同一轮对话</td></tr>
+            <tr><td><code>text</code></td><td>string</td><td>语音识别最终文本</td></tr>
+            <tr><td><code>voiceprint_name</code></td><td>string</td><td>声纹识别昵称（未识别或不支持时为空字符串）</td></tr>
+            <tr><td><code>in_session</code></td><td>bool</td><td>是否为多轮会话中的追问（<code>true</code> 表示由底座活跃会话直接路由，无需重新命中关键词/正则）</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead>
+            <tr><th>响应字段</th><th>类型</th><th>必填</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>handled</code></td><td>bool</td><td>是</td><td><code>true</code> 表示已接管本次指令；<code>false</code> 表示放弃，交由下一优先级技能或官方小爱处理</td></tr>
+            <tr><td><code>reply</code></td><td>string | null</td><td>否</td><td>非空时由 Core 自动通过音箱 TTS 播报；若技能自行调用了播放接口可设为 <code>null</code></td></tr>
+            <tr><td><code>continue_session</code></td><td>bool</td><td>否</td><td>设为 <code>true</code> 开启/续期该设备的多轮语音会话（默认 <code>false</code>）：底座会自动保持会话免前缀追问，并在支持的设备上播报完 <code>reply</code> 后自动开麦进入免唤醒追问；用户说全局停止词、切换至其他技能触发词、技能返回 <code>false</code> 或超时后自动退出</td></tr>
+            <tr><td><code>session_timeout_secs</code></td><td>u64 | null</td><td>否</td><td>多轮会话空闲超时秒数（<code>5..=300</code>，默认 <code>60</code>）</td></tr>
+          </tbody>
+        </table>
+        <pre><code class="lang-json">// Request
+{"device_id": "lx06-a9zh56770", "dialog_id": "dlg-1", "text": "这瓜保熟吗", "voiceprint_name": "", "in_session": false}
+
+// Response (200 OK，单轮回复)
+{"handled": true, "reply": "我开水果摊的，能卖给你生瓜蛋子"}
+
+// Response (200 OK，开启多轮连续对话，底座自动托管会话与开麦)
+{"handled": true, "reply": "日本首都是东京。", "continue_session": true, "session_timeout_secs": 60}</code></pre>
+
+        <h3>4.3 <code>POST /invoke/media</code>（持久媒体技能必填 · 媒体焦点定向回调）</h3>
+        <p><strong>仅定向发送给当前持有（或刚刚失去）该设备媒体焦点的技能</strong>，不向无关技能广播。技能收到后返回 <code>200 OK</code>（如 <code>{"ok": true}</code>）即可。</p>
+        <table>
+          <thead>
+            <tr><th>公共字段</th><th>类型</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>device_id</code></td><td>string</td><td>发生事件的音箱 ID</td></tr>
+            <tr><td><code>session_id</code></td><td>string</td><td>由 <code>POST /media/play</code> 颁发的单调递增会话 ID（如 <code>ms-1</code>）。处理前<strong>务必校验</strong>是否与本地记录的当前 <code>session_id</code> 一致，防止乱序或旧会话误操作</td></tr>
+            <tr><td><code>event</code></td><td>string</td><td>事件类型：<code>"track_finished"</code> | <code>"resume_requested"</code> | <code>"focus_lost"</code></td></tr>
+          </tbody>
+        </table>
+        <pre><code class="lang-json">// 事件 1：当前音频自然播完（或由底座 duration_sec + 2s 看门狗触发）
+// 仅在「前景无对话/播报 且 媒体处于播放态」时发送；技能可切下一首并携带同一 session_id 调用 /media/play
+{
+  "device_id": "lx06-a9zh56770",
+  "session_id": "ms-1",
+  "event": "track_finished"
+}
+
+// 事件 2：前景打断（官方问答 / 多轮对话 / 主动播报 / 短音频）彻底结束后请求恢复播放
+// 仅当 /media/play 时 resumable=true 且未被用户手动暂停/停止时触发
+// position_ms 为被打断前底座记录的已播毫秒数（可选，未追踪到时为 null）
+{
+  "device_id": "lx06-a9zh56770",
+  "session_id": "ms-1",
+  "event": "resume_requested",
+  "position_ms": 42919
+}
+
+// 事件 3：失去该设备的全局唯一媒体焦点，必须立刻清空本地活跃 session_id 并停止后续自动切歌
+// reason 取值：
+//   - "replaced_by_skill"   : 被其他媒体技能接管（附带 "by": "&lt;新技能ID&gt;"）
+//   - "replaced_by_factory" : 被官方小爱持久媒体（如官方点歌 AudioPlayer.Play）接管
+//   - "stopped_by_user"     : 用户喊了「安静 / 停止 / 别放了」等全局停止指令
+//   - "device_offline"      : 音箱离线断开
+{
+  "device_id": "lx06-a9zh56770",
+  "session_id": "ms-1",
+  "event": "focus_lost",
+  "reason": "replaced_by_skill",
+  "by": "radio"
+}</code></pre>
+
+        <h3>4.4 其他可选回调端点</h3>
+        <ul>
+          <li><code>POST /invoke/cron</code>：定时任务回调 <code>{"cron_id":"...","triggered_at":"..."}</code>。</li>
+          <li><code>POST /config/reload</code>：用户在控制台保存技能配置后触发热重载（无请求体，返回 <code>{"ok": true}</code>）。</li>
+          <li><code>ANY /api/*</code>：自动由 <code>xa-server</code> 反向代理为 <code>/skills/&lt;id&gt;/api/*</code>，供 <code>ui/index.html</code> 面板调用。</li>
         </ul>
       </section>
 
       <section id="core-api">
         <h2>5. Skill → Core 内部能力 API</h2>
-        <p>调用 <code>$XA_CORE_API_URL</code> 时需携带请求头 <code>Authorization: Bearer $XA_SKILL_SECRET</code>：</p>
+        <p>所有内部能力接口基地址均为环境变量 <code>$XA_CORE_API_URL</code>（如 <code>http://127.0.0.1:37890/internal/v1</code>），请求头必须携带 <code>Authorization: Bearer $XA_SKILL_SECRET</code>。错误统一返回非 2xx 与 <code>{"error": "..."}</code>。</p>
+        <p><code>device_id</code> 传 <code>"default"</code> 时，Core 会自动解析为第一台在线音箱。</p>
+
+        <h3>5.1 <code>GET /devices</code>（获取音箱列表与实时焦点）</h3>
+        <pre><code class="lang-json">// Response (200 OK)
+[
+  {
+    "device_id": "lx06-a9zh56770",
+    "name": "客厅小爱音箱 Pro",
+    "model": "LX06",
+    "online": true,
+    "mode": "enhanced_reverse",          // "enhanced_lan" | "enhanced_reverse" | "cloud"
+    "playback_status": "playing",        // "playing" | "paused" | "idle"
+    "volume": 35,
+    "capabilities": ["tts", "play_url", "pcm_stream", "wol"],
+    "active_media": {                    // 当前持久媒体焦点，空闲时为 null
+      "owner_kind": "skill",             // "skill" | "factory"
+      "owner_id": "music",               // owner_kind="factory" 时为 null
+      "title": "孙燕姿 - 我不难过",
+      "state": "playing"                 // "playing" | "paused_by_user" | "suspended"
+    }
+  }
+]</code></pre>
+
+        <h3>5.2 <code>POST /speaker/{device_id}/speak</code>（前景瞬时 TTS 播报）</h3>
+        <p>用于主动提醒、通知或长文本播报。经过全局静音时段（DND）与串行队列仲裁；播报前自动挂起背景媒体，播完后自动通知原媒体技能恢复（不抢占背景焦点）。</p>
+        <table>
+          <thead>
+            <tr><th>请求字段</th><th>类型</th><th>必填</th><th>默认值</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>text</code></td><td>string</td><td>是</td><td>—</td><td>待播报文本</td></tr>
+            <tr><td><code>priority</code></td><td>i32</td><td>否</td><td><code>50</code> / <code>80</code></td><td>优先级：应急 <code>100</code> &gt; 语音回复 <code>80</code> &gt; 日程提醒 <code>50</code> &gt; 音乐 <code>20</code></td></tr>
+            <tr><td><code>force</code></td><td>bool</td><td>否</td><td><code>false</code></td><td><code>true</code> 时无视全局 DND 静音时段强制播报</td></tr>
+            <tr><td><code>dialog_id</code></td><td>string</td><td>否</td><td><code>null</code></td><td>关联某次语音对话时传入，自动视为语音回复（不受 DND 拦截）</td></tr>
+            <tr><td><code>interrupt_first</code></td><td>bool</td><td>否</td><td><code>false</code></td><td>播报前是否先强制停止当前音频</td></tr>
+          </tbody>
+        </table>
+        <pre><code class="lang-json">// Request
+{"text": "下午三点有产品评审会", "priority": 50, "force": false}
+
+// Response (200 OK)
+{"accepted": true, "skipped_reason": null}
+// 若被静音时段拦截：
+{"accepted": false, "skipped_reason": "dnd_active"}</code></pre>
+
+        <h3>5.3 <code>POST /speaker/{device_id}/play_url</code>（前景瞬时音频 URL）</h3>
+        <p>用于播放<strong>短音效、外部 TTS 语音、Webhook 短音频</strong>等瞬时前景音频。<strong>不抢占全局持久媒体焦点</strong>：播放期间自动挂起背景音乐/电台，短音频播完后自动恢复原背景媒体。</p>
+        <table>
+          <thead>
+            <tr><th>请求字段</th><th>类型</th><th>必填</th><th>默认值</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>url</code></td><td>string</td><td>是</td><td>—</td><td>音箱可直接访问的 HTTP(S) 音频 URL</td></tr>
+            <tr><td><code>priority</code></td><td>i32</td><td>否</td><td><code>20</code></td><td>仲裁优先级</td></tr>
+            <tr><td><code>force</code></td><td>bool</td><td>否</td><td><code>false</code></td><td>是否绕过全局 DND 静音时段</td></tr>
+            <tr><td><code>dialog_id</code></td><td>string</td><td>否</td><td><code>null</code></td><td>关联语音对话 ID</td></tr>
+            <tr><td><code>interrupt_first</code></td><td>bool</td><td>否</td><td><code>false</code></td><td>是否先软中断当前播放</td></tr>
+          </tbody>
+        </table>
+        <pre><code class="lang-json">// Request
+{"url": "http://192.168.1.10:8080/doorbell.mp3", "priority": 60, "force": true}
+
+// Response (200 OK)
+{"accepted": true, "skipped_reason": null}</code></pre>
+
+        <h3>5.4 <code>POST /media/play</code>（背景持久媒体 · 申请焦点 / 切歌 / 续播）</h3>
+        <p>用于<strong>音乐库、播客、有声书、网络电台</strong>等长时背景媒体技能。每台音箱同一时刻至多只有 1 个持久媒体 Owner；新技能调用时，Core 会自动向旧 Owner 发送 <code>focus_lost</code>。</p>
+        <table>
+          <thead>
+            <tr><th>请求字段</th><th>类型</th><th>必填</th><th>默认值</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>device_id</code></td><td>string</td><td>是</td><td>—</td><td>目标音箱 ID（支持 <code>"default"</code>）</td></tr>
+            <tr><td><code>url</code></td><td>string</td><td>是</td><td>—</td><td>音频流 HTTP(S) 地址（如续播时由技能生成带新签名或时间偏移的新 URL）</td></tr>
+            <tr><td><code>session_id</code></td><td>string</td><td>否</td><td><code>null</code></td><td><strong>新发起播放（点歌/换台）传 <code>null</code></strong>，Core 分配全新 <code>session_id</code> 并接管焦点；<strong>连播切下一首或响应 <code>resume_requested</code> 时必须传回当前 <code>session_id</code></strong>，若焦点已失或过期将返回 <code>stale_session</code> 拒绝，彻底消灭切歌竞态</td></tr>
+            <tr><td><code>title</code></td><td>string</td><td>否</td><td><code>""</code></td><td>展示在 Web 控制台设备卡片的媒体标题（如 <code>"孙燕姿 - 我不难过"</code>）</td></tr>
+            <tr><td><code>duration_sec</code></td><td>u64</td><td>否</td><td><code>null</code></td><td>曲目总时长（秒）。传入 <code>&gt; 0</code> 时，Core 自动托管 <code>duration_sec + 2s</code> EOF 看门狗（挂起冻结、恢复续计、失焦取消，增强模式与官方云端模式均适用）；直播流（如电台）请传 <code>null</code></td></tr>
+            <tr><td><code>seek_ms</code></td><td>u64</td><td>否</td><td><code>null</code></td><td>续播起点毫秒数。Core 会据此初始化已播进度并<strong>自动扣除看门狗剩余时长</strong>（例如 320s 曲目传 <code>seek_ms: 43000</code>，看门狗将在约 279s 后触发）；在支持硬件 seek 的驱动上也会透传给设备</td></tr>
+            <tr><td><code>resumable</code></td><td>bool</td><td>否</td><td><code>true</code></td><td>被打断（问答 / 主动播报）彻底结束后，是否允许 Core 向本技能发送 <code>resume_requested</code></td></tr>
+            <tr><td><code>force</code></td><td>bool</td><td>否</td><td><code>false</code></td><td>预留字段（默认 <code>false</code>）</td></tr>
+            <tr><td><code>dialog_id</code></td><td>string</td><td>否</td><td><code>null</code></td><td>关联触发本次播放的语音对话 ID</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead>
+            <tr><th>响应字段</th><th>类型</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>accepted</code></td><td>bool</td><td>是否成功启动播放</td></tr>
+            <tr><td><code>session_id</code></td><td>string | null</td><td>本次会话唯一 ID（如 <code>"ms-1"</code>），技能需按 <code>device_id</code> 持久化保存在内存中用于后续事件比对与续播</td></tr>
+            <tr><td><code>skipped_reason</code></td><td>string | null</td><td>被拒绝原因：常见为 <code>"stale_session"</code>（携带的 <code>session_id</code> 已失焦，应静默丢弃不再切歌）</td></tr>
+          </tbody>
+        </table>
+        <pre><code class="lang-json">// 1) 首次点歌（不传 session_id，获取新焦点）
+// Request
+{
+  "device_id": "lx06-a9zh56770",
+  "url": "https://media.example.local/Audio/123/stream?static=true",
+  "title": "孙燕姿 - 我不难过",
+  "duration_sec": 322,
+  "resumable": true,
+  "dialog_id": "dlg-10"
+}
+// Response (200 OK)
+{"accepted": true, "session_id": "ms-1", "skipped_reason": null}
+
+// 2) 收到 resume_requested { position_ms: 42919 } 后带偏移流续播（必须传回 session_id）
+// Request
+{
+  "device_id": "lx06-a9zh56770",
+  "session_id": "ms-1",
+  "url": "https://media.example.local/Audio/123/stream.mp3?startTimeTicks=429190000",
+  "title": "孙燕姿 - 我不难过",
+  "duration_sec": 322,
+  "seek_ms": 42919,
+  "resumable": true
+}
+// Response（若期间用户已切台或喊停止）：
+{"accepted": false, "session_id": "ms-1", "skipped_reason": "stale_session"}</code></pre>
+
+        <h3>5.5 <code>POST /media/stop</code>（释放背景媒体焦点）</h3>
+        <p>技能主动停止播放并释放该设备的媒体焦点（若携带 <code>session_id</code> 且已不是当前焦点，则安全无操作）。</p>
+        <pre><code class="lang-json">// Request
+{"device_id": "lx06-a9zh56770", "session_id": "ms-1"}
+
+// Response (200 OK)
+{"ok": true}</code></pre>
+
+        <h3>5.6 <code>POST /speaker/{device_id}/control</code>、<code>POST /speaker/{device_id}/wol</code> 与 <code>PUT /triggers</code></h3>
         <ul>
-          <li><code>GET /devices</code>：获取所有已接入音箱列表与在线状态。</li>
-          <li><code>POST /speaker/{device_id}/speak</code>：主动播报文本 <code>{"text":"你好","priority":50,"force":false}</code>。</li>
-          <li><code>POST /speaker/{device_id}/play_url</code>：播放音频 URL <code>{"url":"http://...","priority":25}</code>。</li>
-          <li><code>POST /speaker/{device_id}/control</code>：播放与音量控制 <code>{"action":"play"|"pause"|"volume","value":50}</code>。</li>
-          <li><code>PUT /triggers</code>：动态上报技能的关键词与正则 <code>{"keywords":[...],"regex":[...]}</code>，实时同步至音箱劫持规则。</li>
+          <li><strong><code>POST /speaker/{device_id}/control</code></strong>：播放暂停/恢复/音量控制。
+            <pre><code class="lang-json">// Request: action = "play" | "pause" | "get_status" | "volume" (value: 0..=100)
+{"action": "volume", "value": 45}
+// Response (200 OK)
+{"ok": true, "volume": 45}</code></pre>
+            <p class="tip" style="margin-top:6px;">调用 <code>pause</code> 会将当前媒体标记为 <code>PausedByUser</code>，之后即便发生主动播报或对话也不会误触发自动恢复。</p>
+          </li>
+          <li><strong><code>POST /speaker/{device_id}/wol</code></strong>：发送 Wake-on-LAN 魔术包。
+            <pre><code class="lang-json">// Request
+{"mac": "AA:BB:CC:DD:EE:FF", "broadcast": "255.255.255.255", "port": 9, "via_device_id": null}
+// Response (200 OK)
+{"ok": true, "via": "lx06-a9zh56770"}</code></pre>
+          </li>
+          <li><strong><code>PUT /triggers</code></strong>：动态上报技能的关键词与正则，实时同步至所有在线音箱的边缘劫持层。
+            <pre><code class="lang-json">// Request
+{"keywords": ["播放中国之声", "听交通广播"], "regex": ["^帮我查一下(.+)$"]}
+// Response (200 OK)
+{"ok": true}</code></pre>
+          </li>
         </ul>
+      </section>
+
+      <section id="media-resume-guide">
+        <h2>5.5 持久媒体与断点续播技能开发指南 <span class="badge">音乐 / 播客 / 有声书 / 电台</span></h2>
+        <p><code>xa-server</code> 严格遵循<strong>微内核（Audio Focus）与业务分离</strong>原则：底座不感知播放列表、媒体源鉴权或音频格式，只负责全局焦点仲裁、中断保护、EOF 看门狗与进度记录。开发持久媒体技能只需遵循以下 4 条约定：</p>
+        <ol style="padding-left:20px; margin:8px 0; font-size:13px; color:var(--muted);">
+          <li style="margin-bottom:8px;"><strong>选对原语</strong>：长音频 / 歌单 / 直播电台必须调用 <code>POST /media/play</code>（不要用 <code>/speaker/{id}/play_url</code>，后者仅用于短音效且不拥有背景焦点）。</li>
+          <li style="margin-bottom:8px;"><strong>按设备保存 <code>session_id</code></strong>：用户新点播时 <code>session_id</code> 传 <code>null</code> 并记下返回的 <code>session_id</code>；收到 <code>track_finished</code> 切下一首或收到 <code>resume_requested</code> 续播时，<strong>必须回传该 <code>session_id</code></strong>。若返回 <code>skipped_reason: "stale_session"</code>，直接静默忽略即可。</li>
+          <li style="margin-bottom:8px;"><strong>如何实现「精准断点续播」vs「从头续播」</strong>：
+            <ul style="margin-top:6px;">
+              <li>收到 <code>POST /invoke/media</code> 的 <code>{"event": "resume_requested", "position_ms": 42919}</code> 时，若你的音频链接带时效签名（如云听 HLS <code>key</code>、飞牛临时链接），请先<strong>实时刷新有效 URL</strong>。</li>
+              <li><strong>关于断点位置（重要）</strong>：部分小米音箱（如 LX06）原厂固件的 <code>player_play_url</code> 接口不支持硬件中途 <code>seek</code>。因此<strong>需要精准断点续播的技能，推荐在业务侧生成带时间偏移的音频流 URL</strong>（例如 Jellyfin 使用 <code>stream.mp3?audioCodec=mp3&amp;startTimeTicks={position_ms * 10000}</code>、Subsonic 使用 <code>format=mp3&amp;timeOffset={sec}</code>、播客/有声书服务端切片等），并<strong>同时把 <code>seek_ms: position_ms</code> 传给 <code>/media/play</code></strong>，让底座准确扣除剩余 EOF 看门狗时长。</li>
+              <li>如果业务方<strong>不需要处理断点偏移</strong>（如直播电台，或不在意从头重播），直接用原始 URL（刷新签名后）调用 <code>/media/play</code> 即可，音箱会自动从头播放（不传 <code>seek_ms</code> 即可按完整 <code>duration_sec</code> 重新计时）。</li>
+            </ul>
+          </li>
+          <li style="margin-bottom:8px;"><strong>正确响应 <code>focus_lost</code></strong>：收到 <code>focus_lost</code> 且 <code>session_id</code> 匹配时，立刻清空本地活跃 <code>session_id</code>（无需再反调 <code>/media/stop</code>），避免后续误操作或状态残留。</li>
+        </ol>
+
+        <h3>续播完整代码示例（收到 <code>resume_requested</code> 后如何恢复）</h3>
+        <pre><code class="lang-rust">// 处理 Core 发来的 POST /invoke/media 定向回调
+async fn on_media_event(ctx: &amp;SkillContext, req: MediaEventRequest) -&gt; Result&lt;()&gt; {
+    match req.kind {
+        // 1) 被打断后请求续播（position_ms 为中断前已播毫秒数，可能为 None）
+        MediaEventKind::ResumeRequested { position_ms } =&gt; {
+            let Some(item) = state.get_active_item(&amp;req.device_id, &amp;req.session_id) else {
+                return Ok(()); // 本地已停止或 session_id 不匹配，直接忽略
+            };
+
+            // 方式 A（推荐 · 精准断点续播）：由业务方生成带时间偏移的新流 URL
+            //   - Jellyfin : {base}/Audio/{id}/stream.mp3?audioCodec=mp3&amp;startTimeTicks={ms * 10_000}&amp;api_key=...
+            //   - Subsonic : {base}/rest/stream.view?id={id}&amp;format=mp3&amp;timeOffset={ms / 1000}&amp;...
+            //   - 自建服务 : {base}/stream/{id}?start_ms={ms}
+            // 方式 B（简单 · 从头续播 / 直播电台）：忽略 position_ms，直接刷新有效 URL 且 seek_ms 传 None
+            let (resume_url, effective_seek_ms) = if let Some(ms) = position_ms.filter(|&amp;m| m &gt;= 2000) {
+                (item.build_offset_stream_url(ms).await?, Some(ms))
+            } else {
+                (item.build_fresh_stream_url().await?, None)
+            };
+
+            // 必须回传同一个 session_id，防止期间用户已切台或喊停止造成抢播
+            let out = ctx.core.media_play(&amp;CoreMediaPlayRequest {
+                device_id: req.device_id,
+                session_id: Some(req.session_id),
+                url: resume_url,
+                title: item.title,
+                duration_sec: item.duration_sec,
+                seek_ms: effective_seek_ms, // 让底座精准扣除剩余 EOF 看门狗时间
+                resumable: true,
+                force: false,
+                dialog_id: None,
+            }).await?;
+            // 若 out.skipped_reason == Some("stale_session")，静默忽略即可
+        }
+
+        // 2) 当前曲目自然播完（含底座 duration_sec + 2s 看门狗）→ 切下一首
+        MediaEventKind::TrackFinished =&gt; {
+            if let Some(next) = state.advance_next(&amp;req.device_id, &amp;req.session_id) {
+                let url = next.build_fresh_stream_url().await?;
+                ctx.core.media_play(&amp;CoreMediaPlayRequest {
+                    device_id: req.device_id,
+                    session_id: Some(req.session_id), // 复用同一 session_id
+                    url,
+                    title: next.title,
+                    duration_sec: next.duration_sec,
+                    seek_ms: None,
+                    resumable: true,
+                    force: false,
+                    dialog_id: None,
+                }).await?;
+            }
+        }
+
+        // 3) 失去全局媒体焦点（被其他技能/官方音乐接管、用户喊停止或音箱离线）
+        MediaEventKind::FocusLost { reason: _ } =&gt; {
+            state.clear_session_if_matches(&amp;req.device_id, &amp;req.session_id);
+        }
+    }
+    Ok(())
+}</code></pre>
+
+        <div class="tip">
+          <strong>底座托管能力</strong>：多轮连续对话保护、启动缓冲抖动过滤、唤醒提前停播防误切歌与曲目 EOF 看门狗均由 <code>xa-server</code> 底座统一处理，技能侧只需专注自身业务与上述 3 个媒体事件回调。
+        </div>
       </section>
 
       <section id="examples">

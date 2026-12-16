@@ -178,12 +178,23 @@ impl MediaClient {
         &self,
         server: &MediaServerConfig,
         item_id: &str,
+        seek_ms: Option<u64>,
     ) -> Result<String> {
         let base = Self::normalize_base_url(&server.base_url);
         let key = server.api_key.trim();
+        let seek = seek_ms.filter(|&ms| ms >= 2_000);
         match server.kind {
             MediaProviderKind::Jellyfin => {
-                Ok(format!("{base}/Audio/{item_id}/stream?static=true&api_key={key}"))
+                if let Some(ms) = seek {
+                    // Jellyfin server-side seek: 1 tick = 100ns => ms * 10_000 ticks.
+                    // Omit `static=true` and request MP3 stream so Jellyfin seeks cleanly for all speakers.
+                    let ticks = ms.saturating_mul(10_000);
+                    Ok(format!(
+                        "{base}/Audio/{item_id}/stream.mp3?audioCodec=mp3&audioBitRate=192000&startTimeTicks={ticks}&api_key={key}"
+                    ))
+                } else {
+                    Ok(format!("{base}/Audio/{item_id}/stream?static=true&api_key={key}"))
+                }
             }
             MediaProviderKind::Plex => {
                 let path = item_id.strip_prefix("part:").unwrap_or(item_id);
@@ -195,9 +206,16 @@ impl MediaClient {
             }
             MediaProviderKind::Subsonic => {
                 let user = server.username.as_deref().unwrap_or("admin").trim();
-                Ok(format!(
-                    "{base}/rest/stream.view?id={item_id}&u={user}&p={key}&v=1.16.1&c=xa-buddy"
-                ))
+                if let Some(ms) = seek {
+                    let sec = ms / 1000;
+                    Ok(format!(
+                        "{base}/rest/stream.view?id={item_id}&u={user}&p={key}&v=1.16.1&c=xa-buddy&format=mp3&timeOffset={sec}"
+                    ))
+                } else {
+                    Ok(format!(
+                        "{base}/rest/stream.view?id={item_id}&u={user}&p={key}&v=1.16.1&c=xa-buddy"
+                    ))
+                }
             }
         }
     }
@@ -207,15 +225,24 @@ impl MediaClient {
         server: &MediaServerConfig,
         item_id: &str,
         range: Option<&str>,
+        seek_ms: Option<u64>,
     ) -> Result<reqwest::Response> {
         if server.kind == MediaProviderKind::Fnos {
             return self.fnos_fetch_audio_stream(server, item_id, range).await;
         }
         let base = Self::normalize_base_url(&server.base_url);
         let key = server.api_key.trim();
+        let seek = seek_ms.filter(|&ms| ms >= 2_000);
         let mut req = match server.kind {
             MediaProviderKind::Jellyfin => {
-                let url = format!("{base}/Audio/{item_id}/stream?static=true");
+                let url = if let Some(ms) = seek {
+                    let ticks = ms.saturating_mul(10_000);
+                    format!(
+                        "{base}/Audio/{item_id}/stream.mp3?audioCodec=mp3&audioBitRate=192000&startTimeTicks={ticks}"
+                    )
+                } else {
+                    format!("{base}/Audio/{item_id}/stream?static=true")
+                };
                 Self::jellyfin_auth(self.http.get(&url), key)
             }
             MediaProviderKind::Plex => {
@@ -226,13 +253,18 @@ impl MediaClient {
             MediaProviderKind::Subsonic => {
                 let user = server.username.as_deref().unwrap_or("admin").trim();
                 let url = format!("{base}/rest/stream.view");
-                self.http.get(&url).query(&[
-                    ("id", item_id),
-                    ("u", user),
-                    ("p", key),
-                    ("v", "1.16.1"),
-                    ("c", "xa-buddy"),
-                ])
+                let mut q = vec![
+                    ("id", item_id.to_string()),
+                    ("u", user.to_string()),
+                    ("p", key.to_string()),
+                    ("v", "1.16.1".to_string()),
+                    ("c", "xa-buddy".to_string()),
+                ];
+                if let Some(ms) = seek {
+                    q.push(("format", "mp3".to_string()));
+                    q.push(("timeOffset", (ms / 1000).to_string()));
+                }
+                self.http.get(&url).query(&q)
             }
             MediaProviderKind::Fnos => unreachable!(),
         };

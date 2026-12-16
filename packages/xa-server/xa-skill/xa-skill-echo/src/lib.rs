@@ -153,11 +153,13 @@ impl SkillHandler for EchoSkill {
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some(item.reply),
+                ..Default::default()
             });
         }
         Ok(VoiceInvokeResponse {
             handled: false,
             reply: None,
+            ..Default::default()
         })
     }
 

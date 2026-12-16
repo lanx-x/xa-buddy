@@ -89,6 +89,17 @@ enum HookDatagram {
         #[serde(default)]
         detail: String,
     },
+    DialogEvent {
+        dialog_id: String,
+        phase: String,
+        #[serde(default)]
+        is_factory: bool,
+        #[serde(default)]
+        estimated_tts_ms: Option<u64>,
+    },
+    FactoryMediaStarted {
+        dialog_id: String,
+    },
 }
 
 /// Manages the embedded `xa-aivs-hook.so` lifecycle, trigger rule sync,
@@ -97,6 +108,8 @@ enum HookDatagram {
 pub struct AivsHookBridge {
     enabled: bool,
     active: Arc<AtomicBool>,
+    capture_all: Arc<AtomicBool>,
+    cached_rules: Arc<Mutex<(Vec<String>, Vec<String>)>>,
     triggers_path: String,
     sock_path: String,
 }
@@ -106,6 +119,8 @@ impl AivsHookBridge {
         Self {
             enabled,
             active: Arc::new(AtomicBool::new(false)),
+            capture_all: Arc::new(AtomicBool::new(false)),
+            cached_rules: Arc::new(Mutex::new((Vec::new(), Vec::new()))),
             triggers_path: HOOK_TRIGGERS_PATH.to_string(),
             sock_path: HOOK_SOCK_PATH.to_string(),
         }
@@ -115,18 +130,45 @@ impl AivsHookBridge {
     /// immediately fails open without needing to restart `mico_aivs_lab`.
     pub fn pause_fail_open(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.capture_all.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_file(&self.triggers_path);
         let _ = std::fs::remove_file(&self.sock_path);
     }
 
-    /// Atomically writes `PID=<self>`, keywords (`K:...`), and POSIX-ERE normalized
-    /// regexes (`R:...`) to `/tmp/xa-agent/triggers.conf` for `xa-aivs-hook.so`.
+    /// Atomically writes `PID=<self>`, optional `CAPTURE_ALL=1`, keywords (`K:...`),
+    /// and POSIX-ERE normalized regexes (`R:...`) to `/tmp/xa-agent/triggers.conf`.
     pub fn sync_triggers(&self, keywords: &[String], regexes: &[String]) {
         if !self.enabled {
             return;
         }
-        if let Err(err) = write_triggers_file(&self.triggers_path, keywords, regexes) {
+        {
+            let mut guard = self.cached_rules.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = keywords.to_vec();
+            guard.1 = regexes.to_vec();
+        }
+        let capture = self.capture_all.load(Ordering::Relaxed);
+        if let Err(err) = write_triggers_file(&self.triggers_path, keywords, regexes, capture) {
             warn!(error = %err, path = %self.triggers_path, "failed to sync triggers.conf for aivs hook");
+        }
+    }
+
+    /// Enables or disables temporary catch-all interception for an active multi-turn session.
+    pub fn set_voice_capture(&self, active: bool) {
+        if !self.enabled {
+            return;
+        }
+        let prev = self.capture_all.swap(active, Ordering::Relaxed);
+        if prev == active {
+            return;
+        }
+        let (keywords, regexes) = {
+            let guard = self.cached_rules.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.0.clone(), guard.1.clone())
+        };
+        if let Err(err) = write_triggers_file(&self.triggers_path, &keywords, &regexes, active) {
+            warn!(error = %err, path = %self.triggers_path, active, "failed to update voice capture in triggers.conf");
+        } else {
+            info!(active, "updated aivs hook voice capture mode");
         }
     }
 
@@ -297,6 +339,35 @@ impl AivsHookBridge {
                                                 detail,
                                             });
                                         }
+                                        Ok(HookDatagram::DialogEvent {
+                                            dialog_id,
+                                            phase,
+                                            is_factory,
+                                            estimated_tts_ms,
+                                        }) => {
+                                            active.store(true, Ordering::Relaxed);
+                                            let parsed_phase = match phase.as_str() {
+                                                "started" => Some(xa_protocol::DialogPhase::Started),
+                                                "finished" => Some(xa_protocol::DialogPhase::Finished),
+                                                _ => None,
+                                            };
+                                            if let Some(p) = parsed_phase {
+                                                debug!(%dialog_id, ?p, is_factory, ?estimated_tts_ms, "aivs-hook dialog lifecycle event");
+                                                let _ = event_tx.send(AgentMessage::DialogEvent {
+                                                    dialog_id,
+                                                    phase: p,
+                                                    is_factory,
+                                                    estimated_tts_ms,
+                                                });
+                                            }
+                                        }
+                                        Ok(HookDatagram::FactoryMediaStarted { dialog_id }) => {
+                                            active.store(true, Ordering::Relaxed);
+                                            info!(%dialog_id, "aivs-hook observed factory AudioPlayer.Play");
+                                            let _ = event_tx.send(AgentMessage::FactoryMediaStarted {
+                                                dialog_id,
+                                            });
+                                        }
                                         Err(err) => {
                                             debug!(error = %err, raw = %raw, "ignoring malformed aivs-hook datagram");
                                         }
@@ -388,11 +459,19 @@ pub fn rust_regex_to_posix_ere(pat: &str) -> Option<String> {
     Some(out)
 }
 
-fn write_triggers_file(path: &str, keywords: &[String], regexes: &[String]) -> std::io::Result<()> {
+fn write_triggers_file(
+    path: &str,
+    keywords: &[String],
+    regexes: &[String],
+    capture_all: bool,
+) -> std::io::Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut content = format!("PID={}\n", std::process::id());
+    if capture_all {
+        content.push_str("CAPTURE_ALL=1\n");
+    }
     for kw in keywords {
         let clean = kw.trim();
         if !clean.is_empty() && !clean.contains('\n') && !clean.contains('\r') {
@@ -461,7 +540,7 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
 
     // Ensure triggers.conf has our live PID before mico_aivs_lab starts/reloads
     if !Path::new(triggers_path).exists() {
-        let _ = write_triggers_file(triggers_path, &[], &[]);
+        let _ = write_triggers_file(triggers_path, &[], &[], false);
     }
 
     // 4. If mico_aivs_lab already has the exact same .so loaded, skip restart!

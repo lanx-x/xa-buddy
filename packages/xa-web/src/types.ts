@@ -14,6 +14,13 @@ export interface SpeakerCapabilities {
   outputs: OutputCapability[]
 }
 
+export interface ActiveMediaSummary {
+  owner_kind: 'skill' | 'factory' | string
+  owner_id?: string | null
+  title?: string
+  state: 'playing' | 'paused_by_user' | 'suspended' | 'idle' | string
+}
+
 export interface DeviceSummary {
   device_id: string
   name: string
@@ -40,6 +47,7 @@ export interface DeviceSummary {
   has_reverse?: boolean
   has_cloud?: boolean
   hidden?: boolean
+  active_media?: ActiveMediaSummary | null
 }
 
 export interface XiaomiCloudAccountStatus {

@@ -17,8 +17,9 @@ use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
 use xa_driver::PcmStreamParams;
 use xa_protocol::skill::{
-    CoreControlAction, CoreControlRequest, CoreDynamicTriggersRequest, CorePlayUrlRequest,
-    CoreSpeakRequest, CoreWolRequest, DriverMode, SkillTriggers, priority,
+    CoreControlAction, CoreControlRequest, CoreDynamicTriggersRequest, CoreMediaPlayRequest,
+    CoreMediaStopRequest, CorePlayUrlRequest, CoreSpeakRequest, CoreWolRequest, DriverMode,
+    SkillTriggers, priority,
 };
 use xa_protocol::{PlaybackAction, RoutingMeta};
 
@@ -26,7 +27,8 @@ use crate::arbiter::{AudioAction, AudioArbiter, TriggerSource};
 use crate::config::ServerConfig;
 use crate::devices::DeviceManager;
 use crate::events::SseEvent;
-use crate::skills::SkillManager;
+use crate::playback::PlaybackCoordinator;
+use crate::skills::{SkillManager, VoiceSessionManager};
 use crate::store::{DeviceRecord, DndPolicy, HttpApiConfig, PersistentStore};
 
 #[derive(Clone)]
@@ -35,7 +37,9 @@ pub struct AppState {
     pub store: Arc<PersistentStore>,
     pub devices: Arc<DeviceManager>,
     pub arbiter: Arc<AudioArbiter>,
+    pub playback: Arc<PlaybackCoordinator>,
     pub skills: Arc<SkillManager>,
+    pub voice_sessions: Arc<VoiceSessionManager>,
     pub voice_engine: Arc<crate::voice_engine::VoiceEngineBridge>,
     pub xiaomi_cloud: Arc<crate::xiaomi_cloud::XiaomiCloudManager>,
     pub log_hub: crate::log_hub::ServerLogHub,
@@ -138,6 +142,8 @@ pub fn build_router(state: AppState) -> Router {
         // Internal Skill -> Core API
         .route("/internal/v1/devices", get(internal_list_devices))
         .route("/internal/v1/triggers", put(internal_update_triggers))
+        .route("/internal/v1/media/play", post(internal_media_play))
+        .route("/internal/v1/media/stop", post(internal_media_stop))
         .route(
             "/internal/v1/speaker/{device_id}/speak",
             post(internal_speak),
@@ -250,7 +256,11 @@ async fn api_list_devices(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    Json(state.devices.list_devices()).into_response()
+    let mut list = state.devices.list_devices();
+    for dev in &mut list {
+        dev.active_media = state.playback.active_media_summary(&dev.device_id);
+    }
+    Json(list).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -443,7 +453,14 @@ async fn api_device_control(
         }
     };
     match driver.playback_ctrl(action).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response(),
+        Ok(()) => {
+            match req.action {
+                CoreControlAction::Pause => state.playback.user_pause(driver.device_id()),
+                CoreControlAction::Play => state.playback.user_resume(driver.device_id()),
+                _ => {}
+            }
+            Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response()
+        }
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
@@ -1437,19 +1454,6 @@ async fn internal_play_url(
     {
         Ok(outcome) => {
             info!(%skill_id, device_id = %dev_id, ?mode, accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "internal play_url completed");
-            if outcome.accepted && skill_id != "music" {
-                let skills = state.skills.clone();
-                let target_dev = dev_id.clone();
-                tokio::spawn(async move {
-                    skills
-                        .dispatch_event(xa_protocol::skill::EventInvokeRequest {
-                            device_id: target_dev,
-                            event: xa_protocol::PlaybackEvent::StateChanged,
-                            status: xa_protocol::PlaybackStatus::Paused,
-                        })
-                        .await;
-                });
-            }
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
                 device_id: dev_id,
@@ -1494,6 +1498,57 @@ fn redact_url_for_log(url: &str) -> String {
     format!("{base}?{}", masked.join("&"))
 }
 
+async fn internal_media_play(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CoreMediaPlayRequest>,
+) -> Response {
+    let skill_id = match check_internal_skill_auth(&state.skills, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let driver = match resolve_device_driver(&state.devices, &req.device_id) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let dev_id = driver.device_id().to_string();
+    let safe_url = redact_url_for_log(&req.url);
+    match state.playback.play_media(&skill_id, driver, req).await {
+        Ok(outcome) => {
+            let _ = state.sse_tx.send(SseEvent::AudioDispatch {
+                skill_id: skill_id.clone(),
+                device_id: dev_id,
+                action: "media_play".to_string(),
+                detail: safe_url,
+                accepted: outcome.accepted,
+                skipped_reason: outcome.skipped_reason.clone(),
+            });
+            Json(outcome).into_response()
+        }
+        Err(err) => {
+            warn!(%skill_id, device_id = %dev_id, error = %err, "internal media/play failed");
+            json_error(StatusCode::BAD_GATEWAY, err)
+        }
+    }
+}
+
+async fn internal_media_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CoreMediaStopRequest>,
+) -> Response {
+    if let Err(resp) = check_internal_skill_auth(&state.skills, &headers).await {
+        return resp;
+    }
+    let driver = resolve_device_driver(&state.devices, &req.device_id).ok();
+    let dev_id = driver
+        .as_ref()
+        .map(|d| d.device_id().to_string())
+        .unwrap_or_else(|| req.device_id.clone());
+    state.playback.stop_media(&dev_id, req, driver).await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 async fn internal_control(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1521,7 +1576,14 @@ async fn internal_control(
         }
     };
     match driver.playback_ctrl(action).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response(),
+        Ok(()) => {
+            match req.action {
+                CoreControlAction::Pause => state.playback.user_pause(driver.device_id()),
+                CoreControlAction::Play => state.playback.user_resume(driver.device_id()),
+                _ => {}
+            }
+            Json(serde_json::json!({ "ok": true, "volume": driver.volume() })).into_response()
+        }
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
@@ -1589,11 +1651,13 @@ async fn internal_pcm_stream(
         Err(resp) => return resp,
     };
     let arbiter = state.arbiter.clone();
-    ws.on_upgrade(move |socket| handle_internal_pcm_ws(arbiter, driver, socket))
+    let playback = state.playback.clone();
+    ws.on_upgrade(move |socket| handle_internal_pcm_ws(arbiter, playback, driver, socket))
 }
 
 async fn handle_internal_pcm_ws(
     arbiter: Arc<AudioArbiter>,
+    playback: Arc<PlaybackCoordinator>,
     driver: Arc<dyn xa_driver::SpeakerDriver>,
     mut socket: WebSocket,
 ) {
@@ -1665,25 +1729,43 @@ async fn handle_internal_pcm_ws(
         }
     };
 
+    let stream_id = handle.stream_id();
+    let dev_id = driver.device_id().to_string();
+    playback
+        .begin_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+        .await;
+
     while let Some(msg) = socket.recv().await {
         match msg {
             Ok(WsMsg::Binary(bytes)) => {
                 if handle.write_chunk(bytes.to_vec()).await.is_err() {
+                    playback
+                        .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+                        .await;
                     return;
                 }
             }
             Ok(WsMsg::Close(_)) => {
                 let _ = handle.finish().await;
+                playback
+                    .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+                    .await;
                 return;
             }
             Ok(_) => {}
             Err(_) => {
                 let _ = handle.cancel().await;
+                playback
+                    .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+                    .await;
                 return;
             }
         }
     }
     let _ = handle.finish().await;
+    playback
+        .end_pcm_stream(&dev_id, stream_id, Some(driver.clone()))
+        .await;
 }
 
 // ============================================================================

@@ -223,6 +223,12 @@ export function installDemoMock() {
       input_provider_active: 'xiaomi_aivs_hook',
       input_provider_detail: 'embedded xa-aivs-hook.so active in mico_aivs_lab',
       speaker_caps: enhancedCaps,
+      active_media: {
+        owner_kind: 'skill',
+        owner_id: 'music',
+        title: '周杰伦 - 晴天',
+        state: 'playing',
+      },
     },
     {
       device_id: 'l05b-demo002',
@@ -249,6 +255,7 @@ export function installDemoMock() {
       input_provider_active: 'xiaomi_cloud_poll',
       input_provider_detail: 'Xiaomi MiNA cloud conversation poller',
       speaker_caps: cloudCaps,
+      active_media: null,
     },
   ]
 
@@ -763,8 +770,10 @@ export function installDemoMock() {
     },
   ]
   let llmSettings = {
-    system_prompt: '你是运行在小爱音箱上的家庭语音助手，请用简洁口语化的中文回答。',
-    max_history: 10,
+    system_prompt: '你是部署在小爱音箱上的中文语音助手。请用简洁、自然、口语化的中文回答，控制在120字以内，不要使用Markdown符号或列表标记。',
+    max_history_turns: 6,
+    multi_turn_enabled: true,
+    session_timeout_secs: 60,
     default_device_id: 'lx06-demo001',
   }
   let llmHistory = [
@@ -1492,7 +1501,14 @@ export function installDemoMock() {
           })
           return jsonResp({ ok: true })
         }
-        return jsonResp({ providers: llmProviders, settings: llmSettings })
+        return jsonResp({
+          providers: llmProviders,
+          system_prompt: llmSettings.system_prompt,
+          max_history_turns: llmSettings.max_history_turns,
+          multi_turn_enabled: llmSettings.multi_turn_enabled,
+          session_timeout_secs: llmSettings.session_timeout_secs,
+          settings: llmSettings,
+        })
       }
       if (sub === '/settings' && method === 'PUT') {
         const b = await readJsonBody(init)

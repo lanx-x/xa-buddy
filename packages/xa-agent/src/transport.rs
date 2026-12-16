@@ -224,6 +224,7 @@ impl AgentRuntime {
                 meta,
                 url,
                 interrupt_first,
+                seek_ms,
             } => {
                 if interrupt_first {
                     if let Err(err) = self
@@ -239,6 +240,19 @@ impl AgentRuntime {
                     })
                     .await;
                 let res = self.platform.audio_output().play_url(&url).await;
+                if res.is_ok() {
+                    if let Some(target_ms) = seek_ms.filter(|&ms| ms >= 2_000) {
+                        let platform = Arc::clone(&self.platform);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1_200)).await;
+                            if let Err(err) = platform.media_control().seek_position(target_ms).await {
+                                debug!(error = %err, target_ms, "deferred seek_position after play_url failed");
+                            } else {
+                                info!(target_ms, "applied seek_ms resume position after play_url");
+                            }
+                        });
+                    }
+                }
                 if !send_ack(out_tx, reply_to, res) {
                     let _ = session_cancel_tx.send(true);
                 }
@@ -263,11 +277,13 @@ impl AgentRuntime {
                     }
                 }
                 PlaybackAction::GetStatus => {
-                    match self.platform.media_control().playback_status().await {
-                        Ok(status) => {
+                    match self.platform.media_control().playback_snapshot().await {
+                        Ok(snap) => {
                             if let Some(state_msg) = encode_agent_msg(AgentMessage::PlaybackState {
-                                status,
+                                status: snap.status,
                                 event: PlaybackEvent::StateChanged,
+                                position_ms: snap.position_ms,
+                                duration_ms: snap.duration_ms,
                             }) {
                                 let _ = out_tx.try_send(state_msg);
                             }
@@ -622,6 +638,10 @@ where
         let _ = writer_handle.await;
     }
 
+    runtime
+        .inputs
+        .notify(DialogSignal::VoiceCapture { active: false })
+        .await;
     runtime.standby.on_session_disconnected().await;
 
     session_result
@@ -706,6 +726,17 @@ async fn handle_incoming_text(
                 })
                 .await;
             send_ack(out_tx, reply_to, Ok(()))
+        }
+        ServerMessage::SetVoiceCapture { active } => {
+            runtime
+                .inputs
+                .notify(DialogSignal::VoiceCapture { active })
+                .await;
+            send_ack(out_tx, reply_to, Ok(()))
+        }
+        ServerMessage::ReopenMic => {
+            let res = runtime.platform.reopen_mic().await;
+            send_ack(out_tx, reply_to, res)
         }
         ServerMessage::DialogClaimed { dialog_id } => {
             runtime

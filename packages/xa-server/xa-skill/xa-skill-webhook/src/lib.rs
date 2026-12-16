@@ -652,6 +652,7 @@ impl SkillHandler for WebhookSkill {
             return Ok(VoiceInvokeResponse {
                 handled: false,
                 reply: None,
+                ..Default::default()
             });
         };
 
@@ -694,6 +695,7 @@ impl SkillHandler for WebhookSkill {
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: Some("外部服务调用失败".to_string()),
+                ..Default::default()
             });
         }
 
@@ -710,6 +712,7 @@ impl SkillHandler for WebhookSkill {
             return Ok(VoiceInvokeResponse {
                 handled: true,
                 reply: fallback,
+                ..Default::default()
             });
         }
 
@@ -761,6 +764,7 @@ impl SkillHandler for WebhookSkill {
                         return Ok(VoiceInvokeResponse {
                             handled: true,
                             reply: Some("代理音频流地址未配置".to_string()),
+                            ..Default::default()
                         });
                     }
                 };
@@ -791,11 +795,13 @@ impl SkillHandler for WebhookSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: Some("音频流播放失败".to_string()),
+                        ..Default::default()
                     });
                 }
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: None,
+                    ..Default::default()
                 })
             }
             ResponseKind::Json => {
@@ -804,6 +810,7 @@ impl SkillHandler for WebhookSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: fallback,
+                        ..Default::default()
                     });
                 }
                 match serde_json::from_str::<WebhookResponse>(&body) {
@@ -813,12 +820,14 @@ impl SkillHandler for WebhookSkill {
                             return Ok(VoiceInvokeResponse {
                                 handled: true,
                                 reply: fallback,
+                                ..Default::default()
                             });
                         }
                         let reply = self.execute_actions(ctx, &req, &rule.id, actions).await;
                         Ok(VoiceInvokeResponse {
                             handled: true,
                             reply,
+                            ..Default::default()
                         })
                     }
                     Err(err) => {
@@ -831,6 +840,7 @@ impl SkillHandler for WebhookSkill {
                         Ok(VoiceInvokeResponse {
                             handled: true,
                             reply: Some("外部服务返回格式不符合 Webhook 协议".to_string()),
+                            ..Default::default()
                         })
                     }
                 }
@@ -846,6 +856,7 @@ impl SkillHandler for WebhookSkill {
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply,
+                    ..Default::default()
                 })
             }
             ResponseKind::Other => {
@@ -854,6 +865,7 @@ impl SkillHandler for WebhookSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: fallback,
+                        ..Default::default()
                     });
                 }
                 // If upstream omitted Content-Type but returned valid v2 JSON, accept it cleanly.
@@ -863,11 +875,13 @@ impl SkillHandler for WebhookSkill {
                     return Ok(VoiceInvokeResponse {
                         handled: true,
                         reply: reply.or(fallback),
+                        ..Default::default()
                     });
                 }
                 Ok(VoiceInvokeResponse {
                     handled: true,
                     reply: fallback,
+                    ..Default::default()
                 })
             }
         }

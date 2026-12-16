@@ -343,6 +343,7 @@ impl SpeakerDriver for EnhancedDriver {
                     meta: cmd.meta,
                     url: cmd.url,
                     interrupt_first: cmd.interrupt_first,
+                    seek_ms: cmd.seek_ms,
                 },
                 DEFAULT_ACK_TIMEOUT,
             )
@@ -424,6 +425,18 @@ impl SpeakerDriver for EnhancedDriver {
                 ServerMessage::DialogFinished { dialog_id, handled },
                 DEFAULT_ACK_TIMEOUT,
             )
+            .await
+    }
+
+    async fn set_voice_capture(&self, active: bool) -> DriverResult<()> {
+        self.shared
+            .send_command_wait_ack(ServerMessage::SetVoiceCapture { active }, DEFAULT_ACK_TIMEOUT)
+            .await
+    }
+
+    async fn reopen_mic(&self) -> DriverResult<()> {
+        self.shared
+            .send_command_wait_ack(ServerMessage::ReopenMic, DEFAULT_ACK_TIMEOUT)
             .await
     }
 
@@ -775,7 +788,12 @@ fn handle_agent_text(
                 target_skill,
             });
         }
-        AgentMessage::PlaybackState { status, event } => {
+        AgentMessage::PlaybackState {
+            status,
+            event,
+            position_ms,
+            duration_ms,
+        } => {
             {
                 let mut guard = shared
                     .playback_status
@@ -787,6 +805,28 @@ fn handle_agent_text(
                 device_id: shared.device_id.clone(),
                 status,
                 event,
+                position_ms,
+                duration_ms,
+            });
+        }
+        AgentMessage::DialogEvent {
+            dialog_id,
+            phase,
+            is_factory,
+            estimated_tts_ms,
+        } => {
+            let _ = shared.event_tx.send(DriverEvent::DialogEvent {
+                device_id: shared.device_id.clone(),
+                dialog_id,
+                phase,
+                is_factory,
+                estimated_tts_ms,
+            });
+        }
+        AgentMessage::FactoryMediaStarted { dialog_id } => {
+            let _ = shared.event_tx.send(DriverEvent::FactoryMediaStarted {
+                device_id: shared.device_id.clone(),
+                dialog_id,
             });
         }
         AgentMessage::PreemptEvent {

@@ -138,6 +138,7 @@ impl VoiceInput for XiaomiLogPollInput {
                     self.suppressor.release(dialog_id).await;
                 }
             }
+            DialogSignal::VoiceCapture { .. } => {}
         }
     }
 }
@@ -199,8 +200,14 @@ impl VoiceInput for XiaomiAivsHookInput {
     }
 
     async fn on_dialog_signal(&self, signal: DialogSignal<'_>) {
-        if let DialogSignal::TriggersUpdated { keywords, regex } = signal {
-            self.bridge.sync_triggers(keywords, regex);
+        match signal {
+            DialogSignal::TriggersUpdated { keywords, regex } => {
+                self.bridge.sync_triggers(keywords, regex);
+            }
+            DialogSignal::VoiceCapture { active } => {
+                self.bridge.set_voice_capture(active);
+            }
+            _ => {}
         }
     }
 }
@@ -684,6 +691,58 @@ impl SpeakerPlatform for XiaomiPlatform {
                 {
                     let _ = self.executor.play().await;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    async fn reopen_mic(&self) -> Result<()> {
+        if std::path::Path::new("/tmp/mipns/mute").exists() {
+            tracing::debug!("skipping reopen_mic because speaker mic is muted");
+            return Ok(());
+        }
+        // Play the official Xiaomi multi-turn mic-open chime before opening the mic.
+        let chime_path = [
+            "/usr/share/common_sound/multirounds_tone.opus",
+            "/usr/share/common_sound/wakeup.opus",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
+        if let Some(path) = chime_path {
+            let payload = serde_json::json!({ "play": path }).to_string();
+            let _ = run_ubus_quiet(&["call", "qplayer", "play", &payload]).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let mut cmd = tokio::process::Command::new("ubus");
+        cmd.args([
+            "-t",
+            "2",
+            "call",
+            "pnshelper",
+            "event_notify",
+            r#"{"src":1,"event":0}"#,
+        ]);
+        match tokio::time::timeout(Duration::from_secs(3), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if out.status.success()
+                    && (stdout.contains("\"code\": 0") || stdout.contains("\"code\":0"))
+                {
+                    let _ = run_ubus_quiet(&["call", "led", "show", r#"{"L":1}"#]).await;
+                    tracing::info!("reopened speaker microphone for multi-turn follow-up");
+                } else {
+                    tracing::warn!(
+                        status = ?out.status.code(),
+                        stdout = %stdout.trim(),
+                        "pnshelper event_notify mic_open did not return code 0"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to execute ubus pnshelper mic_open");
+            }
+            Err(_) => {
+                tracing::warn!("timed out waiting for ubus pnshelper mic_open");
             }
         }
         Ok(())
