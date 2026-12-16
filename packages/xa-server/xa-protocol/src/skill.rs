@@ -23,6 +23,11 @@ pub struct SkillManifest {
     #[serde(default)]
     pub icon: Option<String>,
     pub entrypoint: String,
+    /// Optional one-time setup command executed inside the skill directory before
+    /// starting `entrypoint` (e.g. `"uv sync --frozen"`). Re-run only when `version`
+    /// or `setup` changes; skipped on subsequent restarts.
+    #[serde(default)]
+    pub setup: Option<String>,
     #[serde(default)]
     pub ui_dir: Option<String>,
     #[serde(default)]

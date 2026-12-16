@@ -351,7 +351,7 @@
           </div>
           <button type="button" class="theme-btn" id="themeToggle">切换主题</button>
         </div>
-        <p>基于微内核 HTTP 回调协议，支持使用 Rust / Go / C / C++ 等语言编译为独立单文件二进制（零运行时依赖），无需在服务端或 Docker 镜像中打包额外运行时。</p>
+        <p>基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用镜像内置的 Python 3 + <code>uv</code> 编写脚本技能。</p>
       </header>
 
       <section id="webhook-first">
@@ -401,7 +401,7 @@
           <button type="button" class="copy-btn" id="copyPromptBtn">复制 Prompt</button>
         </div>
         <p>可以直接将下方提示词发给 AI 编程助手，按规范生成代码、根据服务端平台自动编译并一键部署：</p>
-        <pre><code id="aiPromptCode">请使用 Rust（或 Go / C）开发一个 xa-buddy 自定义技能，目录名为 gua-skill：
+        <pre><code id="aiPromptCode">请使用 Rust（或 Go / Python）开发一个 xa-buddy 自定义技能，目录名为 gua-skill：
 1. 开发规范请严格参考：https://lanx-x.github.io/xa-buddy/skill-dev-guide.html
 2. 触发关键词：["这瓜保熟吗"]，优先级 50, 语音命中后回复："我开水果摊的，能卖给你生瓜蛋子"
 3. 编写脚本和makefile, 调用服务器接口(未指定则使用localhost)完成构建、打包和部署</code></pre>
@@ -429,6 +429,7 @@ name = "买瓜技能"                       # 界面展示名称
 version = "0.1.0"                     # 语义化版本号
 description = "测试自定义语音回复技能"
 icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
+# setup = "uv sync --frozen"          # 可选：首次安装或版本升级时在技能目录异步执行的初始化命令（最长 300s）
 entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路径
 # ui_dir = "ui"                       # 可选：独立管理面板静态目录
 
@@ -799,13 +800,13 @@ async fn on_media_event(ctx: &amp;SkillContext, req: MediaEventRequest) -&gt; Re
       </section>
 
       <section id="examples">
-        <h2>6. 最小可运行示例 <span class="badge">单文件独立二进制</span></h2>
-        <p>任何可编译为独立原生二进制并支持 HTTP 的语言（Rust / Go / C / C++ 等）均可开发自定义技能，以下提供 Rust、Go 与 C 的最小可运行示例：</p>
+        <h2>6. 最小可运行示例 <span class="badge">Rust / Go / Python</span></h2>
+        <p>任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用官方镜像内置的 <strong>Python 3 + <code>uv</code></strong> 编写跨平台脚本技能。以下提供 Rust、Go 与 Python 的最小可运行示例：</p>
 
         <div class="lang-tabs" role="tablist" aria-label="示例语言切换">
           <button type="button" class="lang-tab" role="tab" id="tab-rust" aria-controls="panel-rust" aria-selected="true" data-lang="rust">Rust</button>
           <button type="button" class="lang-tab" role="tab" id="tab-go" aria-controls="panel-go" aria-selected="false" data-lang="go">Go</button>
-          <button type="button" class="lang-tab" role="tab" id="tab-c" aria-controls="panel-c" aria-selected="false" data-lang="c">C</button>
+          <button type="button" class="lang-tab" role="tab" id="tab-python" aria-controls="panel-python" aria-selected="false" data-lang="python">Python</button>
         </div>
 
         <div class="lang-panel" id="panel-rust" role="tabpanel" aria-labelledby="tab-rust">
@@ -908,69 +909,68 @@ CGO_ENABLED=0 go build -o gua-skill/bin/gua-skill main.go
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.go</code></pre>
         </div>
 
-        <div class="lang-panel" id="panel-c" role="tabpanel" aria-labelledby="tab-c" hidden>
-          <p>仅依赖 POSIX Socket 标准库，零外部依赖，极小二进制体积：</p>
-          <h3>main.c</h3>
-          <pre><code class="lang-c">#include &lt;arpa/inet.h&gt;
-#include &lt;netinet/in.h&gt;
-#include &lt;stdio.h&gt;
-#include &lt;stdlib.h&gt;
-#include &lt;string.h&gt;
-#include &lt;sys/socket.h&gt;
-#include &lt;unistd.h&gt;
+        <div class="lang-panel" id="panel-python" role="tabpanel" aria-labelledby="tab-python" hidden>
+          <p>官方 Docker 镜像已内置 <code>python3</code> 与 <code>uv</code>（缓存持久化于 <code>/app/data/.cache/uv</code>）。纯标准库脚本零依赖直接运行，需要第三方库时可通过 <code>uv run --script</code> 自动解析内联依赖（PEP 723）：</p>
+          <h3>bin/gua-skill（纯标准库，需 <code>chmod +x</code>）</h3>
+          <pre><code class="lang-python">#!/usr/bin/env python3
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-static void send_json(int fd, int status, const char *body) {
-    char resp[1024];
-    int n = snprintf(resp, sizeof(resp),
-        "HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        status, strlen(body), body);
-    write(fd, resp, (size_t)n);
-}
+ADDR = os.environ["XA_SKILL_LISTEN_ADDR"]
+AUTH = f"Bearer {os.environ.get('XA_SKILL_SECRET', '')}"
 
-int main(void) {
-    const char *addr = getenv("XA_SKILL_LISTEN_ADDR");
-    const char *secret = getenv("XA_SKILL_SECRET");
-    const char *colon = addr ? strrchr(addr, ':') : NULL;
-    if (!colon) return 1;
 
-    char auth[256];
-    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", secret ? secret : "");
+class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, payload: dict) -&gt; None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    int on = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &amp;on, sizeof(on));
+    def do_GET(self) -&gt; None:
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok"})
+        else:
+            self._send_json(404, {"error": "not found"})
 
-    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(colon + 1)) };
-    sa.sin_addr.s_addr = inet_addr("127.0.0.1");
-    if (bind(srv, (struct sockaddr *)&amp;sa, sizeof(sa)) &lt; 0 || listen(srv, 16) &lt; 0) return 1;
+    def do_POST(self) -&gt; None:
+        if self.path != "/invoke/voice":
+            self._send_json(404, {"error": "not found"})
+            return
+        if self.headers.get("Authorization") != AUTH:
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(length) or b"{}")
+        print(f"[gua-skill] device={req.get('device_id')} text={req.get('text')}", flush=True)
+        self._send_json(200, {
+            "handled": True,
+            "reply": "我开水果摊的，能卖给你生瓜蛋子",
+        })
 
-    for (;;) {
-        int cli = accept(srv, NULL, NULL);
-        if (cli &lt; 0) continue;
-        char buf[4096] = {0};
-        read(cli, buf, sizeof(buf) - 1);
 
-        if (strncmp(buf, "GET /health", 11) == 0) {
-            send_json(cli, 200, "{\"status\":\"ok\"}");
-        } else if (strncmp(buf, "POST /invoke/voice", 18) == 0) {
-            if (!strstr(buf, auth)) {
-                send_json(cli, 401, "{\"error\":\"unauthorized\"}");
-            } else {
-                send_json(cli, 200, "{\"handled\":true,\"reply\":\"我开水果摊的，能卖给你生瓜蛋子\"}");
-            }
-        } else {
-            send_json(cli, 404, "{\"error\":\"not found\"}");
-        }
-        close(cli);
-    }
-}</code></pre>
+if __name__ == "__main__":
+    host, port = ADDR.rsplit(":", 1)
+    ThreadingHTTPServer((host, int(port)), Handler).serve_forever()</code></pre>
 
-          <h3>编译为独立二进制</h3>
-          <pre><code class="lang-bash"># 本机编译
-cc -O2 -Wall -o gua-skill/bin/gua-skill main.c
+          <h3>使用 <code>setup</code> + <code>uv sync</code> 管理第三方依赖（推荐）</h3>
+          <p>若技能需要第三方包（如 <code>httpx</code>、<code>fastapi</code> 等），在 <code>skill.toml</code> 中声明可选的 <code>setup</code> 命令。底座会在首次启用或版本升级时异步执行 <code>setup</code>（最长 300 秒，期间控制台显示「安装依赖中...」且可实时查看日志），安装成功后写入标记文件并立即以正常 6 秒健康探测启动 <code>entrypoint</code>；后续重启自动跳过 <code>setup</code> 实现秒启。</p>
+          <pre><code class="lang-toml"># skill.toml
+id = "gua-skill"
+name = "买瓜技能"
+version = "0.1.0"
+setup = "uv sync --frozen"
+entrypoint = "bin/start.sh"</code></pre>
+          <pre><code class="lang-bash">#!/bin/sh
+# bin/start.sh（需 chmod +x）
+exec .venv/bin/python main.py</code></pre>
 
-# 面向 Alpine Docker 容器静态编译（Linux musl）
-gcc -O2 -static -o gua-skill/bin/gua-skill main.c</code></pre>
+          <h3>赋予可执行权限并打包（跨平台通用）</h3>
+          <pre><code class="lang-bash">chmod +x gua-skill/bin/gua-skill
+cd gua-skill &amp;&amp; zip -r ../gua-skill.zip .</code></pre>
         </div>
       </section>
 
@@ -992,7 +992,7 @@ XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
   -v ./my-skills:/app/data/custom-skills \
   ghcr.io/lanx-x/xa-buddy:latest</code></pre>
         <div class="tip">
-          <strong>注意（Alpine 镜像需编译为 musl 二进制）</strong>：官方 Docker 镜像基于 <code>Alpine Linux</code>（不含 <code>glibc</code>），在容器中运行自定义技能（无论是目录挂载还是 <code>.zip</code> 上传）均需编译为 <strong>Linux musl 静态二进制</strong>（如 Rust 使用 <code>x86_64-unknown-linux-musl</code> / <code>aarch64-unknown-linux-musl</code>，Go 使用 <code>CGO_ENABLED=0 GOOS=linux</code>，C/C++ 使用 musl 工具链 <code>-static</code>），否则会因缺少动态链接库无法启动。
+          <strong>注意（Alpine 运行环境说明）</strong>：官方 Docker 镜像基于 <code>Alpine Linux</code>（不含 <code>glibc</code>，已内置 <code>python3</code> 与 <code>uv</code>）。原生二进制技能需编译为 <strong>Linux musl 静态二进制</strong>（如 Rust 使用 <code>x86_64-unknown-linux-musl</code> / <code>aarch64-unknown-linux-musl</code>，Go 使用 <code>CGO_ENABLED=0 GOOS=linux</code>）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
         </div>
 
         <h3>方式 C：打包 .zip 上传热安装</h3>
@@ -1354,12 +1354,11 @@ python3 scripts/build_index.py --check --out dist/index.json</code></pre>
               ['ty',  /\b(?:string|bool|int|error|voiceReq)\b/],
               ['num', /\b\d+\b/]
             ],
-            c: [
-              ['cmt', /\/\/[^\n]*|\/\*[\s\S]*?\*\//],
-              ['pre', /#[a-z]+(?:[ \t]+<[^>]+>)?/],
-              ['str', /"(?:\\.|[^"\\])*"/],
-              ['kw',  /\b(?:static|void|const|char|int|struct|if|else|for|return|continue|sizeof)\b/],
-              ['ty',  /\b(?:size_t|uint16_t|sockaddr_in|sockaddr|NULL)\b/],
+            python: [
+              ['cmt', /#[^\n]*/],
+              ['str', /f?"(?:\\.|[^"\\])*"|f?'(?:\\.|[^'\\])*'/],
+              ['kw',  /\b(?:import|from|class|def|if|elif|else|return|for|in|as|with|True|False|None|and|or|not)\b/],
+              ['ty',  /\b(?:int|str|dict|list|bool|BaseHTTPRequestHandler|ThreadingHTTPServer)\b/],
               ['num', /\b\d+\b/]
             ],
             toml: [
@@ -1379,7 +1378,7 @@ python3 scripts/build_index.py --check --out dist/index.json</code></pre>
             bash: [
               ['cmt', /#[^\n]*/],
               ['str', /"(?:\\.|[^"\\])*"|'[^']*'/],
-              ['kw',  /\b(?:cargo|rustup|go|cc|gcc|docker|cd|cp|zip|curl|xa-server)\b/]
+              ['kw',  /\b(?:cargo|rustup|go|python3|uv|chmod|docker|cd|cp|zip|curl|xa-server)\b/]
             ],
             html: [
               ['cmt', /<!--[\s\S]*?-->|\/\/[^\n]*/],

@@ -83,11 +83,11 @@ make build
 
 内置了 webhook 技能，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
-服务端与 Docker 镜像不打包额外脚本运行时，自定义技能需使用 Rust / Go / C / C++ 等语言编译为独立单文件二进制（零运行时依赖）：
+自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用官方镜像内置的 **Python 3 + `uv`** 编写脚本技能：
 
-- 官方 Docker 镜像基于 Alpine Linux（不含 `glibc`），在容器内运行的自定义技能需编译为 Linux musl 静态二进制。
+- 官方 Docker 镜像基于 Alpine Linux（不含 `glibc`，已内置 `python3` 与 `uv`）：原生二进制技能需编译为 Linux musl 静态二进制，Python 脚本技能可直接运行（支持 `uv run --script` 自动管理依赖）。
 - 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
-- 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / C 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)。
+- 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / Python 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide.html)。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
 
 ---

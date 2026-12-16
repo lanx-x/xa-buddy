@@ -8,10 +8,7 @@ members = [
     "packages/xa-server/xa-skill-sdk",
     "packages/xa-server/xa-skill/xa-skill-echo",
     "packages/xa-server/xa-skill/xa-skill-webhook",
-    "packages/xa-server/xa-skill/xa-skill-music",
-    "packages/xa-server/xa-skill/xa-skill-radio",
     "packages/xa-server/xa-skill/xa-skill-schedule",
-    "packages/xa-server/xa-skill/xa-skill-llm",
     "packages/xa-server/xa-skill/xa-skills-builtin",
 ]
 

@@ -2166,16 +2166,20 @@ export default function App() {
                                             <span
                                               className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${s.status === 'running'
                                                 ? 'bg-emerald-100 text-emerald-700'
-                                                : s.status === 'error'
-                                                  ? 'bg-rose-100 text-rose-700'
-                                                  : 'bg-slate-100 text-slate-500'
+                                                : s.status === 'installing'
+                                                  ? 'bg-amber-100 text-amber-700'
+                                                  : s.status === 'error'
+                                                    ? 'bg-rose-100 text-rose-700'
+                                                    : 'bg-slate-100 text-slate-500'
                                                 }`}
                                             >
                                               {s.status === 'running'
                                                 ? '运行中'
-                                                : s.status === 'error'
-                                                  ? '异常'
-                                                  : '启动中'}
+                                                : s.status === 'installing'
+                                                  ? '安装依赖中...'
+                                                  : s.status === 'error'
+                                                    ? '异常'
+                                                    : '启动中'}
                                             </span>
                                             {s.source === 'custom' && (
                                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-medium">

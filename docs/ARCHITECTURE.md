@@ -16,7 +16,7 @@
 xa-buddy/
 ├── Cargo.toml                  # Rust Workspace 根配置
 ├── Makefile                    # 常用开发 / 构建 / 测试 / Docker 快捷命令
-├── Dockerfile                  # 多阶段构建（最小运行镜像，不打包脚本运行时）
+├── Dockerfile                  # 多阶段构建（Alpine 最小运行镜像，内置 python3 + uv）
 ├── docker-compose.yml          # 本地源码构建编排（xa-server + 可选 xa-voice）
 ├── deploy/
 │   └── docker-compose.yml      # GHCR 预构建镜像编排（免 clone 直接 wget 部署）

@@ -26,6 +26,7 @@ use crate::store::{PersistentStore, SkillSourceRecord, SkillsStateRecord};
 
 const MAX_CONSECUTIVE_HEALTH_FAILURES: u32 = 3;
 const MAX_SKILL_LOG_LINES: usize = 500;
+const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Regex matching universal quiet/stop voice commands handled directly by `xa-server` core.
 pub const GLOBAL_QUIET_REGEX: &str =
@@ -47,6 +48,7 @@ pub fn is_global_quiet_command(text: &str) -> bool {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillRunStatus {
+    Installing,
     Running,
     Stopped,
     Error,
@@ -208,6 +210,7 @@ struct ManagedSkill {
     status: SkillRunStatus,
     last_error: Option<String>,
     running: Option<RunningSkill>,
+    setup_cancel: Option<watch::Sender<bool>>,
 }
 
 pub struct SkillManager {
@@ -465,10 +468,19 @@ impl SkillManager {
             let mut tombstones = self.uninstalled.write().await;
             tombstones.remove(&skill_id);
         }
-        // If this skill was already running, stop it so scan_and_start_locked relaunches the new version
+        // Invalidate previous setup stamp so re-uploaded packages re-run `setup` cleanly.
+        let _ = std::fs::remove_file(self.store.skill_data_dir(&skill_id).join(".setup_stamp"));
+        // If this skill was already running or installing, stop it so scan_and_start_locked relaunches the new version
         let prev_running = {
             let mut map = self.skills.write().await;
-            map.get_mut(&skill_id).and_then(|s| s.running.take())
+            if let Some(s) = map.get_mut(&skill_id) {
+                if let Some(cancel) = s.setup_cancel.take() {
+                    let _ = cancel.send(true);
+                }
+                s.running.take()
+            } else {
+                None
+            }
         };
         if let Some(old) = prev_running {
             stop_child_gracefully(&skill_id, old).await;
@@ -656,6 +668,7 @@ impl SkillManager {
                             status: SkillRunStatus::Stopped,
                             last_error: None,
                             running: None,
+                            setup_cancel: None,
                         },
                     );
                     if enabled {
@@ -692,14 +705,17 @@ impl SkillManager {
         }
         self.persist_state().await?;
 
-        let already_running = {
+        let already_active = {
             let map = self.skills.read().await;
             map.get(skill_id)
-                .map(|s| s.running.is_some() && s.status == SkillRunStatus::Running)
+                .map(|s| {
+                    (s.running.is_some() && s.status == SkillRunStatus::Running)
+                        || s.status == SkillRunStatus::Installing
+                })
                 .unwrap_or(false)
         };
 
-        if !already_running {
+        if !already_active {
             self.start_skill_process_locked(skill_id).await?;
         }
 
@@ -719,6 +735,9 @@ impl SkillManager {
             skill.enabled = false;
             skill.status = SkillRunStatus::Stopped;
             skill.last_error = None;
+            if let Some(cancel) = skill.setup_cancel.take() {
+                let _ = cancel.send(true);
+            }
             skill.running.take()
         };
 
@@ -751,6 +770,9 @@ impl SkillManager {
             skill.enabled = true;
             skill.status = SkillRunStatus::Stopped;
             skill.last_error = None;
+            if let Some(cancel) = skill.setup_cancel.take() {
+                let _ = cancel.send(true);
+            }
             (skill.running.take(), skill.dir.clone())
         };
         if let Some(proc_handle) = running {
@@ -803,6 +825,9 @@ impl SkillManager {
         let Some(mut skill) = removed else {
             return Ok(false);
         };
+        if let Some(cancel) = skill.setup_cancel.take() {
+            let _ = cancel.send(true);
+        }
         if let Some(proc_handle) = skill.running.take() {
             stop_child_gracefully(skill_id, proc_handle).await;
         }
@@ -1747,6 +1772,9 @@ impl SkillManager {
             let mut map = self.skills.write().await;
             let mut out = Vec::new();
             for (id, skill) in map.iter_mut() {
+                if let Some(cancel) = skill.setup_cancel.take() {
+                    let _ = cancel.send(true);
+                }
                 if let Some(r) = skill.running.take() {
                     skill.status = SkillRunStatus::Stopped;
                     out.push((id.clone(), r));
@@ -1761,7 +1789,7 @@ impl SkillManager {
     }
 
     async fn start_skill_process_locked(self: &Arc<Self>, skill_id: &str) -> Result<()> {
-        let (skill_dir, entrypoint) = {
+        let (skill_dir, entrypoint, setup_cmd, version) = {
             let map = self.skills.read().await;
             let Some(skill) = map.get(skill_id) else {
                 bail!("skill `{skill_id}` not found");
@@ -1769,16 +1797,89 @@ impl SkillManager {
             if !skill.enabled {
                 return Ok(());
             }
-            (skill.dir.clone(), skill.manifest.entrypoint.clone())
+            (
+                skill.dir.clone(),
+                skill.manifest.entrypoint.clone(),
+                skill
+                    .manifest
+                    .setup
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                skill.manifest.version.clone(),
+            )
         };
 
+        let data_dir = self.store.skill_data_dir(skill_id);
+        let config_path = self.store.skill_config_path(skill_id);
+        std::fs::create_dir_all(&data_dir)?;
+
+        // If the manifest declares a one-time `setup` command (e.g. `uv sync`) and it has not
+        // yet completed for this `(version, setup)` fingerprint, run it asynchronously in the
+        // background (`Installing` state, 300s timeout) and start `entrypoint` once it exits 0.
+        if let Some(cmd) = setup_cmd {
+            let stamp = compute_setup_stamp(&version, &cmd);
+            let stamp_path = data_dir.join(".setup_stamp");
+            let already_done = std::fs::read_to_string(&stamp_path)
+                .map(|s| s.trim() == stamp)
+                .unwrap_or(false);
+            if !already_done {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                {
+                    let mut map = self.skills.write().await;
+                    if let Some(skill) = map.get_mut(skill_id) {
+                        if let Some(prev) = skill.setup_cancel.replace(cancel_tx) {
+                            let _ = prev.send(true);
+                        }
+                        skill.status = SkillRunStatus::Installing;
+                        skill.last_error = None;
+                    }
+                }
+                let _ = self.sse_tx.send(SseEvent::SkillStatus {
+                    skill_id: skill_id.to_string(),
+                    status: "installing".to_string(),
+                    error: None,
+                });
+                info!(%skill_id, setup = %cmd, "starting async skill setup");
+                self.append_log(skill_id, "system", format!("running setup: {cmd}"));
+
+                let mgr = Arc::clone(self);
+                let id_owned = skill_id.to_string();
+                tokio::spawn(async move {
+                    run_skill_setup_then_start(
+                        mgr,
+                        id_owned,
+                        skill_dir,
+                        data_dir,
+                        config_path,
+                        cmd,
+                        stamp,
+                        stamp_path,
+                        cancel_rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+        }
+
+        self.spawn_skill_entrypoint_locked(skill_id, skill_dir, entrypoint, data_dir, config_path)
+            .await
+    }
+
+    async fn spawn_skill_entrypoint_locked(
+        self: &Arc<Self>,
+        skill_id: &str,
+        skill_dir: PathBuf,
+        entrypoint: String,
+        data_dir: PathBuf,
+        config_path: PathBuf,
+    ) -> Result<()> {
         let bin_path = resolve_entrypoint(&skill_dir, &entrypoint)?;
         let port = allocate_loopback_port()?;
         let listen_addr = format!("127.0.0.1:{port}");
         let secret = Uuid::new_v4().to_string();
-        let data_dir = self.store.skill_data_dir(skill_id);
-        let config_path = self.store.skill_config_path(skill_id);
-        std::fs::create_dir_all(&data_dir)?;
 
         info!(
             %skill_id,
@@ -1793,6 +1894,7 @@ impl SkillManager {
         );
 
         let mut child = Command::new(&bin_path)
+            .current_dir(&skill_dir)
             .env(env_vars::SKILL_ID, skill_id)
             .env(env_vars::SKILL_LISTEN_ADDR, &listen_addr)
             .env(env_vars::CORE_API_URL, &self.core_api_url)
@@ -1889,6 +1991,7 @@ impl SkillManager {
             if let Some(skill) = map.get_mut(skill_id) {
                 skill.status = SkillRunStatus::Error;
                 skill.last_error = Some(err_msg.clone());
+                skill.setup_cancel = None;
                 skill.running.take()
             } else {
                 None
@@ -2510,6 +2613,129 @@ fn guess_mime(path: &Path) -> &'static str {
     }
 }
 
+fn compute_setup_stamp(version: &str, setup_cmd: &str) -> String {
+    xa_protocol::sha256_hex(format!("{version}\n{setup_cmd}").as_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_skill_setup_then_start(
+    mgr: Arc<SkillManager>,
+    skill_id: String,
+    skill_dir: PathBuf,
+    data_dir: PathBuf,
+    config_path: PathBuf,
+    setup_cmd: String,
+    stamp: String,
+    stamp_path: PathBuf,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &setup_cmd]);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", &setup_cmd]);
+            c
+        }
+    };
+    cmd.current_dir(&skill_dir)
+        .env(env_vars::SKILL_ID, &skill_id)
+        .env(env_vars::DATA_DIR, &data_dir)
+        .env(env_vars::CONFIG_PATH, &config_path)
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            mgr.mark_error(&skill_id, format!("failed to spawn setup command: {err}"))
+                .await;
+            return;
+        }
+    };
+    if let Some(stdout) = child.stdout.take() {
+        spawn_log_pipe(mgr.logs.clone(), skill_id.clone(), "stdout", stdout);
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_log_pipe(mgr.logs.clone(), skill_id.clone(), "stderr", stderr);
+    }
+
+    let timeout_fut = tokio::time::sleep(SETUP_TIMEOUT);
+    tokio::pin!(timeout_fut);
+
+    let outcome: Result<(), Option<String>> = tokio::select! {
+        _ = cancel_rx.changed() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            mgr.append_log(&skill_id, "system", "setup cancelled".to_string());
+            Err(None)
+        }
+        _ = &mut timeout_fut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(Some(format!("setup timed out after {}s", SETUP_TIMEOUT.as_secs())))
+        }
+        res = child.wait() => {
+            match res {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(Some(format!("setup exited with {status}"))),
+                Err(err) => Err(Some(format!("setup wait failed: {err}"))),
+            }
+        }
+    };
+
+    match outcome {
+        Ok(()) => {
+            if let Err(err) = std::fs::write(&stamp_path, format!("{stamp}\n")) {
+                warn!(%skill_id, error = %err, "failed to write skill .setup_stamp");
+            }
+            info!(%skill_id, "skill setup completed successfully; launching entrypoint");
+            mgr.append_log(
+                &skill_id,
+                "system",
+                "setup completed successfully, starting skill...".to_string(),
+            );
+
+            let _guard = mgr.lifecycle_lock.lock().await;
+            let launch_info = {
+                let mut map = mgr.skills.write().await;
+                if let Some(skill) = map.get_mut(&skill_id) {
+                    skill.setup_cancel = None;
+                    if skill.enabled && skill.status == SkillRunStatus::Installing {
+                        Some((skill.dir.clone(), skill.manifest.entrypoint.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((dir, entrypoint)) = launch_info {
+                if let Err(err) = mgr
+                    .spawn_skill_entrypoint_locked(&skill_id, dir, entrypoint, data_dir, config_path)
+                    .await
+                {
+                    warn!(%skill_id, error = %err, "failed to start skill after setup");
+                }
+            }
+        }
+        Err(Some(err_msg)) => {
+            warn!(%skill_id, error = %err_msg, "skill setup failed");
+            mgr.mark_error(&skill_id, err_msg).await;
+        }
+        Err(None) => {
+            // Cancelled intentionally by disable / restart / shutdown
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2600,6 +2826,7 @@ mod tests {
                 description: String::new(),
                 icon: None,
                 entrypoint: "bin/xa-skill-radio".into(),
+                setup: None,
                 ui_dir: None,
                 triggers: SkillTriggers::default(),
                 crons: Vec::new(),
@@ -2623,6 +2850,7 @@ mod tests {
             status: SkillRunStatus::Running,
             last_error: None,
             running: None,
+            setup_cancel: None,
         };
 
         assert!(matches_voice_trigger(&skill, "打开电台"));

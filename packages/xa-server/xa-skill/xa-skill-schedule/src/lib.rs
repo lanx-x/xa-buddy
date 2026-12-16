@@ -411,7 +411,7 @@ impl SkillHandler for ScheduleSkill {
         let text = req.text.trim();
         let today = Local::now().date_naive();
 
-        if text.contains("明天") {
+        if text.contains("明天") || text.contains("明日") {
             let tomorrow = today + chrono::Duration::days(1);
             return Ok(VoiceInvokeResponse {
                 handled: true,

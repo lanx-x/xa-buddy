@@ -108,6 +108,7 @@ name = "自定义音乐库"
 version = "0.1.0"
 description = "本地曲库检索、HTTP Range 推流与自动连播"
 icon = "🎵"                   # 可选：支持 Emoji、包内相对图片路径（如 "icon.svg" / "icon.png"，自动挂载至 /skills/<id>/icon）或 http(s)/data URL
+setup = "uv sync --frozen"    # 可选：首次安装或版本变更时在技能目录内异步执行的初始化/装依赖命令（最长 300s，成功后写入标记跳过）
 entrypoint = "bin/skill"
 ui_dir = "ui"                 # 可选，存在时自动挂载至 /skills/music/ui/
 

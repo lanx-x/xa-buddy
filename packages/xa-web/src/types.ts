@@ -88,7 +88,7 @@ export interface SkillSummary {
   icon?: string | null
   source?: 'builtin' | 'custom' | string
   enabled: boolean
-  status: 'running' | 'stopped' | 'error'
+  status: 'installing' | 'running' | 'stopped' | 'error'
   error?: string | null
   ui_mount?: string | null
   api_mount: string

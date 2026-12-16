@@ -19,13 +19,10 @@ async fn main() -> Result<()> {
     let name = resolve_skill_name().unwrap_or_default();
     match name.as_str() {
         "echo" | "xa-skill-echo" => xa_skill_echo::run().await,
-        "llm" | "xa-skill-llm" => xa_skill_llm::run().await,
-        "music" | "xa-skill-music" => xa_skill_music::run().await,
-        "radio" | "xa-skill-radio" => xa_skill_radio::run().await,
         "schedule" | "xa-skill-schedule" => xa_skill_schedule::run().await,
         "webhook" | "xa-skill-webhook" => xa_skill_webhook::run().await,
         other => bail!(
-            "unknown built-in skill `{other}`; expected one of: echo, llm, music, radio, schedule, webhook (via XA_SKILL_ID or symlink argv[0])"
+            "unknown built-in skill `{other}`; expected one of: echo, schedule, webhook (via XA_SKILL_ID or symlink argv[0])"
         ),
     }
 }

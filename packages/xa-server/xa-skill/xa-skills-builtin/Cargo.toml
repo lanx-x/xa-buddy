@@ -9,8 +9,5 @@ authors.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 xa-skill-echo = { path = "../xa-skill-echo" }
-xa-skill-llm = { path = "../xa-skill-llm" }
-xa-skill-music = { path = "../xa-skill-music" }
-xa-skill-radio = { path = "../xa-skill-radio" }
 xa-skill-schedule = { path = "../xa-skill-schedule" }
 xa-skill-webhook = { path = "../xa-skill-webhook" }

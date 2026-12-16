@@ -45,8 +45,8 @@ RUN set -eux; \
     cp "/src/target/${RUST_TARGET}/release/xa-server" /out/xa-server; \
     cp "/src/target/${RUST_TARGET}/release/xa-skills-builtin" /out/xa-skills-builtin
 
-# Stage 5: Minimal Alpine runtime image (no Python/Node runtime bundled)
-FROM alpine:3.21 AS runtime
+# Stage 5: Official uv Alpine runtime image (bundled with Python 3.12 + uv for script skills)
+FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 
@@ -63,17 +63,11 @@ COPY --from=rust-builder /out/xa-skills-builtin /app/xa-skills-builtin
 # Copy built-in skill manifests and UI assets, symlinking entrypoints to /app/xa-skills-builtin
 COPY packages/xa-server/xa-skill/xa-skill-echo/skill.toml /app/skills/xa-skill-echo/skill.toml
 COPY packages/xa-server/xa-skill/xa-skill-echo/ui /app/skills/xa-skill-echo/ui
-COPY packages/xa-server/xa-skill/xa-skill-llm/skill.toml /app/skills/xa-skill-llm/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-llm/ui /app/skills/xa-skill-llm/ui
-COPY packages/xa-server/xa-skill/xa-skill-music/skill.toml /app/skills/xa-skill-music/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-music/ui /app/skills/xa-skill-music/ui
-COPY packages/xa-server/xa-skill/xa-skill-radio/skill.toml /app/skills/xa-skill-radio/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-radio/ui /app/skills/xa-skill-radio/ui
 COPY packages/xa-server/xa-skill/xa-skill-schedule/skill.toml /app/skills/xa-skill-schedule/skill.toml
 COPY packages/xa-server/xa-skill/xa-skill-schedule/ui /app/skills/xa-skill-schedule/ui
 COPY packages/xa-server/xa-skill/xa-skill-webhook/skill.toml /app/skills/xa-skill-webhook/skill.toml
 COPY packages/xa-server/xa-skill/xa-skill-webhook/ui /app/skills/xa-skill-webhook/ui
-RUN for sk in echo llm music radio schedule webhook; do \
+RUN for sk in echo schedule webhook; do \
       mkdir -p "/app/skills/xa-skill-${sk}/bin"; \
       ln -s /app/xa-skills-builtin "/app/skills/xa-skill-${sk}/bin/xa-skill-${sk}"; \
     done
@@ -81,6 +75,7 @@ RUN for sk in echo llm music radio schedule webhook; do \
 ENV XA_DATA_DIR=/app/data \
     XA_SKILLS_DIR=/app/skills \
     XA_CUSTOM_SKILLS_DIR=/app/data/custom-skills \
+    UV_CACHE_DIR=/app/data/.cache/uv \
     RUST_LOG=info
 
 EXPOSE 37890
