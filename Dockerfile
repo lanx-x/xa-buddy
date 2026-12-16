@@ -3,6 +3,7 @@ FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/packages/xa-web
 COPY packages/xa-web/package.json packages/xa-web/package-lock.json ./
 RUN npm ci
+COPY docs/SKILL_DEV_GUIDE.md /src/docs/SKILL_DEV_GUIDE.md
 COPY packages/xa-web/ ./
 RUN npm run build
 

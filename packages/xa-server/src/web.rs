@@ -32,6 +32,12 @@ pub async fn serve_spa(uri: Uri) -> Response {
         return asset_response(candidate, file.data.into_owned());
     }
 
+    // Clean directory URLs (e.g. `/skill-dev-guide` -> `skill-dev-guide/index.html`)
+    let dir_index = format!("{}/index.html", candidate.trim_end_matches('/'));
+    if let Some(file) = WebAssets::get(&dir_index) {
+        return asset_response(&dir_index, file.data.into_owned());
+    }
+
     // SPA client-side route fallback -> index.html
     if let Some(index) = WebAssets::get("index.html") {
         return asset_response("index.html", index.data.into_owned());

@@ -1468,7 +1468,7 @@ export default function App() {
           {/* Guide link & Theme Switcher at bottom of sidebar */}
           <div className="mt-auto pt-3 border-t border-slate-200/80 space-y-2.5">
             <a
-              href={`${import.meta.env.BASE_URL}skill-dev-guide.html`}
+              href={`${import.meta.env.BASE_URL}skill-dev-guide`}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center justify-between px-3 py-2 rounded-md text-xs font-semibold text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition"
@@ -3998,7 +3998,7 @@ export default function App() {
         {/* Add Custom Skill Modal (Single-page 3-section layout) */}
         {showAddSkillModal && (() => {
           const customDir = skillPathsMeta?.custom_skills_dir || 'data/custom-skills'
-          const localGuideUrl = `${import.meta.env.BASE_URL}skill-dev-guide.html`
+          const localGuideUrl = `${import.meta.env.BASE_URL}skill-dev-guide`
           const serverOrigin = window.location.origin
           const deployCurlSnippet = `# 1. 查询服务端运行平台与推荐编译目标（os / arch / libc / rust_target）
 curl -s ${serverOrigin}/api/v1/skills/deploy/info
