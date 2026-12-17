@@ -28,6 +28,8 @@ assert os.path.isfile('skill.toml')
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
+        if self.path.startswith('/audio/'):
+            assert self.headers['Authorization']=='Bearer '+os.environ['XA_SKILL_SECRET']
         self.send_response(200)
         self.send_header("Content-Type", "audio/mpeg")
         self.end_headers()
@@ -35,28 +37,43 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path=='/invoke/media':
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"actions":[]}')
+            return
         assert req['session_id']
+        if req['text']=='quiz deny':
+            call=urllib.request.Request(os.environ['XA_CORE_API_URL']+'/actions',
+                data=json.dumps(dict(device_id=req['device_id'],action=dict(type='speak',text='bad'))).encode(),
+                headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['XA_SKILL_SECRET'],
+                         'x-xa-panel':'spoofed'})
+            try: urllib.request.urlopen(call,timeout=3)
+            except urllib.error.HTTPError as exc: assert exc.code==403
+            else: raise AssertionError('forged panel accepted')
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"handled":true,"actions":[{"type":"play_audio","source":{"type":"file","path":"one.mp3"}},{"type":"pause"}]}')
+            return
         print('diagnostic on stderr',file=sys.stderr,flush=True)
         print(json.dumps(dict(level="WARN", event="fixture.notice",message="test notice",
              skill_id="wrong", fields={"authorization":"Bearer SECRET_VALUE","text":req["text"]})), flush=True)
         if req['text']=='quiz music':
-            body = dict(device_id=req['device_id'],dialog_id=req['dialog_id'],
-                        title='Test song',duration_sec=218,url='https://example.local/music.mp3')
-            call = urllib.request.Request(os.environ['XA_CORE_API_URL']+'/media/play',
-                data=json.dumps(body).encode(),headers={'Content-Type':'application/json',
-                'Authorization':'Bearer '+os.environ['XA_SKILL_SECRET']})
-            with urllib.request.urlopen(call,timeout=3) as response:
-                assert json.load(response)['accepted']
+            action=dict(type="play_media",title="Test song",duration_sec=218,
+                        source=dict(type="url",url="https://example.local/music.mp3",direct=True))
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"handled":true}')
+            self.wfile.write(json.dumps(dict(handled=True,actions=[action])).encode())
             return
         name = 'two' if req.get('in_session') else 'one'
         self.send_response(200)
         self.send_header('Content-Type','application/json')
         self.end_headers()
-        self.wfile.write(json.dumps(dict(handled=True, continue_session=name=='one',
-            reply_audio=dict(url=f'http://{addr}/{name}.mp3'))).encode())
+        action = dict(type='play_audio', source=dict(type='file', path='one.mp3')
+                      if name == 'one' else dict(type='stream', id=name))
+        if name == 'one':
+            action['expect_reply'] = {}
+        self.wfile.write(json.dumps(dict(handled=True, actions=[action])).encode())
 
 addr = os.environ['XA_SKILL_LISTEN_ADDR']
 host, port = addr.split(':')
@@ -134,7 +151,7 @@ async def exercise(base):
                        playback_id=play['playback_id'])
             url = play['url']
             assert url.startswith(base + '/audio/reply/'), url
-            assert await asyncio.to_thread(fetch, url) == f'/{turn}.mp3'.encode()
+            assert await asyncio.to_thread(fetch, url) == (b'/one.mp3' if turn=='one' else b'/audio/two')
             await send('playback_state', status='idle', event='finished', playback_id='stale')
             await expect(None, .35)
             await send('playback_state', status='idle', event='finished',
@@ -160,6 +177,7 @@ async def exercise(base):
 
         entries = await asyncio.to_thread(logs)
         assert len([e for e in entries if e['event']=='preempt.suppressed' and e['level']=='INFO']) == 2
+        assert [e['fields']['timeout_secs'] for e in entries if e['event']=='session.waiting'] == [10]
         summaries = [e for e in entries if e['event']=='preempt.summary']
         assert len(summaries)==2 and all(e['level']=='DEBUG' and e['fields']['total']==101 for e in summaries)
         assert any(e['fields'].get('authorization')=='Bearer SECRET_VALUE' for e in entries)
@@ -212,6 +230,9 @@ async def exercise(base):
         except HTTPError as exc:
             assert exc.code == 404
         assert any(e['event']=='dialog.cancelled' for e in logs('dialog_id=interrupted'))
+        await send('voice_command',dialog_id='denied',text='quiz deny')
+        await expect('dialog_finished')
+        assert any(e['event']=='dialog.error' and 'media_control' in str(e) for e in logs('dialog_id=denied'))
         await send('voice_command', dialog_id='music', text='quiz music')
         track = await expect('play_url')
         await expect('dialog_finished')
@@ -220,7 +241,7 @@ async def exercise(base):
         rows = media_rows()
         assert [e['event'] for e in rows if e['event'].startswith('media.')] == ['media.requested','media.ack'], rows
         response = next(e['fields']['response'] for e in rows if e['event']=='skill.responded')
-        assert response['handled'] and not response.get('reply') and not response.get('actions')
+        assert response['handled'] and response['actions'][0]['type']=='play_media'
         await send('playback_state', status='idle', event='finished', playback_id=track['playback_id'])
         await expect(None,.2)
         warning = next(e for e in media_rows() if e['event']=='media.early_finish')
@@ -257,6 +278,7 @@ entrypoint="bin/dev-test"
         (quiz / 'bin').mkdir(parents=True)
         (quiz / 'skill.toml').write_text('''id="quiz"
 name="Quiz"
+permissions=["play_media","panel","media_control"]
 version="0.1.0"
 setup='test -d "$XA_DATA_DIR" && test "$XA_CONFIG_PATH" = "$XA_DATA_DIR/config.json" && test -f skill.toml'
 entrypoint="bin/quiz"
@@ -264,6 +286,7 @@ entrypoint="bin/quiz"
 priority=90
 keywords=["quiz"]
 ''')
+        (quiz/'one.mp3').write_bytes(b'/one.mp3')
         script = quiz / 'bin/quiz'
         script.write_text(SKILL.replace("/usr/bin/env python3", sys.executable))
         script.chmod(0o755)
@@ -271,7 +294,7 @@ keywords=["quiz"]
             sock.bind(('127.0.0.1', 0))
             addr = '127.0.0.1:%d' % sock.getsockname()[1]
         base = 'http://' + addr
-        env = dict(NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
+        env = dict(XA_SKILL_GRANTS='{"quiz":["play_media","panel"]}',NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
         server = subprocess.Popen([ROOT / 'target/debug/xa-server', '--bind', addr,
                                    '--data-dir', 'data', '--skills-dir', 'skills'], cwd=tmp, env=env)
         try:

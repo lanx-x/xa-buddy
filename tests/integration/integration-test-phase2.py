@@ -283,6 +283,11 @@ async def main():
         assert st == 200
         wake_url = f"{base}/skills/wol/api/wake/desktop"
         st, res = await ahttp_json("POST", wake_url, {"via_device_id": agent_state.device_id})
+        assert st == 502 and "dnd_active" in res["error"] and not agent_state.datagrams
+        st, _ = await ahttp_json("PUT", f"{base}/api/v1/system/dnd",
+            {"enabled":False, "start_time":"00:00","end_time":"00:00","resume_music_after_interrupt":True})
+        assert st == 200
+        st, res = await ahttp_json("POST", wake_url, {"via_device_id": agent_state.device_id})
         assert st == 200, (st, res)
         assert agent_state.datagrams == [{
             "address": "192.168.1.255", "port": wol_listen_port, "payload": list(expected_pkt)

@@ -120,24 +120,32 @@
 2) 返回标准 JSON 动作协议（Content-Type: application/json）
    // 单动作：
    { "type": "speak", "text": "当前室内温度 24 度" }
-   { "type": "audio", "url": "https://example.com/clip.mp3", "headers": { "Authorization": "Bearer xxx" } }
+   { "type": "play_audio", "source": { "type": "url", "url": "https://example.local/clip.mp3" } }
+   { "type": "play_media", "title": "电台", "source": { "type": "url", "url": "https://example.local/live" } }
+   { "type": "send_udp", "via": "server", "packet": { "address": "192.168.1.10", "port": 9000, "payload": [1, 2] } }
    { "type": "set_volume", "value": 45 }
 
    { "type": "pause" }   暂停，保留当前播放任务
    { "type": "resume" }  恢复播放
    { "type": "stop" }    停止并结束当前播放任务
 
-   音量范围为 0 到 100。音频地址支持 HTTP 和 HTTPS，按需填写 headers。
-   一次可返回 1 到 16 个动作，恢复或停止只能放在最后。
+   音量范围为 0 到 100。音频和媒体仅支持由服务器中转的 HTTP 或 HTTPS 地址。
+   短音频可在 source.headers 中附加鉴权信息。发送 UDP 数据包需要在规则中单独允许。
+   一次可返回 1 到 16 个动作，播放媒体、恢复或停止只能放在最后。
    整组检查通过后按顺序执行，短音频播完再继续。
    使用小米云端时，文字播报时长由服务器估算。
+
+   // 追问示例
+   { "type": "speak", "text": "需要继续吗？", "expect_reply": { "timeout_secs": 30 } }
+   只有最后一个 speak 或 play_audio 可带 expect_reply。填 {} 默认等待 10 秒。
+   回答会发回这条规则，无需再次说关键词。用 {{session_id}} 关联多轮请求，{{in_session}} 标识追问。
 
    // 组合示例
    {
      "actions": [
        { "type": "set_volume", "value": 45 },
        { "type": "speak", "text": "即将为你播放早间新闻" },
-       { "type": "audio", "url": "https://example.com/news.mp3" }
+       { "type": "play_audio", "source": { "type": "url", "url": "https://example.local/news.mp3" } }
      ]
    }
 
@@ -215,6 +223,10 @@
       <label class="row" style="margin-top: 10px; cursor: pointer; font-size: 13px; font-weight: 600;">
         <input id="fIgnoreResp" type="checkbox" />
         仅触发（忽略响应体，适合第三方接口；HTTP 2xx 即视为成功）
+      </label>
+      <label class="row" style="margin-top: 10px; cursor: pointer; font-size: 13px; font-weight: 600;">
+        <input id="fAllowUdp" type="checkbox" />
+        允许远端服务发送 UDP 数据包（仅对可信服务开启，可访问本机和局域网）
       </label>
       <div class="xa-actions" style="margin-top: 12px;">
         <button id="cancelEditBtn" class="secondary" onclick="resetForm()">清空表单</button>
@@ -345,6 +357,7 @@
       document.getElementById('fHeaders').value = formatHeaders(r.headers);
       document.getElementById('fFallback').value = r.fallback_reply || '';
       document.getElementById('fIgnoreResp').checked = !!r.ignore_response;
+      document.getElementById('fAllowUdp').checked = !!r.allow_udp;
       updateMethodState();
     }
 
@@ -364,6 +377,7 @@
       document.getElementById('fHeaders').value = '';
       document.getElementById('fFallback').value = '';
       document.getElementById('fIgnoreResp').checked = false;
+      document.getElementById('fAllowUdp').checked = false;
       updateMethodState();
     }
 
@@ -409,6 +423,7 @@
         timeout_ms: Number(document.getElementById('fTimeout').value) || 10000,
         fallback_reply: document.getElementById('fFallback').value.trim(),
         ignore_response: document.getElementById('fIgnoreResp').checked,
+        allow_udp: document.getElementById('fAllowUdp').checked,
       };
 
       const nextRules = config.rules.filter(r => r.id !== id);

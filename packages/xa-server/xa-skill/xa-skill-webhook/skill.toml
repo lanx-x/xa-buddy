@@ -1,3 +1,4 @@
+permissions = ["media_control", "set_volume", "play_media", "send_udp"]
 id = "webhook"
 name = "出站 Webhook"
 version = "0.1.0"

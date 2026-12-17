@@ -60,7 +60,7 @@ function outcome(rows: Entry[]) {
       case 'dialog.finished':
         if (e.fields.failed) return '处理失败'
         if (!e.fields.handled) return '未接管'
-        return e.fields.continue_session ? '等待回答' : '已完成'
+        return e.fields.awaiting_reply ? '等待回答' : '已完成'
       case 'dialog.started':
         return '处理中'
     }

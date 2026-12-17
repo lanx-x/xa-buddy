@@ -11,7 +11,11 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 use xa_agent_protocol::RoutingMeta;
 use xa_backend::{PlayUrlCmd, SpeakCmd, SpeakerBackend};
-use xa_skill_protocol::ArbiterOutcome;
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ArbiterOutcome {
+    pub accepted: bool,
+    pub skipped_reason: Option<String>,
+}
 
 use crate::playback::PlaybackCoordinator;
 use crate::store::{DndDaySlot, DndPolicy, PersistentStore};
@@ -24,6 +28,19 @@ pub enum TriggerSource {
     Proactive,
 }
 
+#[derive(Clone, Copy)]
+pub enum Invocation<'a> {
+    Voice(&'a str),
+    Media(&'a str, u64),
+    Panel,
+    Proactive,
+}
+
+pub enum Clip {
+    Direct(String),
+    Skill(crate::audio_proxy::AudioProxy, crate::audio_proxy::Source),
+}
+
 pub enum AudioAction {
     Speak {
         text: String,
@@ -31,13 +48,11 @@ pub enum AudioAction {
         interrupt_first: bool,
     },
     DialogAudio {
-        relay: Option<crate::audio_proxy::AudioProxy>,
-        url: String,
+        clip: Clip,
         dialog_id: String,
     },
     PlayUrl {
-        relay: Option<crate::audio_proxy::AudioProxy>,
-        url: String,
+        clip: Clip,
         dialog_id: Option<String>,
         interrupt_first: bool,
     },
@@ -98,20 +113,13 @@ async fn execute_audio_item(
         xa_log::set("playback_id", playback_id.clone());
     }
     // Register only once the item leaves the queue. The speaker fetches it after ACK.
-    let relayed = match &item.action {
-        AudioAction::DialogAudio {
-            relay: Some(proxy),
-            url,
-            ..
+    let prepared = match &item.action {
+        AudioAction::DialogAudio { clip, .. } | AudioAction::PlayUrl { clip, .. } => {
+            Some(match clip {
+                Clip::Direct(url) => (url.clone(), None),
+                Clip::Skill(proxy, source) => proxy.register(source.clone(), false)?,
+            })
         }
-        | AudioAction::PlayUrl {
-            relay: Some(proxy),
-            url,
-            ..
-        } => Some(proxy.register(xa_skill_protocol::VoiceReplyAudio {
-            url: url.clone(),
-            direct: false,
-        })?),
         _ => None,
     };
     let announcement_seq = if is_proactive_foreground {
@@ -152,8 +160,8 @@ async fn execute_audio_item(
             }
             result
         }
-        AudioAction::DialogAudio { url, dialog_id, .. } => {
-            let (url, _lease) = relayed.unwrap_or_else(|| (url.clone(), None));
+        AudioAction::DialogAudio { dialog_id, .. } => {
+            let (url, _lease) = prepared.expect("prepared clip");
             let id = playback_id;
             let Some(finished) = playback
                 .and_then(|coord| coord.watch_dialog_audio(device_id, dialog_id, id.clone()))
@@ -190,13 +198,12 @@ async fn execute_audio_item(
             Ok(())
         }
         AudioAction::PlayUrl {
-            url,
             dialog_id,
             interrupt_first,
             ..
         } => {
             let id = playback_id;
-            let (url, lease) = relayed.unwrap_or_else(|| (url.clone(), None));
+            let (url, lease) = prepared.expect("prepared clip");
             if let Some(coord) = playback {
                 coord.start_clip(id.clone(), lease);
             }
@@ -462,85 +469,176 @@ impl SpeakerRuntime {
         }))
     }
 
-    /// Run as part of the cancellable voice turn. Never hold a queue slot while
-    /// waiting to submit the next step.
+    /// Resolve and authorize the entire response before dispatching its first effect.
     pub async fn deliver_sequence(
         &self,
+        devices: &crate::devices::SpeakerRegistry,
         backend: Arc<dyn SpeakerBackend>,
-        dialog_id: &str,
+        invoke: Invocation<'_>,
         actions: Vec<xa_skill_protocol::VoiceAction>,
         proxy: &crate::audio_proxy::AudioProxy,
+        access: &crate::skills::SkillAccess,
     ) -> Result<()> {
+        use crate::audio_proxy::Source;
+        use crate::playback::CoreMediaPlayRequest;
         use xa_agent_protocol::PlaybackAction;
-        use xa_skill_protocol::{priority::VOICE, VoiceAction as Step};
-        Step::validate_sequence(&actions).map_err(anyhow::Error::msg)?;
-        for step in &actions {
-            if let Step::Audio { url } = step {
-                crate::audio_proxy::validate(url)?;
-            }
+        use xa_skill_protocol::{priority, VoiceAction as Step};
+        match invoke {
+            Invocation::Voice(_) => Step::validate_sequence(&actions),
+            _ => Step::validate_non_voice(&actions),
+        }
+        .map_err(anyhow::Error::msg)?;
+        let source = if matches!(invoke, Invocation::Proactive | Invocation::Panel) {
+            TriggerSource::Proactive
+        } else {
+            TriggerSource::Voice
+        };
+        let priority = if source == TriggerSource::Proactive {
+            priority::REMINDER
+        } else {
+            priority::VOICE
+        };
+        let dialog = match invoke {
+            Invocation::Voice(id) => Some(id.to_string()),
+            _ => None,
+        };
+        let mut prepared = Vec::new();
+        for step in actions {
+            access.check(&step)?;
+            let mut udp_target = backend.clone();
+            let audio = match &step {
+                Step::Audio { source, .. } | Step::PlayMedia { source, .. } => {
+                    Some(Source::bind(source, access)?)
+                }
+                Step::SendUdp { via: Some(via), .. } if via == "server" => None,
+                Step::SendUdp { via, .. } => {
+                    if let Some(via) = via
+                        .as_ref()
+                        .filter(|via| via.as_str() != backend.device_id())
+                    {
+                        udp_target = devices
+                            .get_backend(via)
+                            .ok_or_else(|| anyhow::anyhow!("unknown speaker {via}"))?;
+                    }
+                    anyhow::ensure!(
+                        udp_target
+                            .device_info()
+                            .is_some_and(|d| d.speaker_caps.send_udp),
+                        "音箱不支持局域网发包"
+                    );
+                    None
+                }
+                _ => None,
+            };
+            prepared.push((step, audio, udp_target));
         }
         let id = backend.device_id();
-        let total = actions.len();
-        for (index, step) in actions.into_iter().enumerate() {
-            let action = match &step {
-                Step::Speak { .. } => "speak",
-                Step::Audio { .. } => "audio",
-                Step::SetVolume { .. } => "set_volume",
-                Step::Pause {} => "pause",
-                Step::Resume {} => "resume",
-                Step::Stop {} => "stop",
-            };
-            info!(
-                event_name = "action.started",
-                action,
-                step = index + 1,
-                total,
-                "执行技能动作"
-            );
+        let total = prepared.len();
+        for (index, (step, audio, udp_target)) in prepared.into_iter().enumerate() {
+            if source == TriggerSource::Proactive {
+                anyhow::ensure!(
+                    !is_in_dnd_window(&self.get_dnd(), Local::now().time()),
+                    "dnd_active"
+                );
+            }
+            let name = serde_json::to_value(&step)?["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            info!(event_name="action.started",action=%name,step=index+1,total,"执行技能动作");
             match step {
-                Step::Speak { text } => {
+                Step::Speak { text, .. } => {
                     let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
-                    let wait = cloud && index + 1 < total;
                     let duration = estimate_tts_duration(&text);
-                    self.submit(
-                        backend.clone(),
-                        AudioAction::Speak {
-                            text,
-                            dialog_id: Some(dialog_id.into()),
-                            interrupt_first: cloud,
-                        },
-                        VOICE,
-                        TriggerSource::Voice,
-                        false,
-                    )
-                    .await?;
-                    if wait {
+                    let outcome = self
+                        .submit(
+                            backend.clone(),
+                            AudioAction::Speak {
+                                text,
+                                dialog_id: dialog.clone(),
+                                interrupt_first: cloud && dialog.is_some(),
+                            },
+                            priority,
+                            source,
+                            false,
+                        )
+                        .await?;
+                    anyhow::ensure!(outcome.accepted, "播报被跳过 {:?}", outcome.skipped_reason);
+                    if cloud && index + 1 < total {
                         tokio::time::sleep(duration).await;
                     }
                 }
-                Step::Audio { url } => {
-                    self.submit(
-                        backend.clone(),
-                        AudioAction::DialogAudio {
-                            relay: Some(proxy.clone()),
-                            url,
-                            dialog_id: dialog_id.into(),
-                        },
-                        VOICE,
-                        TriggerSource::Voice,
-                        false,
-                    )
-                    .await?;
+                Step::Audio { .. } => {
+                    let clip = Clip::Skill(proxy.clone(), audio.unwrap());
+                    let action = if let Some(dialog_id) = dialog.clone() {
+                        AudioAction::DialogAudio { clip, dialog_id }
+                    } else {
+                        AudioAction::PlayUrl {
+                            clip,
+                            dialog_id: None,
+                            interrupt_first: false,
+                        }
+                    };
+                    let outcome = self
+                        .submit(backend.clone(), action, priority, source, false)
+                        .await?;
+                    anyhow::ensure!(outcome.accepted, "播放被跳过 {:?}", outcome.skipped_reason);
                 }
-                // The owning skill can call back into this speaker to restore its
-                // stream. Keep the audio queue available during that round trip.
+                Step::PlayMedia {
+                    title,
+                    duration_sec,
+                    seek_ms,
+                    resumable,
+                    ..
+                } => {
+                    let (session_id, ticket) = match invoke {
+                        Invocation::Media(s, t) => (Some(s.to_owned()), Some(t)),
+                        _ => (None, None),
+                    };
+                    let focus = self.focus(id);
+                    let owner = access.id.clone();
+                    let reserved = access.media_id.clone();
+                    let target = backend.clone();
+                    let proxy = proxy.clone();
+                    let dialog_id = dialog.clone();
+                    let outcome = self
+                        .run(id, source, priority::MUSIC, async move {
+                            let (url, lease) = proxy.register(audio.unwrap(), true)?;
+                            let req = CoreMediaPlayRequest {
+                                session_id,
+                                url,
+                                title,
+                                duration_sec,
+                                seek_ms,
+                                resumable,
+                                dialog_id,
+                            };
+                            focus
+                                .play_bound(&owner, target, req, reserved, ticket, lease)
+                                .await
+                                .map_err(anyhow::Error::msg)
+                        })
+                        .await??;
+                    anyhow::ensure!(
+                        outcome.accepted,
+                        "媒体请求被拒绝 {:?}",
+                        outcome.skipped_reason
+                    );
+                }
                 Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
                 other => {
                     let focus = self.focus(id);
                     let target = backend.clone();
-                    self.run(id, TriggerSource::Voice, VOICE, async move {
+                    self.run(id, source, priority, async move {
                         let id = target.device_id();
                         match other {
+                            Step::SendUdp { packet, via } => {
+                                if via.as_deref() == Some("server") {
+                                    server_udp(&packet).await?
+                                } else {
+                                    udp_target.send_udp(packet).await?
+                                }
+                            }
                             Step::SetVolume { value } => {
                                 target
                                     .playback_ctrl(PlaybackAction::SetVolume { volume: value })
@@ -1092,4 +1190,14 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(tmp);
     }
+}
+
+pub async fn server_udp(packet: &xa_skill_protocol::UdpDatagram) -> Result<()> {
+    packet.validate_server().map_err(anyhow::Error::msg)?;
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    socket.set_broadcast(true)?;
+    socket
+        .send_to(&packet.payload, (packet.address, packet.port))
+        .await?;
+    Ok(())
 }

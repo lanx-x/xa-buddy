@@ -1,5 +1,6 @@
-//! A token names one skill-supplied URL. The speaker never supplies the destination.
+//! A short-lived speaker URL names one validated, server-bound source.
 use crate::api::AppState;
+use crate::skills::SkillAccess;
 use anyhow::{ensure, Result};
 use axum::{
     body::Body,
@@ -8,6 +9,7 @@ use axum::{
     response::Response,
 };
 use reqwest::{Client, Url};
+use std::path::{Component, PathBuf};
 use std::{
     collections::HashMap,
     net::{SocketAddr, UdpSocket},
@@ -15,7 +17,62 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-use xa_skill_protocol::VoiceReplyAudio;
+use xa_skill_protocol::AudioSource;
+
+#[derive(Clone)]
+pub enum Source {
+    Remote(Url, bool),
+    File(PathBuf),
+    Stream(Url, String),
+}
+impl Source {
+    pub fn bind(source: &AudioSource, access: &SkillAccess) -> Result<Self> {
+        match source {
+            AudioSource::Url { url, direct } => Ok(Self::Remote(validate(url)?, *direct)),
+            AudioSource::File { path } => {
+                ensure!(
+                    std::path::Path::new(path)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_))),
+                    "invalid skill audio path"
+                );
+                let root = access.dir.canonicalize()?;
+                let file = root.join(path).canonicalize()?;
+                ensure!(
+                    file.starts_with(&root) && file.is_file(),
+                    "audio file outside skill"
+                );
+                let ext = file
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ensure!(
+                    matches!(
+                        ext.as_str(),
+                        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "opus"
+                    ),
+                    "unsupported audio file"
+                );
+                Ok(Self::File(file))
+            }
+            AudioSource::Stream { id } => {
+                ensure!(
+                    !id.is_empty()
+                        && id.len() <= 256
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+                    "invalid audio stream id"
+                );
+                Ok(Self::Stream(
+                    Url::parse(&format!("http://{}/audio/{id}", access.addr))?,
+                    access.secret.clone(),
+                ))
+            }
+        }
+    }
+}
 
 const TTL: Duration = Duration::from_secs(310);
 #[derive(Clone)]
@@ -26,8 +83,8 @@ pub struct AudioProxy {
     permits: Arc<tokio::sync::Semaphore>,
 }
 struct Route {
-    url: Url,
-    expires: Instant,
+    source: Source,
+    expires: Option<Instant>,
     context: xa_log::Fields,
 }
 pub struct Lease {
@@ -84,16 +141,14 @@ impl AudioProxy {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
                 .read_timeout(Duration::from_secs(15))
-                .timeout(TTL)
                 .build()?,
             base: base.or_else(|| local_base(addr)),
             routes: Default::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(64)),
         })
     }
-    pub fn register(&self, clip: VoiceReplyAudio) -> Result<(String, Option<Lease>)> {
-        let url = validate(&clip.url)?;
-        if clip.direct {
+    pub fn register(&self, source: Source, media: bool) -> Result<(String, Option<Lease>)> {
+        if let Source::Remote(url, true) = &source {
             return Ok((url.to_string(), None));
         }
         let base = self
@@ -105,13 +160,13 @@ impl AudioProxy {
             .trim_end_matches('/');
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut routes = self.routes.lock().unwrap();
-        routes.retain(|_, r| r.expires > Instant::now());
+        routes.retain(|_, r| r.expires.is_none_or(|end| end > Instant::now()));
         ensure!(routes.len() < 256, "audio relay full");
         routes.insert(
             token.clone(),
             Route {
-                url,
-                expires: Instant::now() + TTL,
+                source,
+                expires: (!media).then(|| Instant::now() + TTL),
                 context: xa_log::current(),
             },
         );
@@ -132,13 +187,13 @@ impl AudioProxy {
         method: Method,
         headers: HeaderMap,
     ) -> Result<Response, StatusCode> {
-        let (url, context) = self
+        let (source, context) = self
             .routes
             .lock()
             .unwrap()
             .get(token)
-            .filter(|r| r.expires > Instant::now())
-            .map(|r| (r.url.clone(), r.context.clone()))
+            .filter(|r| r.expires.is_none_or(|end| end > Instant::now()))
+            .map(|r| (r.source.clone(), r.context.clone()))
             .ok_or(StatusCode::NOT_FOUND)?;
         xa_log::scope(context, async move {
             let started = Instant::now();
@@ -148,7 +203,7 @@ impl AudioProxy {
                 range = headers.contains_key(header::RANGE),
                 "收到音频读取请求"
             );
-            let result = self.fetch(url, method, headers).await;
+            let result = self.fetch(source, method, headers).await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             match &result {
                 Ok(resp) => tracing::info!(
@@ -165,12 +220,13 @@ impl AudioProxy {
                 ),
             }
             result
-        }).await
+        })
+        .await
     }
 
     async fn fetch(
         &self,
-        url: Url,
+        source: Source,
         method: Method,
         headers: HeaderMap,
     ) -> Result<Response, StatusCode> {
@@ -179,7 +235,35 @@ impl AudioProxy {
             .clone()
             .try_acquire_owned()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        let mut req = self.client.request(method, url);
+        let mut req = match source {
+            Source::Remote(url, _) => self.client.request(method, url),
+            Source::Stream(url, secret) => self.client.request(method, url).bearer_auth(secret),
+            Source::File(file) => {
+                // The skill may have been updated between issuing and fetching the URL.
+                if tokio::fs::canonicalize(&file).await.as_ref().ok() != Some(&file) {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                let mut request = axum::http::Request::builder().method(method);
+                if let Some(v) = headers.get(header::RANGE) {
+                    request = request.header(header::RANGE, v);
+                }
+                let mut response = tower_http::services::ServeFile::new(file)
+                    .try_call(request.body(Body::empty()).unwrap())
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("private, no-store"),
+                );
+                return Ok(response.map(|body| {
+                    use futures_util::StreamExt;
+                    Body::from_stream(Body::new(body).into_data_stream().map(move |chunk| {
+                        let _ = &permit;
+                        chunk
+                    }))
+                }));
+            }
+        };
         if let Some(range) = headers.get(header::RANGE) {
             req = req.header(header::RANGE, range)
         }
@@ -259,10 +343,10 @@ mod tests {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let p = AudioProxy::new(addr, None).unwrap();
         let (url, lease) = p
-            .register(VoiceReplyAudio {
-                url: format!("http://{addr}/clip"),
-                direct: false,
-            })
+            .register(
+                Source::Remote(validate(&format!("http://{addr}/clip")).unwrap(), false),
+                false,
+            )
             .unwrap();
         let token = url.rsplit('/').next().unwrap();
         assert_eq!(

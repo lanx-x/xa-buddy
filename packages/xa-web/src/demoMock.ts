@@ -405,13 +405,13 @@ export function installDemoMock() {
       playback_id: ['audio','playback'].includes(category) ? 'demo-clip-'+turn : undefined,
     })
   demoTurn(1,0,'conversation','dialog.started','收到语音指令',{text:'这瓜保熟吗'})
-  demoTurn(1,25,'skill','skill.responded','技能返回了音频回复',{handled:true,audio:true,response:{handled:true,reply_audio:{url:'https://example.local/part1.mp3'}}})
+  demoTurn(1,25,'skill','skill.responded','技能返回了音频回复',{handled:true,actions:1,response:{handled:true,actions:[{type:'play_audio',expect_reply:{},source:{type:'file',path:'part1.mp3'}}]}})
   demoTurn(1,32,'audio','audio.registered','已创建音频中转地址')
   demoTurn(1,3800,'playback','playback.finished','回复音频播放完成')
   demoTurn(1,4000,'conversation','mic.opened','已重新开麦')
-  demoTurn(1,4001,'conversation','dialog.finished','本轮处理结束',{continue_session:true,handled:true})
+  demoTurn(1,4001,'conversation','dialog.finished','本轮处理结束',{awaiting_reply:true,handled:true})
   demoTurn(2,7000,'conversation','dialog.started','收到语音指令',{text:'我问你这瓜保熟吗'})
-  demoTurn(2,7050,'skill','skill.responded','技能返回了音频回复',{handled:true,audio:true,response:{handled:true,reply_audio:{url:'https://example.local/part2.mp3'}}})
+  demoTurn(2,7050,'skill','skill.responded','技能返回了音频回复',{handled:true,actions:1,response:{handled:true,actions:[{type:'play_audio',source:{type:'file',path:'part2.mp3'}}]}})
   demoTurn(2,9500,'playback','playback.finished','回复音频播放完成')
   demoTurn(2,9510,'conversation','dialog.finished','本轮处理结束',{handled:true})
   pushLog('connection','xa_backend::cloud','连接中断，正在重试','WARN',{device_id:'l05b-demo002',backend:'cloud',ts_ms:now-30000})
@@ -463,7 +463,6 @@ export function installDemoMock() {
   let musicLoopMode = 'list'
   let musicSettings = {
     stream_mode: 'direct',
-    public_base_url: null as string | null,
     default_device_id: 'lx06-demo001' as string | null,
   }
 
@@ -570,7 +569,6 @@ export function installDemoMock() {
     default_device_id: 'lx06-demo001',
     default_station_id: '639' as string | null,
     proxy_stream: false,
-    public_base_url: null as string | null,
     stations: [
       {
         content_id: '639',
@@ -701,6 +699,7 @@ export function installDemoMock() {
         headers: {},
         body_template: '{"text":"{{text}}","target":"{{match.2}}"}',
         timeout_ms: 8000,
+        allow_udp: false,
         ignore_response: true,
         fallback_reply: '好的，已为你切换显示器输入源',
       },
@@ -714,6 +713,7 @@ export function installDemoMock() {
         headers: {},
         body_template: '{"text":"{{text}}","device":"{{device_id}}"}',
         timeout_ms: 8000,
+        allow_udp: false,
         ignore_response: true,
         fallback_reply: '好的，已为你打开书房灯',
       },
@@ -727,6 +727,7 @@ export function installDemoMock() {
         headers: {},
         body_template: '',
         timeout_ms: 8000,
+        allow_udp: false,
         ignore_response: false,
         fallback_reply: '',
       },

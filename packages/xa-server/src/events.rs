@@ -60,14 +60,6 @@ pub enum SseEvent {
         active: String,
         detail: String,
     },
-    AudioDispatch {
-        skill_id: String,
-        device_id: String,
-        action: String,
-        detail: String,
-        accepted: bool,
-        skipped_reason: Option<String>,
-    },
 }
 
 impl SseEvent {
@@ -80,7 +72,6 @@ impl SseEvent {
             SseEvent::SkillStatus { .. } => "skill_status",
             SseEvent::PreemptEvent { .. } => "preempt_event",
             SseEvent::InputProviderStatus { .. } => "input_provider_status",
-            SseEvent::AudioDispatch { .. } => "audio_dispatch",
         }
     }
 }

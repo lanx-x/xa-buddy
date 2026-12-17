@@ -12,8 +12,7 @@ use xa_agent_protocol::{
 };
 use xa_backend::{PlayUrlCmd, SpeakerBackend};
 use xa_skill_protocol::{
-    priority, ActiveMediaSummary, CoreMediaPlayOutcome, CoreMediaPlayRequest, CoreMediaStopRequest,
-    FocusLossReason, MediaEventKind, MediaEventRequest,
+    priority, ActiveMediaSummary, FocusLossReason, MediaEventKind, MediaEventRequest,
 };
 
 /// Default silence grace window after `Dialog.Finish` before requesting background media resume.
@@ -147,6 +146,7 @@ impl MediaLog {
 
 struct DevicePlaybackState {
     media_log: Option<MediaLog>,
+    media_lease: Option<crate::audio_proxy::Lease>,
     owner: MediaOwner,
     media_state: MediaState,
     foreground: ForegroundState,
@@ -165,6 +165,7 @@ impl DevicePlaybackState {
     fn new() -> Self {
         Self {
             media_log: None,
+            media_lease: None,
             owner: MediaOwner::None,
             media_state: MediaState::Idle,
             foreground: ForegroundState::None,
@@ -370,17 +371,56 @@ impl PlaybackCoordinator {
         }
     }
 
-    /// Requests persistent background media playback for `skill_id`.
-    ///
-    /// - If `req.session_id` is `Some(sid)`, validates that `(skill_id, sid)` still owns focus;
-    ///   otherwise rejects with `stale_session`.
-    /// - If `req.session_id` is `None`, allocates a fresh `session_id` and revokes any prior
-    ///   skill owner via `FocusLost(ReplacedBySkill)`.
-    pub async fn play_media(
+    pub fn media_ticket(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.timer_gen)
+            .unwrap_or_default()
+    }
+    pub fn release_if_current(&self, owner: &str, session: &str, ticket: u64) {
+        let mut state = self.state.lock().unwrap();
+        let Some(dev) = state.as_mut() else { return };
+        if dev.timer_gen == ticket
+            && matches!(&dev.owner,MediaOwner::Skill{skill_id,session_id,..} if skill_id==owner && session_id==session)
+        {
+            dev.abort_watchdog();
+            dev.next_gen();
+            dev.media_state = MediaState::Idle;
+            dev.media_lease = None;
+            dev.media_log = None;
+            dev.owner = MediaOwner::None;
+            dev.playback_id = None;
+        }
+    }
+
+    #[cfg(test)]
+    async fn play_media(
         self: &Arc<Self>,
         skill_id: &str,
         backend: Arc<dyn SpeakerBackend>,
         req: CoreMediaPlayRequest,
+    ) -> Result<CoreMediaPlayOutcome, String> {
+        self.play_bound(
+            skill_id,
+            backend,
+            req,
+            format!("ms-{}", uuid::Uuid::new_v4()),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn play_bound(
+        self: &Arc<Self>,
+        skill_id: &str,
+        backend: Arc<dyn SpeakerBackend>,
+        req: CoreMediaPlayRequest,
+        reserved_id: String,
+        ticket: Option<u64>,
+        lease: Option<crate::audio_proxy::Lease>,
     ) -> Result<CoreMediaPlayOutcome, String> {
         let device_id = backend.device_id().to_string();
         let playback_id = format!("track-{}", uuid::Uuid::new_v4());
@@ -405,7 +445,7 @@ impl PlaybackCoordinator {
                         ..
                     } if cur_skill == skill_id && cur_sid == req_sid
                 );
-                if !matches {
+                if !matches || ticket.is_some_and(|expected| expected != dev.timer_gen) {
                     info!(event_name="media.rejected",%device_id,%skill_id,media_session_id=%req_sid,
                         title=%req.title,reason="stale_session","媒体会话已失效，未播放");
                     return Ok(CoreMediaPlayOutcome {
@@ -416,7 +456,7 @@ impl PlaybackCoordinator {
                 }
                 (req_sid.to_string(), None)
             } else {
-                let new_sid = format!("ms-{}", uuid::Uuid::new_v4());
+                let new_sid = reserved_id;
                 let revoked = match &dev.owner {
                     MediaOwner::Skill {
                         skill_id: old_skill,
@@ -475,6 +515,7 @@ impl PlaybackCoordinator {
                 reported_playing: false,
                 early_finish: false,
             });
+            dev.media_lease = lease;
             dev.media_state = MediaState::Starting;
             dev.clip_lease = None;
             dev.playback_id = Some(playback_id.clone());
@@ -523,6 +564,7 @@ impl PlaybackCoordinator {
                 .filter(|d| d.playback_id.as_ref() == Some(&playback_id))
             {
                 d.media_state = MediaState::Idle;
+                d.media_lease = None;
                 d.owner = MediaOwner::None;
                 d.playback_id = None;
             }
@@ -555,43 +597,6 @@ impl PlaybackCoordinator {
             session_id: Some(session_id),
             skipped_reason: None,
         })
-    }
-
-    /// Stops background media for `device_id` (optionally scoped to `req.session_id`).
-    pub async fn stop_media(
-        &self,
-        _device_id: &str,
-        req: CoreMediaStopRequest,
-        backend: Option<Arc<dyn SpeakerBackend>>,
-    ) {
-        let should_pause = {
-            let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(dev) = map.as_mut() else {
-                return;
-            };
-            let matches = match (&dev.owner, req.session_id.as_deref()) {
-                (MediaOwner::Skill { session_id, .. }, Some(req_sid)) => session_id == req_sid,
-                (MediaOwner::None, _) => false,
-                (_, None) => true,
-                (MediaOwner::Factory, Some(_)) => false,
-            };
-            if !matches {
-                return;
-            }
-            dev.abort_all_timers();
-            dev.next_gen();
-            dev.clip_lease = None;
-            dev.playback_id = None;
-            dev.owner = MediaOwner::None;
-            dev.media_state = MediaState::Idle;
-            true
-        };
-
-        if should_pause {
-            if let Some(drv) = backend {
-                let _ = drv.playback_ctrl(PlaybackAction::Pause).await;
-            }
-        }
     }
 
     /// Marks the current media as explicitly paused by the user (never auto-resumed).
@@ -970,6 +975,7 @@ impl PlaybackCoordinator {
                 _ => None,
             };
 
+            dev.media_lease = None;
             dev.owner = MediaOwner::Factory;
             dev.media_state = MediaState::Playing;
             dev.foreground = ForegroundState::None;
@@ -1405,6 +1411,7 @@ impl PlaybackCoordinator {
 
             dev.clip_lease = None;
             dev.playback_id = None;
+            dev.media_lease = None;
             dev.owner = MediaOwner::None;
             dev.media_state = MediaState::Idle;
             revoked
@@ -1460,6 +1467,7 @@ impl PlaybackCoordinator {
             };
             dev.clip_lease = None;
             dev.playback_id = None;
+            dev.media_lease = None;
             dev.owner = MediaOwner::None;
             dev.media_state = MediaState::Idle;
             revoked
@@ -1565,6 +1573,7 @@ impl PlaybackCoordinator {
                     if let Some((skill, event)) = dev.owner.resume_request(device_id) {
                         ResumeAction::NotifySkill(skill, event)
                     } else {
+                        dev.media_lease = None;
                         dev.owner = MediaOwner::None;
                         dev.media_state = MediaState::Idle;
                         ResumeAction::None
@@ -1599,6 +1608,29 @@ impl PlaybackCoordinator {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMediaPlayRequest {
+    /// Optional existing session ID when advancing tracks or resuming an active session.
+    /// If provided and no longer current, Core rejects with `skipped_reason = "stale_session"`.
+    pub session_id: Option<String>,
+    pub url: String,
+    pub title: String,
+    /// Optional track duration in seconds; when set (> 0), Core manages an EOF watchdog.
+    pub duration_sec: Option<u64>,
+    /// Optional resume offset in milliseconds (applied by drivers that support seek).
+    pub seek_ms: Option<u64>,
+    /// Whether Core should send `resume_requested` after transient interruptions finish.
+    pub resumable: bool,
+    pub dialog_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMediaPlayOutcome {
+    pub accepted: bool,
+    pub session_id: Option<String>,
+    pub skipped_reason: Option<String>,
 }
 
 #[cfg(test)]
@@ -1729,20 +1761,18 @@ mod tests {
     }
 
     fn media_req(
-        device_id: &str,
+        _device_id: &str,
         url: &str,
         duration_sec: Option<u64>,
         session_id: Option<&str>,
     ) -> CoreMediaPlayRequest {
         CoreMediaPlayRequest {
-            device_id: device_id.to_string(),
             session_id: session_id.map(String::from),
             url: url.to_string(),
             title: "Track".to_string(),
             duration_sec,
             seek_ms: None,
             resumable: true,
-            force: false,
             dialog_id: None,
         }
     }
@@ -1779,8 +1809,7 @@ mod tests {
                 .begin_foreground_dialog(id, "d".into(), false, None)
                 .await;
             let action = crate::speaker::AudioAction::DialogAudio {
-                relay: None,
-                url: "http://example.local/a.mp3".into(),
+                clip: crate::speaker::Clip::Direct("http://example.local/a.mp3".into()),
                 dialog_id: "d".into(),
             };
             let queue = speaker_runtime.clone();
@@ -2363,6 +2392,44 @@ mod tests {
         let summary = coord.active_media_summary("dev-1").unwrap();
         assert_eq!(summary.owner_kind, "skill");
         assert_eq!(summary.owner_id.as_deref(), Some("radio"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callback_may_advance_same_session_only_once() {
+        let coord = PlaybackCoordinator::new(Arc::new(MockMediaSink::default()));
+        let driver = MockBackend::new("speaker", BackendKind::Agent);
+        let first = coord
+            .play_media(
+                "music",
+                driver.clone(),
+                media_req("speaker", "http://example.local/first", Some(5), None),
+            )
+            .await
+            .unwrap();
+        let session = first.session_id.unwrap();
+        advance_and_settle(Duration::from_secs(8)).await;
+        let ticket = coord.media_ticket();
+        let next = || {
+            coord.play_bound(
+                "music",
+                driver.clone(),
+                media_req(
+                    "speaker",
+                    "http://example.local/next",
+                    Some(5),
+                    Some(&session),
+                ),
+                String::new(),
+                Some(ticket),
+                None,
+            )
+        };
+        assert!(next().await.unwrap().accepted);
+        assert!(!next().await.unwrap().accepted);
+        coord.release_if_current("music", &session, ticket);
+        assert!(coord.active_media_summary("speaker").is_some());
+        coord.release_if_current("music", &session, coord.media_ticket());
+        assert!(coord.active_media_summary("speaker").is_none());
     }
 
     // 10. Global stop cancels all timers and focus

@@ -55,6 +55,7 @@ Runtime data (`data/`) is local state and must never be committed.
   - **音箱助手** (`AgentBackend` + `xa-agent`) connects outbound to one server. It supports three switchable input providers, PCM streaming and local ubus control. Standby unmounts hooks and stops polling while retaining the management connection.
 - **Microkernel + Subprocess Skills**:
   - `xa-server` spawns each enabled skill as an independent localhost HTTP subprocess (`xa-skill-sdk`), proxies `/skills/<id>/api/*` and `/skills/<id>/ui/*`, dispatches voice triggers & playback events, and enforces global DND + arbitration (`src/speaker/mod.rs`).
+  - Voice and media HTTP responses carry actions. The server validates the whole sequence and binds file, private stream or URL sources. Declare extra permissions in skill.toml and grant custom skills explicitly via XA_SKILL_GRANTS.
   - Dynamic triggers (e.g., `radio` favorites, `webhook` rules) are pushed via `core.update_dynamic_triggers` and synced to `xa-agent` for zero-leakage hook interception.
 - **Embedded Web UI (`xa-web`)**:
   - Built into `packages/xa-web/dist` and embedded directly into `xa-server` via `rust-embed`.
@@ -114,7 +115,7 @@ make build-docker
    - Keep skill UIs self-contained HTML referencing `/controls.css` and `/panel-dialog.js`; use `--control-h` (`32px`) / `--control-h-sm` (`28px`) so inputs, selects, and buttons align consistently.
 6. **Xiaomi MiNA Cloud quirks (`xa-backend/src/cloud.rs`)**:
    - Escape `&` as `\u0026` in MiNA `remote/ubus` JSON payloads so speaker `messagingagent` does not corrupt URL query strings.
-   - On LX06, `player_play_url` keeps `player_get_play_status` stuck at `status: 1` for several minutes after EOF. Continuous playlist playback in `xa-skill-music` therefore combines `playback_finished` events with a track `duration_sec + 2s` watchdog and resolves `"default"` device IDs to the real online speaker ID.
+   - On LX06, `player_play_url` keeps `player_get_play_status` stuck at `status: 1` for several minutes after EOF. The server combines completion events with a track duration watchdog and sends one `track_finished` callback. The music skill selects the next track in its response.
    - Do not synchronously pause/resume around Cloud voice replies in `speaker/mod.rs` (causes TTS cut-off).
 7. **Speaker `xa-agent` quirks (`packages/xa-agent`)**:
    - `xa-aivs-hook.so` uses POSIX ERE regex on musl/uClibc: multi-byte UTF-8 characters before `?`/`+`/`*` must be parenthesized (`(换)?`, not `换?`).

@@ -26,10 +26,18 @@ class Source(BaseHTTPRequestHandler):
         body = CLIP
         mime = "audio/mpeg"
         if self.path in ("/plain", "/auth"):
-            action = dict(type="audio", url=self.server.base + self.path + "-clip")
+            action = dict(type="play_audio", source=dict(type="url", url=self.server.base + self.path + "-clip"))
             if self.path == "/auth":
-                action["headers"] = {"Authorization": "Bearer fixture"}
+                action["source"]["headers"] = {"Authorization": "Bearer fixture"}
             body = json.dumps(action).encode()
+            mime = "application/json"
+        elif self.path == "/radio":
+            body = json.dumps(dict(actions=[
+                dict(type="send_udp", via="server", packet=dict(
+                    address="127.0.0.1", port=self.server.port, payload=[1, 2, 255])),
+                dict(type="play_media", title="Radio", resumable=False,
+                     source=dict(type="url", url=self.server.base + "/radio-clip")),
+            ])).encode()
             mime = "application/json"
         elif self.path in ("/pause", "/resume", "/stop"):
             body = json.dumps(dict(type=self.path[1:])).encode()
@@ -39,7 +47,7 @@ class Source(BaseHTTPRequestHandler):
             if self.path == "/bad":
                 actions.append(dict(type="set_volume", value=101))
             else:
-                actions.extend(dict(type="audio", url=self.server.base + path)
+                actions.extend(dict(type="play_audio", source=dict(type="url", url=self.server.base + path))
                                for path in ("/first", "/second"))
                 actions.append(dict(type="speak", text="done"))
             body = json.dumps(dict(actions=actions)).encode()
@@ -53,7 +61,23 @@ class Source(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    do_POST = do_GET
+    def do_POST(self):
+        if self.path != "/question":
+            return self.do_GET()
+        turn = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.turns.append(turn)
+        if turn["in_session"]:
+            action = dict(type="speak", text="answered")
+        else:
+            action = dict(type="play_audio", expect_reply=dict(timeout_secs=30),
+                          source=dict(type="url", url=self.server.base + "/auth-clip",
+                                      headers={"Authorization": "Bearer fixture"}))
+        body = json.dumps(action).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def fetch(url, method="GET", headers=None):
@@ -145,6 +169,20 @@ async def exercise(base, source):
         assert len({e["session_id"] for e in entries}) == 1
         clips = [e["playback_id"] for e in entries if e["event"] == "playback.finished"]
         assert len(set(clips)) == 2
+        agent.commands.clear()
+        count = len(agent.play_urls)
+        await emit("voice_command", text="question", dialog_id="ask")
+        await wait_until(lambda: len(agent.play_urls) > count)
+        assert await asyncio.to_thread(fetch, agent.play_urls[-1]) == (200, CLIP)
+        await emit("playback_state", status="idle", event="finished")
+        await wait_until(lambda: any(cmd == "dialog_finished" for cmd, _ in agent.commands))
+        await emit("voice_command", text="yes", dialog_id="answer")
+        await wait_until(lambda: "answered" in agent.speaks)
+        first, second = source.turns
+        assert not first["in_session"] and second["in_session"]
+        assert first["session_id"] == second["session_id"] and second["text"] == "yes"
+        assert first["dialog_id"] != second["dialog_id"]
+        print("authenticated audio and keyword-free follow-up passed")
         _, raw = await asyncio.to_thread(fetch, base + "/api/v1/logs?tail=2000")
         assert b"Bearer fixture" not in raw and b"/audio/reply/" not in raw
         print("ordered batch, stale event and invalid batch passed")
@@ -156,6 +194,18 @@ async def exercise(base, source):
             if name == "stop":
                 assert any(cmd == "interrupt" for cmd, _ in agent.commands)
         print("pause, resume and stop passed")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 0))
+            udp.settimeout(4)
+            source.port = udp.getsockname()[1]
+            count = len(agent.play_urls)
+            await emit("voice_command", text="radio", dialog_id="radio")
+            await wait_until(lambda: len(agent.play_urls) > count)
+            assert await asyncio.to_thread(udp.recv, 16) == bytes([1, 2, 255])
+            url = agent.play_urls[-1]
+            assert url.startswith(base + "/audio/reply/"), url
+            assert await asyncio.to_thread(fetch, url) == (200, CLIP)
+        print("send_udp and play_media passed")
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):
@@ -166,13 +216,14 @@ CASES = ["getclip", "postclip", "live", "plain", "auth"]
 with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Source) as src:
     src.base = f"http://127.0.0.1:{src.server_port}"
     src.hits = Counter()
+    src.turns = []
     threading.Thread(target=src.serve_forever, daemon=True).start()
     stage_skills(Path(tmp), "webhook")
     cfg = Path(tmp) / "data/skills/webhook/config.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(json.dumps({"rules": [
-        dict(id=k, keywords=[k], method="GET" if k == "getclip" else "POST", url=src.base + "/" + k)
-        for k in CASES + ["batch", "bad", "pause", "resume", "stop"]]}))
+        dict(id=k, keywords=[k], allow_udp=k == "radio", method="GET" if k == "getclip" else "POST", url=src.base + "/" + k)
+        for k in CASES + ["batch", "bad", "pause", "resume", "stop", "radio", "question"]]}))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         addr = "127.0.0.1:%d" % sock.getsockname()[1]

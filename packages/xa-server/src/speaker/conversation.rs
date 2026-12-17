@@ -9,7 +9,7 @@ struct ActiveVoiceSession {
 }
 
 /// Manages active per-device multi-turn voice sessions requested by skills via
-/// `VoiceInvokeResponse::continue_session`. Completely business-agnostic.
+/// `expect_reply on the final voice action`. Completely business-agnostic.
 pub struct Conversation {
     sessions: std::sync::RwLock<Option<ActiveVoiceSession>>,
     next_gen: std::sync::atomic::AtomicU64,

@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+tower-http = { version = "0.6", features = ["fs"] }
 xa-log.workspace = true
 xa-skill-protocol.workspace = true
 xa-agent-protocol.workspace = true
@@ -16,6 +17,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+cron = "0.15"
 futures-util.workspace = true
 libc.workspace = true
 regex.workspace = true

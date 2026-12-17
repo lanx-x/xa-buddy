@@ -19,6 +19,7 @@ services:
     environment:
       - RUST_LOG=info
       - XA_LOG_FILTER
+      - XA_SKILL_GRANTS
       - TZ=Asia/Shanghai
 
   # Optional standalone voice engine (wake word + local ASR/VAD).

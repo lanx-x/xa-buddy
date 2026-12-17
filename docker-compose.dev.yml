@@ -16,6 +16,7 @@ services:
       - ./packages/xa-server/xa-skill/xa-skill-webhook/ui:/app/skills/xa-skill-webhook/ui:ro
     environment:
       - XA_LOG_FILTER
+      - XA_SKILL_GRANTS
       - TZ=Asia/Shanghai
       - RUST_LOG=${RUST_LOG:-info,xa_server=debug}
       - XA_WEB_DIR=/app/web

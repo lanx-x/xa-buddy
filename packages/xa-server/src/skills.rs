@@ -15,14 +15,15 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use xa_agent_protocol::PlaybackEvent;
 use xa_skill_protocol::{
-    env_vars, CoreDynamicTriggersRequest, EventInvokeRequest, MediaEventRequest, SkillManifest,
-    SkillTriggers, VoiceInvokeRequest, VoiceInvokeResponse,
+    env_vars, CoreDynamicTriggersRequest, MediaEventRequest, SkillManifest, SkillTriggers,
+    VoiceInvokeRequest, VoiceInvokeResponse,
 };
 
+mod callbacks;
 use crate::events::SseEvent;
 use crate::store::{PersistentStore, SkillSourceRecord, SkillsStateRecord};
+use callbacks::CronJob;
 
 const MAX_CONSECUTIVE_HEALTH_FAILURES: u32 = 3;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -191,6 +192,7 @@ struct ManagedSkill {
     dir: PathBuf,
     source: String,
     manifest: SkillManifest,
+    crons: Vec<CronJob>,
     effective_triggers: SkillTriggers,
     triggers_customized: bool,
     compiled_regex: Vec<Regex>,
@@ -203,18 +205,42 @@ struct ManagedSkill {
     setup_cancel: Option<watch::Sender<bool>>,
 }
 
-// Correlate an internal HTTP request only while this speaker is invoking that skill.
-// Dropping the invocation (including cancellation) removes the mapping.
-type VoiceCalls = std::sync::Mutex<HashMap<String, (String, String, String)>>;
-struct VoiceCall<'a>(&'a VoiceCalls, &'a str);
-impl Drop for VoiceCall<'_> {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().remove(self.1);
+/// Authority is derived from the running process, never from a skill response.
+#[derive(Clone)]
+pub struct SkillAccess {
+    generation: u64,
+    pub id: String,
+    pub addr: String,
+    pub secret: String,
+    pub dir: PathBuf,
+    pub media_id: String,
+    permissions: HashSet<String>,
+}
+impl SkillAccess {
+    pub fn allows(&self, name: &str) -> bool {
+        self.permissions.contains(name)
+    }
+    pub fn check(&self, step: &xa_skill_protocol::VoiceAction) -> Result<()> {
+        if let Some(name) = step.permission() {
+            anyhow::ensure!(
+                self.allows(name),
+                "skill {} lacks permission {name}",
+                self.id
+            );
+        }
+        Ok(())
     }
 }
-
+struct PanelCall<'a>(&'a std::sync::Mutex<HashMap<String, String>>, String);
+impl Drop for PanelCall<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
 pub struct SkillManager {
-    voice_calls: VoiceCalls,
+    pub app: std::sync::OnceLock<std::sync::Weak<crate::api::AppState>>,
+    grants: HashMap<String, HashSet<String>>,
+    panels: std::sync::Mutex<HashMap<String, String>>,
     skills_dir: PathBuf,
     custom_skills_dir: PathBuf,
     core_api_url: String,
@@ -253,7 +279,14 @@ impl SkillManager {
         let saved = store.load_skills_state().unwrap_or_default();
 
         Ok(Arc::new(Self {
-            voice_calls: Default::default(),
+            panels: Default::default(),
+            app: Default::default(),
+            grants: match std::env::var("XA_SKILL_GRANTS") {
+                Ok(value) if !value.trim().is_empty() => {
+                    serde_json::from_str(&value).context("invalid XA_SKILL_GRANTS")?
+                }
+                _ => Default::default(),
+            },
             skills_dir,
             custom_skills_dir,
             core_api_url: core_api_url.trim_end_matches('/').to_string(),
@@ -417,7 +450,7 @@ impl SkillManager {
                 found.ok_or_else(|| anyhow::anyhow!("skill.toml not found in zip package"))?
             };
 
-            let (manifest, _) = load_manifest(&pkg_root.join("skill.toml"))?;
+            let (manifest, _, _) = load_manifest(&pkg_root.join("skill.toml"))?;
             let skill_id = manifest.id.clone();
 
             let ep = pkg_root.join(&manifest.entrypoint);
@@ -508,7 +541,7 @@ impl SkillManager {
                 self.custom_skills_dir.display()
             );
         }
-        let (manifest, _) = load_manifest(&manifest_path)?;
+        let (manifest, _, _) = load_manifest(&manifest_path)?;
         let rel_ep = Path::new(&manifest.entrypoint);
         if rel_ep.is_absolute()
             || rel_ep
@@ -561,8 +594,7 @@ impl SkillManager {
         let saved_state = self.store.load_skills_state().unwrap_or_default();
         let tombstones = self.uninstalled.read().await.clone();
         // Scan built-in skills first, then custom/mounted skills (custom overrides built-in on same ID)
-        let mut discovered_map: HashMap<String, (PathBuf, String, SkillManifest, Vec<Regex>)> =
-            HashMap::new();
+        let mut discovered_map = HashMap::new();
         for (root_dir, source) in [
             (&self.skills_dir, "builtin"),
             (&self.custom_skills_dir, "custom"),
@@ -589,14 +621,14 @@ impl SkillManager {
                     continue;
                 }
                 match load_manifest(&manifest_path) {
-                    Ok((manifest, compiled_regex)) => {
+                    Ok((manifest, compiled_regex, crons)) => {
                         if !ignore_tombstones && tombstones.contains(&manifest.id) {
                             debug!(skill_id = %manifest.id, "skipping uninstalled skill tombstone");
                             continue;
                         }
                         discovered_map.insert(
                             manifest.id.clone(),
-                            (path, source.to_string(), manifest, compiled_regex),
+                            (path, source.to_string(), manifest, compiled_regex, crons),
                         );
                     }
                     Err(err) => {
@@ -611,7 +643,7 @@ impl SkillManager {
         let mut to_start = Vec::new();
         {
             let mut map = self.skills.write().await;
-            for (dir, source, manifest, default_regex) in discovered {
+            for (dir, source, manifest, default_regex, crons) in discovered {
                 let id = manifest.id.clone();
                 let (effective_triggers, triggers_customized, compiled_regex) = if let Some(
                     custom,
@@ -633,6 +665,7 @@ impl SkillManager {
                     existing.dir = dir;
                     existing.source = source;
                     existing.manifest = manifest;
+                    existing.crons = crons;
                     existing.effective_triggers = effective_triggers;
                     existing.triggers_customized = triggers_customized;
                     existing.compiled_regex = compiled_regex;
@@ -647,6 +680,7 @@ impl SkillManager {
                             dir,
                             source,
                             manifest,
+                            crons,
                             effective_triggers,
                             triggers_customized,
                             compiled_regex,
@@ -750,36 +784,37 @@ impl SkillManager {
     /// for fast local development iteration.
     pub async fn restart_skill(self: &Arc<Self>, skill_id: &str) -> Result<SkillSummary> {
         let _guard = self.lifecycle_lock.lock().await;
-        let (running, dir) = {
+        // Validate the replacement before stopping a healthy instance.
+        let path = self
+            .skills
+            .read()
+            .await
+            .get(skill_id)
+            .with_context(|| format!("skill `{skill_id}` not found"))?
+            .dir
+            .join("skill.toml");
+        let (manifest, default_regex, crons) = load_manifest(&path)?;
+        anyhow::ensure!(manifest.id == skill_id, "skill id changed during restart");
+        let customized = self.trigger_overrides.read().await.contains_key(skill_id);
+        let running = {
             let mut map = self.skills.write().await;
-            let Some(skill) = map.get_mut(skill_id) else {
-                bail!("skill `{skill_id}` not found");
-            };
+            let skill = map.get_mut(skill_id).context("skill removed")?;
+            if !customized {
+                skill.effective_triggers = manifest.triggers.clone();
+                skill.compiled_regex = default_regex;
+            }
+            skill.manifest = manifest;
+            skill.crons = crons;
             skill.enabled = true;
             skill.status = SkillRunStatus::Stopped;
             skill.last_error = None;
             if let Some(cancel) = skill.setup_cancel.take() {
                 let _ = cancel.send(true);
             }
-            (skill.running.take(), skill.dir.clone())
+            skill.running.take()
         };
         if let Some(proc_handle) = running {
             stop_child_gracefully(skill_id, proc_handle).await;
-        }
-        // Reload skill.toml if still present so manifest changes take effect on restart
-        let manifest_path = dir.join("skill.toml");
-        if manifest_path.is_file() {
-            if let Ok((manifest, default_regex)) = load_manifest(&manifest_path) {
-                let overrides = self.trigger_overrides.read().await.clone();
-                let mut map = self.skills.write().await;
-                if let Some(skill) = map.get_mut(skill_id) {
-                    if !overrides.contains_key(skill_id) {
-                        skill.effective_triggers = manifest.triggers.clone();
-                        skill.compiled_regex = default_regex;
-                    }
-                    skill.manifest = manifest;
-                }
-            }
         }
         self.append_log(
             skill_id,
@@ -1176,24 +1211,41 @@ impl SkillManager {
         false
     }
 
-    pub fn callback_log_fields(
-        &self,
-        device: &str,
-        skill: &str,
-        dialog: Option<&str>,
-    ) -> xa_log::Fields {
-        let mut fields = xa_log::Fields::new();
-        fields.insert("device_id".into(), device.into());
-        fields.insert("skill_id".into(), skill.into());
-        if let Some(dialog) = dialog {
-            fields.insert("dialog_id".into(), dialog.into());
-            if let Some((owner, turn, session)) = self.voice_calls.lock().unwrap().get(device) {
-                if owner == skill && turn == dialog {
-                    fields.insert("session_id".into(), session.clone().into());
-                }
-            }
+    pub async fn access(&self, id: &str) -> Option<SkillAccess> {
+        let skills = self.skills.read().await;
+        let skill = skills.get(id)?;
+        let running = skill.running.as_ref()?;
+        if !skill.enabled || skill.status != SkillRunStatus::Running {
+            return None;
         }
-        fields
+        let permissions = skill
+            .manifest
+            .permissions
+            .iter()
+            .filter(|name| {
+                self.grants
+                    .get(id)
+                    .map_or(skill.source == "builtin", |allowed| allowed.contains(*name))
+            })
+            .cloned()
+            .collect();
+        Some(SkillAccess {
+            generation: running.gen,
+            id: id.into(),
+            addr: running.listen_addr.clone(),
+            secret: running.secret.clone(),
+            dir: skill.dir.clone(),
+            media_id: format!("ms-{}", Uuid::new_v4()),
+            permissions,
+        })
+    }
+
+    pub fn valid_panel(&self, token: &str, secret: &str) -> bool {
+        self.panels
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|v| v == secret)
     }
 
     /// Routes a `VoiceCommand` across enabled & running skills ordered by `triggers.priority DESC`.
@@ -1203,7 +1255,7 @@ impl SkillManager {
         &self,
         req: VoiceInvokeRequest,
         target_skill: Option<&str>,
-    ) -> Option<(String, VoiceInvokeResponse)> {
+    ) -> Option<(SkillAccess, VoiceInvokeResponse)> {
         let candidates: Vec<(i32, String, String, String)> = {
             let map = self.skills.read().await;
             let mut list = Vec::new();
@@ -1243,15 +1295,9 @@ impl SkillManager {
         };
 
         for (_prio, skill_id, addr, secret) in candidates {
-            self.voice_calls.lock().unwrap().insert(
-                req.device_id.clone(),
-                (
-                    skill_id.clone(),
-                    req.dialog_id.clone(),
-                    req.session_id.clone(),
-                ),
-            );
-            let _call = VoiceCall(&self.voice_calls, &req.device_id);
+            let Some(access) = self.access(&skill_id).await.filter(|a| a.secret == secret) else {
+                continue;
+            };
             info!(event_name="skill.invoke",%skill_id,"调用技能");
             let started = std::time::Instant::now();
             let url = format!("http://{addr}/invoke/voice");
@@ -1259,6 +1305,7 @@ impl SkillManager {
                 .local_http
                 .post(&url)
                 .header("authorization", format!("Bearer {secret}"))
+                .header("x-xa-media-session", &access.media_id)
                 .json(&req)
                 .send()
                 .await
@@ -1266,27 +1313,31 @@ impl SkillManager {
                 Ok(resp) if resp.status().is_success() => {
                     match resp.json::<VoiceInvokeResponse>().await {
                         Ok(result) => {
+                            if !result.actions.is_empty() {
+                                if let Err(error) =
+                                    xa_skill_protocol::VoiceAction::validate_sequence(
+                                        &result.actions,
+                                    )
+                                {
+                                    warn!(%skill_id, %error, "invalid voice actions");
+                                    continue;
+                                }
+                            }
                             let mut fields = xa_log::current();
                             fields.insert("response".into(), serde_json::json!(&result));
-                            let summary = if !result.handled {
-                                "技能未接管"
-                            } else if !result.actions.is_empty() {
-                                "技能返回了操作指令"
-                            } else if result.reply_audio.is_some() {
-                                "技能返回了音频回复"
-                            } else if result.reply.as_deref().is_some_and(|text| !text.is_empty()) {
-                                "技能返回了文字回复"
-                            } else {
-                                "技能已处理，无文字或音频回复"
-                            };
+                            let transcript = result.transcript();
                             xa_log::with_fields(fields, || {
-                                info!(category="skill",event_name="skill.responded",%skill_id,
-                                elapsed_ms=started.elapsed().as_millis() as u64, handled=result.handled,
-                                continue_session=result.continue_session,audio=result.reply_audio.is_some(),
-                                actions=result.actions.len(),reply=result.reply.as_deref().unwrap_or_default(),"{summary}")
+                                info!(category="skill",event_name="skill.responded",%skill_id,elapsed_ms=started.elapsed().as_millis() as u64,
+                                handled=result.handled,actions=result.actions.len(),reply=%transcript,expect_reply=result.reply_options().is_some(),
+                                "{}",if result.handled {"技能已响应"}else{"技能未接管"})
                             });
-                            if result.handled {
-                                return Some((skill_id, result));
+                            if result.handled
+                                && self
+                                    .access(&skill_id)
+                                    .await
+                                    .is_some_and(|a| a.secret == secret)
+                            {
+                                return Some((access, result));
                             }
                         }
                         Err(err) => {
@@ -1310,79 +1361,96 @@ impl SkillManager {
     /// Targeted media event callback (`POST /invoke/media`) delivered ONLY to the skill that
     /// currently owns (or just lost) media focus.
     pub async fn dispatch_media_event(&self, skill_id: &str, req: MediaEventRequest) {
-        let target = {
-            let map = self.skills.read().await;
-            map.get(skill_id).and_then(|s| {
-                if s.enabled && s.status == SkillRunStatus::Running {
-                    s.running
-                        .as_ref()
-                        .map(|r| (r.listen_addr.clone(), r.secret.clone()))
-                } else {
-                    None
-                }
-            })
-        };
-
-        let Some((addr, secret)) = target else {
-            debug!(%skill_id, "skipping media event delivery because skill is not running");
+        let Some(access) = self.access(skill_id).await else {
             return;
         };
-
-        let url = format!("http://{addr}/invoke/media");
-        // A media callback may synchronously POST media/play back to this same
-        // speaker. Never hold the speaker's audio slot waiting for that HTTP reply.
-        let request = self
-            .local_http
-            .post(&url)
-            .header("authorization", format!("Bearer {secret}"))
-            .json(&req);
-        let skill_id = skill_id.to_owned();
+        let Some(app) = self.app.get().and_then(|weak| weak.upgrade()) else {
+            return;
+        };
+        let client = self.local_http.clone();
+        let focus = app.speaker_runtime.focus(&req.device_id);
+        let ticket = focus.media_ticket();
         tokio::spawn(async move {
-            if let Err(err) = request.send().await.and_then(|r| r.error_for_status()) {
-                warn!(%skill_id,error=%err,"skill media event dispatch failed");
-            }
-        });
-    }
-
-    pub async fn dispatch_event(&self, req: EventInvokeRequest) {
-        let event_key = match req.event {
-            PlaybackEvent::Finished => "playback_finished",
-            PlaybackEvent::StateChanged => "playback_state_changed",
-        };
-
-        let targets: Vec<(String, String, String)> = {
-            let map = self.skills.read().await;
-            map.values()
-                .filter(|s| {
-                    s.enabled
-                        && s.status == SkillRunStatus::Running
-                        && s.effective_triggers.events.iter().any(|e| e == event_key)
-                })
-                .filter_map(|s| {
-                    s.running.as_ref().map(|r| {
-                        (
-                            s.manifest.id.clone(),
-                            r.listen_addr.clone(),
-                            r.secret.clone(),
+            let mut fields = xa_log::Fields::new();
+            fields.insert("device_id".into(), req.device_id.clone().into());
+            fields.insert("skill_id".into(), access.id.clone().into());
+            fields.insert("media_session_id".into(), req.session_id.clone().into());
+            xa_log::scope(fields, async move {
+                let result = async {
+                    let response = client
+                        .post(format!("http://{}/invoke/media", access.addr))
+                        .bearer_auth(&access.secret)
+                        .json(&req)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json::<xa_skill_protocol::MediaResponse>()
+                        .await?;
+                    anyhow::ensure!(
+                        app.skills
+                            .access(&access.id)
+                            .await
+                            .is_some_and(|a| a.secret == access.secret),
+                        "skill changed"
+                    );
+                    let mut response_fields = xa_log::current();
+                    response_fields.insert("response".into(), serde_json::json!(&response));
+                    xa_log::with_fields(response_fields, || {
+                        info!(
+                            event_name = "media.responded",
+                            actions = response.actions.len(),
+                            "技能返回媒体动作"
                         )
-                    })
-                })
-                .collect()
-        };
-
-        for (skill_id, addr, secret) in targets {
-            let url = format!("http://{addr}/invoke/event");
-            if let Err(err) = self
-                .local_http
-                .post(&url)
-                .header("authorization", format!("Bearer {secret}"))
-                .json(&req)
-                .send()
-                .await
-            {
-                warn!(%skill_id, error = %err, "skill event dispatch failed");
-            }
-        }
+                    });
+                    if matches!(
+                        req.kind,
+                        xa_skill_protocol::MediaEventKind::FocusLost { .. }
+                    ) {
+                        anyhow::ensure!(
+                            response.actions.is_empty(),
+                            "focus_lost cannot return actions"
+                        );
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    let Some(backend) = app.devices.get_backend(&req.device_id) else {
+                        bail!("speaker disconnected")
+                    };
+                    if response.actions.is_empty() {
+                        focus.release_if_current(&access.id, &req.session_id, ticket);
+                    } else {
+                        anyhow::ensure!(
+                            matches!(
+                                response.actions.as_slice(),
+                                [xa_skill_protocol::VoiceAction::PlayMedia { .. }]
+                            ),
+                            "media callback only accepts one play_media"
+                        );
+                        app.speaker_runtime
+                            .deliver_sequence(
+                                &app.devices,
+                                backend,
+                                crate::speaker::Invocation::Media(&req.session_id, ticket),
+                                response.actions,
+                                &app.audio_proxy,
+                                &access,
+                            )
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = result {
+                    if !matches!(
+                        req.kind,
+                        xa_skill_protocol::MediaEventKind::FocusLost { .. }
+                    ) {
+                        focus.release_if_current(&access.id, &req.session_id, ticket);
+                    }
+                    warn!(event_name="media.callback_failed",error=%err,"媒体回调失败");
+                }
+            })
+            .await;
+        });
     }
 
     /// Reverse-proxies `/skills/{id}/api/*` to the running skill subprocess with streaming body
@@ -1396,7 +1464,7 @@ impl SkillManager {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap, Body), (StatusCode, String)> {
-        let listen_addr = {
+        let (listen_addr, secret) = {
             let map = self.skills.read().await;
             let Some(skill) = map.get(skill_id) else {
                 return Err((
@@ -1416,7 +1484,7 @@ impl SkillManager {
                     format!("skill `{skill_id}` is not running"),
                 ));
             };
-            running.listen_addr.clone()
+            (running.listen_addr.clone(), running.secret.clone())
         };
 
         let clean_tail = tail_path.trim_start_matches('/');
@@ -1436,6 +1504,9 @@ impl SkillManager {
             if matches!(
                 lower.as_str(),
                 "host"
+                    | "x-xa-panel"
+                    | "authorization"
+                    | "cookie"
                     | "connection"
                     | "keep-alive"
                     | "transfer-encoding"
@@ -1447,6 +1518,12 @@ impl SkillManager {
             req_builder = req_builder.header(name, value);
         }
 
+        let _grant = {
+            let token = Uuid::new_v4().to_string();
+            self.panels.lock().unwrap().insert(token.clone(), secret);
+            req_builder = req_builder.header("x-xa-panel", &token);
+            PanelCall(&self.panels, token)
+        };
         let resp = req_builder.send().await.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
@@ -2314,14 +2391,15 @@ fn compile_trigger_regexes(skill_id: &str, patterns: &[String]) -> Result<Vec<Re
     Ok(compiled)
 }
 
-fn load_manifest(path: &Path) -> Result<(SkillManifest, Vec<Regex>)> {
+fn load_manifest(path: &Path) -> Result<(SkillManifest, Vec<Regex>, Vec<CronJob>)> {
     let raw = std::fs::read_to_string(path)?;
     let manifest: SkillManifest = toml::from_str(&raw)?;
     if !is_valid_skill_id(&manifest.id) {
         bail!("invalid skill id `{}`", manifest.id);
     }
     let compiled = compile_trigger_regexes(&manifest.id, &manifest.triggers.regex)?;
-    Ok((manifest, compiled))
+    let crons = callbacks::compile_crons(&manifest.crons)?;
+    Ok((manifest, compiled, crons))
 }
 
 fn is_valid_skill_id(id: &str) -> bool {
@@ -2815,6 +2893,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_sources_stay_in_the_skill_package() {
+        use crate::audio_proxy::Source;
+        use xa_skill_protocol::AudioSource;
+        let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let dir = temp.join("skill");
+        std::fs::create_dir_all(&dir).unwrap();
+        for path in ["skill/test.mp3", "skill/config.json", "outside.mp3"] {
+            std::fs::write(temp.join(path), b"test").unwrap();
+        }
+        let access = SkillAccess {
+            generation: 1,
+            id: "test".into(),
+            addr: "127.0.0.1:7890".into(),
+            secret: "secret".into(),
+            dir: dir.clone(),
+            media_id: "test".into(),
+            permissions: Default::default(),
+        };
+        let bind = |src| Source::bind(&src, &access);
+        assert!(bind(AudioSource::file("test.mp3")).is_ok());
+        assert!(bind(AudioSource::file(dir.join("test.mp3").to_string_lossy())).is_err());
+        for path in ["../outside.mp3", "config.json", "missing.mp3"] {
+            assert!(bind(AudioSource::file(path)).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.join("outside.mp3"), dir.join("link.mp3")).unwrap();
+            assert!(bind(AudioSource::file("link.mp3")).is_err());
+        }
+        for key in ["", "../api", "abc?x=1", "%2f"] {
+            assert!(bind(AudioSource::stream(key)).is_err());
+        }
+        assert!(bind(AudioSource::stream("clip-1_2")).is_ok());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn strips_tracing_ansi_escape_sequences() {
         let raw = "\x1b[2m2026-12-09T00:41:53Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mxa_skill_schedule\x1b[0m: loaded \x1b[3msubs\x1b[0m=1";
         assert_eq!(
@@ -2892,9 +3007,11 @@ mod tests {
     #[test]
     fn matches_voice_trigger_includes_dynamic_triggers() {
         let skill = ManagedSkill {
+            crons: vec![],
             dir: PathBuf::new(),
             source: "builtin".into(),
             manifest: SkillManifest {
+                permissions: vec![],
                 id: "radio".into(),
                 name: "网络电台".into(),
                 version: "0.1.0".into(),

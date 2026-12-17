@@ -9,20 +9,20 @@
 ### Webhook 快速使用说明
 
 - **配置规则**：在控制台左侧打开「技能面板 → 出站 Webhook」，填写规则名称、触发**关键词**或**正则表达式**（动态规则会自动同步到音箱劫持层，实现零漏音抢答）、目标 URL 与请求方法（`GET` / `POST`）。
-- **模板变量**：URL 与 Body 模板均支持 `{{text}}`（完整语音文本）、`{{device_id}}`、`{{dialog_id}}`、`{{voiceprint_name}}` 以及正则捕获组 `{{match.1}}`、`{{match.2}}`…（URL 内自动编码，JSON Body 内自动转义）。
+- **模板变量**：URL 与 Body 模板均支持 `{{text}}`（完整语音文本）、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 以及正则捕获组 `{{match.1}}`、`{{match.2}}`…（URL 内自动编码，JSON Body 内自动转义）。
 - **兼容第三方接口**：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 **「忽略响应 / 仅触发」** 并填写「兜底播报」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。
 
 ### 远端响应格式（按 `Content-Type` 自动分发）
 
-Webhook 的音频回复和 JSON `audio` 动作都由 xa-server 中转。跨网段或容器部署时，只需在服务端设置 `XA_AUDIO_BASE_URL` 为音箱能访问的地址。需要鉴权的 `audio` 动作可提供 `headers`，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。
+Webhook 的音频回复、`play_audio` 和 `play_media` 都由 xa-server 中转。远端 JSON 仅可使用 HTTP(S) 的 `url` 来源，不可指定 `direct:true`、`file` 或 `stream`。跨网段或容器部署时，只需在服务端设置 `XA_AUDIO_BASE_URL` 为音箱能访问的地址。需要鉴权的短音频可在 `play_audio` 中提供 Webhook 专用的 `source.headers`，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。
 
-响应长度已知且不超过 32 MiB 时，技能缓存音频并支持 Range。其他响应按一次性流处理，HEAD 不消耗流，GET 仅可读取一次。持续直播请使用媒体技能。
+响应长度已知且不超过 32 MiB 时，技能缓存音频并支持 Range。其他响应按一次性流处理，HEAD 不消耗流，GET 仅可读取一次。持续直播可用 `play_media` 返回直播地址。需要自动切歌或处理恢复回调时，请开发媒体技能。
 
 | 响应 `Content-Type` | 行为说明 |
 | :--- | :--- |
 | `text/plain` | 直接将响应纯文本交给音箱 TTS 播报 |
-| `audio/*`、`application/octet-stream` | 以 `reply_audio` 回复，音箱从服务端获取音频。GET 和 POST 均使用原始响应，不重新请求。 |
-| `application/json` | 按下方动作协议执行单条或多条组合指令（播报 / 播放 URL / 播放与音量控制） |
+| `audio/*`、`application/octet-stream` | 以 `play_audio` 和私有流回复，音箱从服务端获取音频。GET 和 POST 均使用原始响应，不重新请求。 |
+| `application/json` | 按下方动作协议执行单条或多条组合指令（播报、播放、媒体控制、音量或 UDP） |
 | `204 No Content` | 视为触发成功；若配置了兜底播报则播报兜底文本 |
 
 单个动作直接返回对象，例如 `{"type":"speak","text":"当前客厅温度 24 度"}`。组合动作使用 `actions` 数组，例如先调音量，再播报并播放短音频。
@@ -32,7 +32,7 @@ Webhook 的音频回复和 JSON `audio` 动作都由 xa-server 中转。跨网�
   "actions": [
     {"type":"set_volume","value":45},
     {"type":"speak","text":"为你播放早间新闻"},
-    {"type":"audio","url":"https://example.local/news.mp3","headers":{"Authorization":"Bearer xxx"}}
+    {"type":"play_audio","source":{"type":"url","url":"https://example.local/news.mp3","headers":{"Authorization":"Bearer xxx"}}}
   ]
 }
 ```
@@ -40,11 +40,33 @@ Webhook 的音频回复和 JSON `audio` 动作都由 xa-server 中转。跨网�
 | 动作 | 参数与效果 |
 | --- | --- |
 | `speak` | `text` 为非空播报文字。 |
-| `audio` | `url` 为 HTTP(S) 短音频地址。仅 Webhook 支持附加 `headers`。 |
+| `play_audio` | `source` 指定短音频，播完再继续。 |
+| `play_media` | `source` 指定媒体，可带 `title`、`duration_sec`、`seek_ms`、`resumable`（默认 true）。只能放在最后。 |
+| `send_udp` | `packet` 指定目标和数据，`via` 默认当前音箱，也可填音箱 ID 或 `server`。 |
 | `set_volume` | `value` 为 0 到 100 的整数，设置绝对音量。 |
 | `pause` | 暂停媒体，保留播放任务。 |
 | `resume` | 恢复播放。音乐或电台由原技能恢复，其他情况向音箱发送播放命令。只能放在最后。 |
 | `stop` | 停止播放并结束当前媒体任务，只能放在最后。 |
+
+需要用户继续回答时，在最后一个 `speak` 或 `play_audio` 上设置 `expect_reply`。例如远端首次收到“播放新闻”时返回以下内容。
+
+```json
+{"type":"speak","text":"要听本地新闻吗？","expect_reply":{"timeout_secs":30}}
+```
+
+用户回答“是”时无需重复关键词。Webhook 把回答发回原规则，默认 POST 请求体中的 `session_id` 保持不变，`in_session` 为 `true`，`dialog_id` 更新。自定义 JSON 模板可以写成 `{"session_id":"{{session_id}}","in_session":{{in_session}},"text":"{{text}}"}`。远端按本轮内容返回动作，省略 `expect_reply` 即可结束。规则重载后不会继续转发旧会话。
+
+播放电台可直接返回一个媒体动作。
+
+```json
+{"type":"play_media","title":"电台","source":{"type":"url","url":"https://example.local/live"},"resumable":false}
+```
+
+发送 UDP 数据包需要在对应规则勾选「允许远端服务发送 UDP 数据包」（`allow_udp` 默认关闭）。只对可信服务开启。下面的动作让服务器向局域网发送两个字节。小米云端无法代发，请使用 `via: "server"`。目标与数据长度限制见[技能协议](PROTOCOL.md)。
+
+```json
+{"type":"send_udp","via":"server","packet":{"address":"192.168.1.10","port":9000,"payload":[1,2]}}
+```
 
 每组 1 到 16 个动作。整组先校验，格式不合法时整组都不执行。执行中断或失败时跳过后续动作，已完成的操作不会回滚。每段短音频等待对应的播放结束事件，最多等待 300 秒。音箱助手等待文字播报确认，小米云端在下一步前按文字估算等待时间。
 
@@ -82,6 +104,7 @@ id = "gua-skill"                      # 唯一 ID（字母/数字/-/_，最长 6
 name = "买瓜技能"                       # 界面展示名称
 version = "0.1.0"                     # 语义化版本号
 description = "测试自定义语音回复技能"
+permissions = []
 icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
 # setup = "uv sync --frozen"          # 可选：首次安装或版本升级时在技能目录异步执行的初始化命令（最长 300s）
 entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路径
@@ -137,7 +160,7 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | `device_id` | string | 触发语音的音箱 ID（如 `lx06-a9zh56770`） |
 | `session_id` | string | 语音会话编号，同一次连续对话中的多轮请求共享此值。 |
 | `backend` | string 或 null | 当前连接方式，取值 `agent` 或 `cloud`。 |
-| `dialog_id` | string | 本轮语音指令的编号，可用于后续回传给 Core 的播报/播放接口关联同一轮对话 |
+| `dialog_id` | string | 本轮语音指令的编号。服务端自动把返回动作关联到这一轮 |
 | `text` | string | 语音识别最终文本 |
 | `voiceprint_name` | string | 声纹识别昵称（未识别或不支持时为空字符串） |
 | `in_session` | bool | 是否为多轮会话中的追问（`true` 表示由底座活跃会话直接路由，无需重新命中关键词/正则） |
@@ -145,90 +168,125 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | 响应字段 | 类型 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `handled` | bool | 是 | `true` 表示已接管本次指令；`false` 表示放弃，交由下一优先级技能或官方小爱处理 |
-| `reply` | string \| null | 否 | 非空时由 Core 自动通过音箱 TTS 播报；若技能自行调用了播放接口可设为 `null` |
-| `actions` | array | 否 | 使用上方动作格式，不能与 `reply` 或 `reply_audio` 同时返回。Rust SDK 提供 `VoiceInvokeResponse::sequence(vec![VoiceAction::SetVolume { value: 45 }, VoiceAction::Speak { text: "早上好".into() }])`，返回校验结果。 |
-| `reply_audio` | object | 否 | 音频回复，含 `url` 与可选 `direct`。提供有效音频时优先播放，`reply` 可作为文字记录。 |
-| `continue_session` | bool | 否 | 设为 `true` 开启/续期该设备的多轮语音会话（默认 `false`）：底座自动托管免前缀追问，并在支持的设备上播放完回复 后自动开麦进入免唤醒追问；用户说全局停止词、切换至其他技能触发词、技能返回 `false` 或超时后自动退出 |
-| `session_timeout_secs` | u64 \| null | 否 | 多轮会话空闲超时秒数（`5..=300`，默认 `60`） |
+| `actions` | array | 否 | 按序执行的动作，见下表 |
 
-```json
-// Request
-{"device_id": "lx06-a9zh56770", "backend": "agent", "session_id": "chat-1", "dialog_id": "dlg-1", "text": "这瓜保熟吗", "voiceprint_name": "", "in_session": false}
+### 动作与音频来源
 
-// Response (200 OK，单轮回复)
-{"handled": true, "reply": "我开水果摊的，能卖给你生瓜蛋子"}
+技能通过 HTTP 返回 `actions`。服务端先检查整组权限、参数和音频来源，再按顺序执行。没有动作时可省略该字段。非空数组最多 16 项。执行失败时停止后续动作，已执行的操作不会回滚。未命中时只返回 `{"handled":false}`。
 
-// Response (200 OK，开启多轮连续对话，底座自动托管会话与开麦)
-{"handled": true, "reply": "日本首都是东京。", "continue_session": true, "session_timeout_secs": 60}
-```
+| 动作 | 参数和行为 | 需要的权限 |
+| --- | --- | --- |
+| `speak` | `text` 为非空文字，可带 `expect_reply` | 基础回复 |
+| `play_audio` | `source` 指向一段前台回复，可带 `expect_reply` | 基础回复 |
+| `play_media` | `source` 必填，可带 `title`、`duration_sec`、`seek_ms`、`resumable`（默认 true），只能放最后 | `play_media` |
+| `pause`、`resume`、`stop` | 暂停、恢复、停止。恢复和停止只能放最后 | `media_control` |
+| `set_volume` | `value` 为 0 到 100 的整数 | `set_volume` |
+| `send_udp` | `packet` 包含 `address`、`port`、`payload` 字节数组。可用 `via` 指定音箱 ID 或 `server`，默认当前音箱 | `send_udp` |
+
+**追问**仅用于 `POST /invoke/voice` 中 `handled: true` 的最后一个动作，且动作必须为 `speak` 或 `play_audio`。省略 `expect_reply` 即结束会话。`"expect_reply":{}` 默认等待 10 秒，`"expect_reply":{"timeout_secs":30}` 指定等待 30 秒。秒数为无符号整数，服务端限制在 5 到 300 秒之间。布尔值、空值、顶层追问字段和独立追问动作均无效。媒体、事件、定时任务回调以及主动执行均不可请求追问。
+
+回复成功后才开始计算等待时间。短音频以匹配的播放结束事件为准。支持开麦且未静音的音箱可自动开麦，小米云端需用户再次唤醒。每次追问沿用 `session_id`，生成新的 `dialog_id`。超时、停止指令或其他技能接管会结束会话。
+
+UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，端口非零。服务端直发还支持回环地址。音箱代发需要 `speaker_caps.send_udp`，小米云端不支持代发。
+
+两种播放动作共用以下三种 `source`。
+
+- `{"type":"url","url":"https://example.local/news.mp3"}` 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 `"direct":true` 直连。Webhook 的远端响应仅允许中转的 URL 来源。
+- `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
+- `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `SkillHandler::audio_router` 注册 `/{id}`，SDK 负责鉴权。
+
+中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。容器部署可设置 `XA_AUDIO_BASE_URL` 为音箱可访问的服务器地址。
 
 #### 两轮音频问答
 
-首次命中触发词，技能返回以下 JSON。音频可由技能自己的本地 HTTP 服务提供。
+用户说“这瓜保熟吗”，技能返回第一段并请求追问。
 
 ```json
-{"handled":true,"reply_audio":{"url":"http://127.0.0.1:19001/question.mp3"},"continue_session":true}
+{"handled":true,"actions":[{"type":"play_audio","source":{"type":"file","path":"seg1.mp3"},"expect_reply":{}}]}
 ```
 
-服务端生成短期中转地址，音箱从服务端拉取音频。音箱可以直接访问原始 HTTP(S) 地址时，可在 `reply_audio` 内设置 `"direct":true`。技能不要再调用 `play_url` 播放同一个回复，也无需提供音频时长。保持音频地址可读，支持播放器重复请求。
-
-收到本次播放结束事件后，支持开麦且未静音的音箱助手会打开麦克风。小米云端需要用户再次唤醒。下一次回调的 `in_session` 为 `true`，无需再次命中关键词。技能自行保存答题进度，例如按 `device_id` 区分音箱。全局停止、其他技能明确命中或会话超时会中断问答。
-
-第二次回调返回以下 JSON。省略 `continue_session` 即结束会话，播放完毕后不会再开麦。
+服务端等当前播放编号的结束事件，再请求支持开麦的音箱继续收音。命令确认、下载完成或超时都不会触发开麦。小米云端需要再次唤醒。第二轮收到 `in_session: true` 且内容是“我问你这瓜保熟吗”时才返回第二段，省略 `expect_reply`即可结束。
 
 ```json
-{"handled":true,"reply_audio":{"url":"http://127.0.0.1:19001/answer.mp3"}}
+{"handled":true,"actions":[{"type":"play_audio","source":{"type":"file","path":"seg2.mp3"}}]}
 ```
 
-Rust 技能可以直接返回 `VoiceInvokeResponse::audio(url).continue_session()` 或 `VoiceInvokeResponse::audio(url)`。SDK 位于 `sdk/rust/xa-skill-sdk`，已重新导出 `xa-skill-protocol` 的公开类型。其他语言只需实现 HTTP 协议。
+### 4.3 `POST /invoke/media` 与连续播放
 
-### 4.3 `POST /invoke/media`（持久媒体技能必填 · 媒体焦点定向回调）
-
-**仅定向发送给当前持有（或刚刚失去）该设备媒体焦点的技能**，不向无关技能广播。技能收到后返回 `200 OK`（如 `{"ok": true}`）即可。
-
-| 公共字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `device_id` | string | 发生事件的音箱 ID |
-| `session_id` | string | 由 `POST /media/play` 颁发的不透明会话 ID（格式为 `ms-<UUID>`）。处理前**务必校验**是否与本地记录的当前 `session_id` 一致，防止乱序或旧会话误操作 |
-| `event` | string | 事件类型：`"track_finished"` \| `"resume_requested"` \| `"focus_lost"` |
+音乐技能管理队列和选曲，服务端管理音箱及播放焦点。语音开始播放时返回下面的响应。服务端在语音请求头 `X-XA-Media-Session` 中预留媒体会话编号，技能可将它与队列关联。该编号不表示音箱已经接受播放。
 
 ```json
-// 事件 1：当前音频自然播完（或由底座 duration_sec + 2s 看门狗触发）
-// 仅在「前景无对话/播报 且 媒体处于播放态」时发送；技能可切下一首并携带同一 session_id 调用 /media/play
-{
-  "device_id": "lx06-a9zh56770",
-  "session_id": "ms-1",
-  "event": "track_finished"
-}
-
-// 事件 2：前景打断（官方问答 / 多轮对话 / 主动播报 / 短音频）彻底结束后请求恢复播放
-// 仅当 /media/play 时 resumable=true 且未被用户手动暂停/停止时触发
-// position_ms 为被打断前底座记录的已播毫秒数（可选，未追踪到时为 null）
-{
-  "device_id": "lx06-a9zh56770",
-  "session_id": "ms-1",
-  "event": "resume_requested",
-  "position_ms": 42919
-}
-
-// 事件 3：失去该设备的全局唯一媒体焦点，必须立刻清空本地活跃 session_id 并停止后续自动切歌
-// reason 取值：
-//   - "replaced_by_skill"   : 被其他媒体技能接管（附带 "by": "<新技能ID>"）
-//   - "replaced_by_factory" : 被官方小爱持久媒体（如官方点歌 AudioPlayer.Play）接管
-//   - "stopped_by_user"     : 用户喊了「安静 / 停止 / 别放了」等全局停止指令
-//   - "device_offline"      : 音箱离线断开
-{
-  "device_id": "lx06-a9zh56770",
-  "session_id": "ms-1",
-  "event": "focus_lost",
-  "reason": "replaced_by_skill",
-  "by": "radio"
-}
+{"handled":true,"actions":[{"type":"play_media","source":{"type":"stream","id":"track_1"},"title":"第一首","duration_sec":218}]}
 ```
 
-### 4.4 其他可选回调端点
+媒体回调包含 `device_id`、`session_id` 和 `event`。只更新编号匹配的队列。
 
-- `POST /invoke/cron`：定时任务回调 `{"cron_id":"...","triggered_at":"..."}`。
+- `track_finished` 可返回下一首。音箱漏报时，服务端可用已知曲长扣除偏移后加两秒兜底。
+- `resume_requested` 可用 `position_ms` 重新生成签名地址或偏移流，返回当前曲目和 `seek_ms`。部分音箱不支持硬件定位，需在源站处理偏移。
+- `focus_lost` 包含 `reason` 和可选的 `by`，清理对应状态，只能返回空数组。
+
+```json
+{"actions":[{"type":"play_media","source":{"type":"stream","id":"track_2"},"title":"第二首"}]}
+```
+
+没有下一首或放弃恢复时返回 `{"actions":[]}`。服务端只接受当前会话的一次续播，用户停止或切换媒体后迟到的响应失效。
+
+### 4.4 定时任务
+
+用 `skill.toml` 声明任务，让 xa-server 负责派发。只需定时刷新缓存时，省略 `proactive`。若要播报提醒，将 `proactive` 加入清单顶层的 `permissions`，并在 server 上授予同名权限。
+
+```toml
+[[crons]]
+id = "refresh_ics"
+expr = "0 */30 * * * *"
+
+[[crons]]
+id = "check_reminders"
+expr = "0 * * * * *"
+```
+
+上例在每小时的第 0 分和第 30 分刷新订阅，每分钟整点检查提醒。表达式第一位是秒。部署在容器内时请确认 server 的本地时区。修改任务后重启技能或重新扫描清单。修改用户的提醒时间只需更新业务配置。
+
+服务端到点发送带技能凭据的 `POST /invoke/cron`。例如：
+
+```json
+{"cron_id":"check_reminders","triggered_at":"2026-12-17T08:30:00+08:00"}
+```
+
+下面是 HTTP 处理函数完成鉴权和 JSON 解码后的业务示例。仅在用户配置的时间返回播报动作。
+
+```python
+from datetime import datetime
+
+def on_cron(req, config):
+    when = datetime.fromisoformat(req["triggered_at"])
+    if req["cron_id"] == "refresh_ics":
+        refresh_ics()
+    elif req["cron_id"] == "check_reminders":
+        if when.strftime("%H:%M") == config["summary_time"]:
+            return {
+                "device_id": config.get("device_id") or "default",
+                "actions": [{"type": "speak", "text": summary_for(when.date())}],
+            }
+    return {"actions": []}
+```
+
+同一任务执行期间的下一次触发会跳过。服务端不重试失败的回调，也不补发停机期间的任务。业务逻辑需要去重时可使用 `cron_id` 和 `triggered_at`。完整语义见[定时任务与事件响应](PROTOCOL.md#定时任务与事件响应)。
+
+### 4.5 普通播放事件
+
+在 `[triggers]` 下设置 `events = ["playback_state_changed", "playback_finished"]`。服务端通过 `POST /invoke/event` 发送事件。
+
+```json
+{"device_id":"speaker-1","event":"state_changed","status":"playing"}
+```
+
+只记录状态时返回 `{"actions":[]}`。需要操作时可返回 `{"actions":[{"type":"set_volume","value":35}]}`，目标固定为事件音箱，不能再传 `device_id`。非空响应需要 `proactive` 和相应动作权限，此例还需要 `set_volume`。不要在每次状态变化时无条件发出会再次触发该事件的动作。歌单切换使用 `/invoke/media`，避免重复续播。
+
+这两类回调都不使用语音接管、追问字段。当前 Rust SDK 保持 `on_cron` 和 `on_event` 的 `Result<()>` 签名。在回调内调用 `ctx.action(...).await?` 会把动作写入本次响应。Cron 的首次调用确定目标，Event 使用请求中的设备 ID。不调用则返回空数组。无需再请求 `POST /actions`。如果任务只更新缓存，勿扰期间仍会收到回调。
+
+### 4.6 其他可选回调端点
+
 - `POST /config/reload`：用户在控制台保存技能配置后触发热重载（无请求体，返回 `{"ok": true}`）。
 - `ANY /api/*`：自动由 `xa-server` 反向代理为 `/skills/<id>/api/*`，供 `ui/index.html` 面板调用。
 
@@ -263,208 +321,23 @@ Rust 技能可以直接返回 `VoiceInvokeResponse::audio(url).continue_session(
 ]
 ```
 
-### 5.2 `POST /speaker/{device_id}/speak`（前景瞬时 TTS 播报）
+### 5.2 权限与主动操作
 
-用于主动提醒、通知或长文本播报。经过全局静音时段（DND）与串行队列仲裁；播报前自动挂起背景媒体，播完后自动通知原媒体技能恢复（不抢占背景焦点）。
+本节描述当前实现。拟收敛的权限和 HTTP 范围见[通信协议](PROTOCOL.md#26-稳定范围与实施差异)。[SDK 重构计划](SKILL_SDK_PLAN.md)中的 Rust 示例尚未实施。
 
-| 请求字段 | 类型 | 必填 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `text` | string | 是 | — | 待播报文本 |
-| `priority` | i32 | 否 | `50` / `80` | 优先级：应急 `100` > 语音回复 `80` > 日程提醒 `50` > 音乐 `20` |
-| `force` | bool | 否 | `false` | `true` 时无视全局 DND 静音时段强制播报 |
-| `dialog_id` | string | 否 | `null` | 关联某次语音对话时传入，自动视为语音回复（不受 DND 拦截） |
-| `interrupt_first` | bool | 否 | `false` | 播报前是否先强制停止当前音频 |
+把 `permissions = ["panel", "play_media", "media_control"]` 写在 `skill.toml` 顶层、首个表之前。外部技能默认只有基础语音回复，其他操作须由部署者额外授权。服务端取声明与授权的交集。内置目录里的技能默认使用清单声明，显式配置同名授权时也会取交集。只把可信技能放入内置目录。权限控制覆盖服务端接口，子进程仍能使用所在系统开放的文件与网络资源。
 
-```json
-// Request
-{"text": "下午三点有产品评审会", "priority": 50, "force": false}
+在 Compose 的 `.env` 中按需设置并重建容器。原生运行时导出同名环境变量。下例授权官方扩展，买瓜技能无需额外权限。
 
-// Response (200 OK)
-{"accepted": true, "skipped_reason": null}
-// 若被静音时段拦截：
-{"accepted": false, "skipped_reason": "dnd_active"}
+```dotenv
+XA_SKILL_GRANTS='{"music":["panel","media_control","play_media"],"radio":["panel","media_control","play_media"],"llm":["panel"],"wol":["panel","send_udp"]}'
 ```
 
-### 5.3 `POST /speaker/{device_id}/play_url`（前景瞬时音频 URL）
-
-Rust 技能可在 `SkillHandler::audio_router` 下注册 `/{token}` 路由，使用 `ctx.audio_url(&token)` 获取本机地址。该路由挂在技能进程的 `/audio` 下，不经公开的技能面板接口。为每个来源生成随机令牌并限制有效期。直接回答用户时返回 `VoiceInvokeResponse::audio(ctx.audio_url(&token))`，需要在动作中播放时使用下方接口。两者选其一。
-
-用于播放**短音效、外部 TTS 语音**等瞬时前景音频。**不抢占全局持久媒体焦点**：播放期间自动挂起背景音乐/电台，短音频播完后自动恢复原背景媒体。
-
-| 请求字段 | 类型 | 必填 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `url` | string | 是 | — | 服务端可访问的 HTTP(S) 音频 URL |
-| `direct` | bool | 否 | `false` | 默认由服务端中转。仅音箱可直接访问时才设为 true |
-| `priority` | i32 | 否 | `25` | 仲裁优先级 |
-| `force` | bool | 否 | `false` | 是否绕过全局 DND 静音时段 |
-| `dialog_id` | string | 否 | `null` | 关联语音对话 ID |
-| `interrupt_first` | bool | 否 | `false` | 是否先软中断当前播放 |
-
-```json
-// Request
-{"url": "http://192.168.1.10:8080/doorbell.mp3", "priority": 60, "force": true}
-
-// Response (200 OK)
-{"accepted": true, "skipped_reason": null}
-```
-
-### 5.4 `POST /media/play`（背景持久媒体 · 申请焦点 / 切歌 / 续播）
-
-用于**音乐库、播客、有声书、网络电台**等长时背景媒体技能。每台音箱同一时刻至多只有 1 个持久媒体 Owner；新技能调用时，Core 会自动向旧 Owner 发送 `focus_lost`。
-
-| 请求字段 | 类型 | 必填 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `device_id` | string | 是 | — | 目标音箱 ID（支持 `"default"`） |
-| `url` | string | 是 | — | 音频流 HTTP(S) 地址（续播时可由技能生成带新签名或时间偏移的新 URL） |
-| `session_id` | string | 否 | `null` | **新发起播放（点歌/换台）传 `null`**，Core 分配全新 `session_id` 并接管焦点；**连播切下一首或响应 `resume_requested` 时必须传回当前 `session_id`**，若焦点已失将返回 `stale_session` 拒绝 |
-| `title` | string | 否 | `""` | 展示在 Web 控制台设备卡片的媒体标题 |
-| `duration_sec` | u64 | 否 | `null` | 曲目总时长（秒）。传入 `> 0` 时 Core 自动托管 `duration_sec + 2s` EOF 看门狗；直播流（如电台）请传 `null` |
-| `seek_ms` | u64 | 否 | `null` | 续播起点毫秒数，Core 据此自动扣除看门狗剩余时长，并在支持硬件 seek 的驱动上透传给设备 |
-| `resumable` | bool | 否 | `true` | 被打断（问答 / 主动播报）彻底结束后，是否允许 Core 向本技能发送 `resume_requested` |
-| `force` | bool | 否 | `false` | 预留字段（默认 `false`） |
-| `dialog_id` | string | 否 | `null` | 关联触发本次播放的语音对话 ID |
-
-| 响应字段 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| `accepted` | bool | 是否成功启动播放 |
-| `session_id` | string \| null | 本次会话唯一 ID（如 `"ms-1"`），技能需按 `device_id` 保存在内存中用于后续事件比对与续播 |
-| `skipped_reason` | string \| null | 被拒绝原因：常见为 `"stale_session"`（携带的 `session_id` 已失焦，应静默丢弃不再切歌） |
-
-```json
-// 1) 首次点歌（不传 session_id，获取新焦点）
-{
-  "device_id": "lx06-a9zh56770",
-  "url": "https://media.example.local/Audio/123/stream?static=true",
-  "title": "孙燕姿 - 我不难过",
-  "duration_sec": 322,
-  "resumable": true,
-  "dialog_id": "dlg-10"
-}
-// Response: {"accepted": true, "session_id": "ms-1", "skipped_reason": null}
-
-// 2) 收到 resume_requested { position_ms: 42919 } 后带偏移流续播（必须传回 session_id）
-{
-  "device_id": "lx06-a9zh56770",
-  "session_id": "ms-1",
-  "url": "https://media.example.local/Audio/123/stream.mp3?startTimeTicks=429190000",
-  "title": "孙燕姿 - 我不难过",
-  "duration_sec": 322,
-  "seek_ms": 42919,
-  "resumable": true
-}
-// 若期间用户已切台或喊停止：{"accepted": false, "session_id": "ms-1", "skipped_reason": "stale_session"}
-```
-
-### 5.5 `POST /media/stop`（释放背景媒体焦点）
-
-技能主动停止播放并释放该设备的媒体焦点（若携带 `session_id` 且已不是当前焦点，则安全无操作）。
-
-```json
-// Request
-{"device_id": "lx06-a9zh56770", "session_id": "ms-1"}
-
-// Response (200 OK)
-{"ok": true}
-```
-
-### 5.6 `POST /speaker/{device_id}/control`、`POST /speaker/{device_id}/udp` 与 `PUT /triggers`
-
-- **`POST /speaker/{device_id}/control`**：播放暂停/恢复/音量控制（调用 `pause` 会将媒体标记为 `PausedByUser`，后续播报或对话不会误触发自动恢复）：
-
-```json
-// Request: action = "play" | "pause" | "get_status" | "volume" (value: 0..=100)
-{"action": "volume", "value": 45}
-// Response (200 OK)
-{"ok": true, "volume": 45}
-```
-
-<a id="udp"></a>
-
-**通过音箱发送局域网 UDP 数据报**
-
-先检查目标音箱的 `online` 和 `speaker_caps.send_udp`。用实际音箱 ID 调用 `POST /speaker/{device_id}/udp`。Rust SDK 对应 `CoreClient::send_udp(device_id, &UdpDatagram)`。
-
-```json
-{"address":"192.168.1.255","port":9000,"payload":[1,2,255]}
-```
-
-- `address` 支持私有 IPv4、链路本地地址及全局广播地址 `255.255.255.255`。端口为 1–65535。每次发送一份 1–1400 字节的数据报，`payload` 为字节数组。
-- 成功返回 `{"ok":true}`，仅表示音箱已将数据交给系统发送，不保证目标收到。音箱离线或不支持时返回错误，不会自动改由服务器发送。
-- 技能负责组装业务数据。以局域网唤醒为例，技能解析 MAC、构造唤醒包，再选择本地 UDP 套接字直发或音箱代发。小米云端不支持代发。
-
-- **`PUT /triggers`**：动态上报技能的关键词与正则，实时同步至所有在线音箱的边缘劫持层：
-
-```json
-// Request
-{"keywords": ["播放中国之声", "听交通广播"], "regex": ["^帮我查一下(.+)$"]}
-// Response (200 OK)
-{"ok": true}
-```
-
-## 5.5 持久媒体与断点续播技能开发指南
-
-`xa-server` 严格遵循**微内核（Audio Focus）与业务分离**原则：底座不感知播放列表、媒体源鉴权或音频格式，只负责全局焦点仲裁、中断保护、EOF 看门狗与进度记录。开发持久媒体技能（音乐 / 播客 / 有声书 / 电台）只需遵循以下 4 条约定：
-
-1. **选对原语**：长音频 / 歌单 / 直播电台必须调用 `POST /media/play`（不要用 `/speaker/{id}/play_url`，后者仅用于短音效且不拥有背景焦点）。
-2. **按设备保存 `session_id`**：用户新点播时 `session_id` 传 `null` 并记下返回的 `session_id`；收到 `track_finished` 切下一首或收到 `resume_requested` 续播时，**必须回传该 `session_id`**。若返回 `skipped_reason: "stale_session"`，直接静默忽略即可。
-3. **精准断点续播 vs 从头续播**：
-   - 收到 `POST /invoke/media` 的 `{"event": "resume_requested", "position_ms": 42919}` 时，若音频链接带时效签名（如云听 HLS `key`、飞牛临时链接），请先**实时刷新有效 URL**。
-   - 部分小米音箱（如 LX06）原厂固件 `player_play_url` 不支持硬件中途 `seek`。需要精准断点续播的技能，推荐在业务侧生成带时间偏移的音频流 URL（例如 Jellyfin 使用 `stream.mp3?audioCodec=mp3&startTimeTicks={position_ms * 10000}`、Subsonic 使用 `format=mp3&timeOffset={sec}`），并同时把 `seek_ms: position_ms` 传给 `/media/play`，让底座准确扣除剩余 EOF 看门狗时长。
-   - 若业务方不需要处理断点偏移（如直播电台或允许从头重播），直接刷新有效 URL 调用 `/media/play` 且不传 `seek_ms` 即可。
-4. **正确响应 `focus_lost`**：收到 `focus_lost` 且 `session_id` 匹配时，立刻清空本地活跃 `session_id`（无需再反调 `/media/stop`）。
-
-### 续播完整代码示例（Rust）
-
-```rust
-// 处理 Core 发来的 POST /invoke/media 定向回调
-async fn on_media_event(ctx: &SkillContext, req: MediaEventRequest) -> Result<()> {
-    match req.kind {
-        MediaEventKind::ResumeRequested { position_ms } => {
-            let Some(item) = state.get_active_item(&req.device_id, &req.session_id) else {
-                return Ok(()); // 本地已停止或 session_id 不匹配，直接忽略
-            };
-            let (resume_url, effective_seek_ms) = if let Some(ms) = position_ms.filter(|&m| m >= 2000) {
-                (item.build_offset_stream_url(ms).await?, Some(ms))
-            } else {
-                (item.build_fresh_stream_url().await?, None)
-            };
-            let _out = ctx.core.media_play(&CoreMediaPlayRequest {
-                device_id: req.device_id,
-                session_id: Some(req.session_id),
-                url: resume_url,
-                title: item.title,
-                duration_sec: item.duration_sec,
-                seek_ms: effective_seek_ms,
-                resumable: true,
-                force: false,
-                dialog_id: None,
-            }).await?;
-        }
-        MediaEventKind::TrackFinished => {
-            if let Some(next) = state.advance_next(&req.device_id, &req.session_id) {
-                let url = next.build_fresh_stream_url().await?;
-                ctx.core.media_play(&CoreMediaPlayRequest {
-                    device_id: req.device_id,
-                    session_id: Some(req.session_id),
-                    url,
-                    title: next.title,
-                    duration_sec: next.duration_sec,
-                    seek_ms: None,
-                    resumable: true,
-                    force: false,
-                    dialog_id: None,
-                }).await?;
-            }
-        }
-        MediaEventKind::FocusLost { reason: _ } => {
-            state.clear_session_if_matches(&req.device_id, &req.session_id);
-        }
-    }
-    Ok(())
-}
-```
-
-> **底座托管能力**：多轮连续对话保护、启动缓冲抖动过滤、唤醒提前停播防误切歌与曲目 EOF 看门狗均由 `xa-server` 底座统一处理，技能侧只需专注自身业务与上述 3 个媒体事件回调。
+- 语音、媒体、Cron 和 Event 回调中，直接返回动作。Rust 的 `ctx.action(device, action).await?` 在这些回调中把动作加入本次 HTTP 返回值，排在显式返回的动作前。播放媒体时返回预留的 `media_session_id`。处理失败则丢弃本次动作。
+- 面板操作需要 `panel`，使用服务端代理请求携带的临时 `X-XA-Panel`，只在当前请求内有效。SDK 自动传递。后台主动操作需要 `proactive`。两者都要具备动作本身的权限，并遵守勿扰设置。
+- 面板与回调之外的后台任务用 `POST /actions`，例如 `{"device_id":"default","action":{"type":"speak","text":"今日没有安排"}}`。成功响应含可选 `media_session_id`。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。
+- `PUT /triggers` 更新该技能的动态触发词，例如 `{"keywords":["听新闻"],"regex":[]}`。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 `ctx.core.update_dynamic_triggers`。
+- 独立的实时 PCM 通道 `WS /speaker/{device_id}/stream` 需要 `proactive` 和 `pcm_stream`。普通语音、媒体回调和音频取流均使用 HTTP。
 
 ## 6. 最小可运行示例（Rust / Go / Python）
 
@@ -472,15 +345,15 @@ async fn on_media_event(ctx: &SkillContext, req: MediaEventRequest) -> Result<()
 
 ### 6.1 Rust 示例
 
+使用 Rust SDK 时，`on_voice` 可以直接返回 `Ok(VoiceInvokeResponse::text("好的"))`。需要追问的文件回复使用 `VoiceInvokeResponse::sequence(vec![VoiceAction::Audio { source: AudioSource::file("seg1.mp3"), expect_reply: Some(ExpectReply::default()) }])` 构造。下例展示如何直接实现 HTTP 回调。
+
 依赖 `axum`、`tokio`、`serde`、`serde_json`（也可直接复用 `xa-skill-sdk`）：
 
 ```rust
 use axum::{extract::State, http::{header, HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
-use serde::Serialize;
 use serde_json::{json, Value};
 
-#[derive(Serialize)]
-struct VoiceResp { handled: bool, reply: &'static str }
+
 
 async fn health() -> Json<Value> { Json(json!({ "status": "ok" })) }
 
@@ -488,11 +361,11 @@ async fn invoke(
     State(auth): State<String>,
     headers: HeaderMap,
     Json(_req): Json<Value>,
-) -> Result<Json<VoiceResp>, StatusCode> {
+) -> Result<Json<Value>, StatusCode> {
     if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(&auth) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(Json(VoiceResp { handled: true, reply: "我开水果摊的，能卖给你生瓜蛋子" }))
+    Ok(Json(json!({"handled":true,"actions":[{"type":"speak","text":"我开水果摊的，能卖给你生瓜蛋子"}]})))
 }
 
 #[tokio::main]
@@ -560,7 +433,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"handled": true,
-			"reply":   "我开水果摊的，能卖给你生瓜蛋子",
+			"actions": []map[string]string{{"type":"speak","text":"我开水果摊的，能卖给你生瓜蛋子"}},
 		})
 	})
 
@@ -619,7 +492,7 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[gua-skill] device={req.get('device_id')} text={req.get('text')}", flush=True)
         self._send_json(200, {
             "handled": True,
-            "reply": "我开水果摊的，能卖给你生瓜蛋子",
+            "actions": [{"type":"speak","text":"我开水果摊的，能卖给你生瓜蛋子"}],
         })
 
 
@@ -776,7 +649,7 @@ print(json.dumps({
 
 服务端按启动的子进程确定 `skill_id`。普通附加字段使用字符串、布尔值或数值。媒体协议里的 `session_id` 写日志时使用 `media_session_id`，避免与连续对话混淆。字段详见[日志查询协议](PROTOCOL.md#34-运行日志)。
 
-排查“技能已处理但没声音”时，展开“技能已处理”查看 `fields.response`。如果技能调用了 `media_play`，请传入当前请求的 `dialog_id`，确保请求与音箱状态归入同一轮。核对 `media.requested` 的曲目，再检查 `media.ack` 后是否收到 `media.started`。若出现 `media.early_finish`，可按 `playback_id` 查看后续是否恢复。仅凭结束信号无法区分缓冲、网络和解码问题。
+排查“技能已处理但没声音”时，展开“技能已处理”查看 `fields.response`。检查 `actions` 中是否包含 `play_media`，服务端自动关联本轮对话。核对 `media.requested` 的曲目，再检查 `media.ack` 后是否收到 `media.started`。若出现 `media.early_finish`，可按 `playback_id` 查看后续是否恢复。仅凭结束信号无法区分缓冲、网络和解码问题。
 
 对话记录和实时事件默认显示语音识别原文。排查未命中时，先搜索识别结果，再核对触发词和标点。日志导出和 Docker 输出也会包含识别原文。服务端和 SDK 不对日志内容做脱敏。日志可能包含声纹昵称、回复、完整链接和技能自行输出的凭据，请避免在技能中记录密钥，分享前检查导出内容。
 

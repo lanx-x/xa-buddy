@@ -27,7 +27,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 use xa_agent_protocol::{DialogPhase, PlaybackStatus};
 use xa_backend::BackendEvent;
-use xa_skill_protocol::{priority, BackendKind, EventInvokeRequest, VoiceInvokeRequest};
+use xa_skill_protocol::{BackendKind, EventInvokeRequest, VoiceInvokeRequest, VoiceInvokeResponse};
 
 use crate::api::{build_router, AppState};
 use crate::config::{Cli, ServerConfig};
@@ -36,7 +36,7 @@ use crate::events::{DeviceChange, SseEvent};
 use crate::log_hub::ServerLogHub;
 use crate::playback::PlaybackCoordinator;
 use crate::skills::SkillManager;
-use crate::speaker::{AudioAction, SpeakerRuntime, TriggerSource};
+use crate::speaker::SpeakerRuntime;
 use crate::store::PersistentStore;
 
 #[tokio::main]
@@ -121,6 +121,9 @@ async fn main() -> Result<()> {
         sse_tx: sse_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
     };
+    let app_context = Arc::new(state.clone());
+    let _ = skills.app.set(Arc::downgrade(&app_context));
+    let cron_worker = tokio::spawn(skills.clone().run_crons(shutdown_rx.clone()));
     voice_engine.spawn_worker(shutdown_rx.clone());
 
     // Spawn backend event dispatcher (VoiceCommand -> Skills -> Arbiter; PlaybackState -> SSE + Skills)
@@ -164,6 +167,9 @@ async fn main() -> Result<()> {
         .context("xa-server HTTP server exited with error")?;
 
     info!("xa-server shutting down: stopping skills and device backends...");
+    if let Err(error) = cron_worker.await {
+        warn!(%error, "skill cron worker failed");
+    }
     skills.shutdown_all().await;
     devices.shutdown_all();
     info!("xa-server stopped cleanly");
@@ -689,41 +695,29 @@ async fn handle_voice_command(
         .skills
         .dispatch_voice(req, effective_target_skill.as_deref())
         .await;
-    let (matched_skill, response) = dispatched
-        .map(|(id, response)| (Some(id), response))
-        .unwrap_or_default();
-    let xa_skill_protocol::VoiceInvokeResponse {
-        handled,
-        mut reply,
-        reply_audio,
-        continue_session,
-        session_timeout_secs,
-        actions,
-    } = response;
+    let (access, response) = dispatched.map(|(a, r)| (Some(a), r)).unwrap_or_default();
+    let matched_skill = access.as_ref().map(|a| a.id.clone());
     if let Some(skill) = &matched_skill {
         xa_log::set("skill_id", skill.clone());
         turn.0 = Some(xa_log::current());
     }
+    let transcript = response.transcript();
+    let mut reply = None;
     let mut failed = false;
-    let mixed = !actions.is_empty() && (reply.is_some() || reply_audio.is_some());
-    let audio = reply_audio.filter(|_| handled && !mixed).and_then(|clip| {
-        if let Err(err) = audio_proxy::validate(&clip.url) {
-            failed = true;
-            warn!(category="audio",event_name="audio.invalid",%err,"音频地址无效");
-            return None;
-        }
-        Some(AudioAction::DialogAudio {
-            relay: (!clip.direct).then(|| state.audio_proxy.clone()),
-            url: clip.url,
-            dialog_id: dialog_id.clone(),
-        })
-    });
-    let idle_timeout = Duration::from_secs(session_timeout_secs.unwrap_or(60).clamp(5, 300));
+    let expect_reply = response.reply_options();
+    let awaiting_reply = expect_reply.is_some();
+    let idle_timeout = Duration::from_secs(
+        expect_reply
+            .and_then(|e| e.timeout_secs)
+            .unwrap_or(10)
+            .clamp(5, 300),
+    );
+    let VoiceInvokeResponse { handled, actions } = response;
     // Keep capture active while playing, with a bounded fallback if the turn is abandoned.
     let timeout = idle_timeout + Duration::from_secs(330);
     // Update multi-turn voice session state BEFORE speaking so capture-all is already active
     // if the user interrupts or speaks immediately.
-    let session_gen = if handled && continue_session {
+    let session_gen = if handled && awaiting_reply {
         if let Some(ref skill_id) = matched_skill {
             Some(
                 sessions
@@ -774,65 +768,37 @@ async fn handle_voice_command(
                     .await;
             }
 
-            let action = audio.or_else(|| {
-                reply
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|text| AudioAction::Speak {
-                        text: text.to_owned(),
-                        dialog_id: Some(dialog_id.clone()),
-                        interrupt_first: backend.mode() == BackendKind::Cloud,
-                    })
+            let has_output = actions.iter().any(|a| {
+                matches!(
+                    a,
+                    xa_skill_protocol::VoiceAction::Audio { .. }
+                        | xa_skill_protocol::VoiceAction::Speak { .. }
+                )
             });
-            let mut reply_ok = action.is_some();
-            if !actions.is_empty() {
-                if mixed {
-                    reply_ok = false;
-                    failed = true;
-                    warn!(category="conversation",event_name="dialog.error",%device_id,"技能同时返回动作和直接回复");
-                } else {
-                    let transcript = actions
-                        .iter()
-                        .filter_map(|a| match a {
-                            xa_skill_protocol::VoiceAction::Speak { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let has_output = actions.iter().any(|a| {
-                        matches!(
-                            a,
-                            xa_skill_protocol::VoiceAction::Audio { .. }
-                                | xa_skill_protocol::VoiceAction::Speak { .. }
-                        )
-                    });
-                    let result = state
-                        .speaker_runtime
-                        .deliver_sequence(backend.clone(), &dialog_id, actions, &state.audio_proxy)
-                        .await;
-                    reply_ok = result.is_ok() && has_output;
-                    if let Err(err) = result {
-                        failed = true;
-                        warn!(category="conversation",event_name="dialog.error",%device_id,%err,"技能动作执行失败");
-                    } else if !transcript.is_empty() {
-                        reply = Some(transcript);
-                    }
-                }
-            } else if let Some(action) = action {
-                if let Err(err) = state
+            let mut reply_ok = false;
+            if let Some(access) = access.as_ref().filter(|_| !actions.is_empty()) {
+                match state
                     .speaker_runtime
-                    .submit(
+                    .deliver_sequence(
+                        &state.devices,
                         backend.clone(),
-                        action,
-                        priority::VOICE,
-                        TriggerSource::Voice,
-                        false,
+                        speaker::Invocation::Voice(&dialog_id),
+                        actions,
+                        &state.audio_proxy,
+                        access,
                     )
                     .await
                 {
-                    failed = true;
-                    warn!(category="conversation",event_name="dialog.error",%device_id, error = %err, "技能回复未能播完");
-                    reply_ok = false;
+                    Ok(()) => {
+                        reply_ok = has_output;
+                        if !transcript.is_empty() {
+                            reply = Some(transcript);
+                        }
+                    }
+                    Err(err) => {
+                        failed = true;
+                        warn!(category="conversation",event_name="dialog.error",%device_id,%err,"技能动作执行失败");
+                    }
                 }
             }
             if !reply_ok
@@ -857,7 +823,7 @@ async fn handle_voice_command(
                 }
                 _ => None,
             };
-            let should_reopen_mic = reply_ok && continue_session && mic_skip_reason.is_none();
+            let should_reopen_mic = reply_ok && awaiting_reply && mic_skip_reason.is_none();
             if should_reopen_mic {
                 // Hold media for the actual follow-up deadline.
                 playback.end_foreground_dialog_with_delay(
@@ -891,7 +857,7 @@ async fn handle_voice_command(
                     }
                 }
             } else {
-                if continue_session && reply_ok {
+                if awaiting_reply && reply_ok {
                     info!(
                         category = "conversation",
                         event_name = "mic.skipped",
@@ -943,7 +909,7 @@ async fn handle_voice_command(
         elapsed_ms,
         handled,
         failed,
-        continue_session = continue_session && sessions.active_skill(&device_id).is_some(),
+        awaiting_reply = awaiting_reply && sessions.active_skill(&device_id).is_some(),
         "本轮处理结束"
     );
     let _ = state.sse_tx.send(SseEvent::VoiceActivity {

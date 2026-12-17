@@ -65,9 +65,19 @@ pub struct CoreClient {
     http: reqwest::Client,
 }
 
+#[derive(Debug)]
+pub struct DndActive;
+impl std::fmt::Display for DndActive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dnd_active")
+    }
+}
+impl std::error::Error for DndActive {}
 impl CoreClient {
     pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()
             .context("failed to build CoreClient HTTP client")?;
@@ -99,150 +109,35 @@ impl CoreClient {
         resp.json().await.context("decode list_devices response")
     }
 
-    pub async fn speak(&self, device_id: &str, req: &CoreSpeakRequest) -> Result<ArbiterOutcome> {
-        let url = format!("{}/speaker/{}/speak", self.base_url, device_id);
-        let preview: String = req.text.chars().take(80).collect();
-        info!(%device_id, priority = ?req.priority, force = req.force, text = %preview, "core.speak request");
-        let resp = self
-            .http
-            .post(&url)
-            .header("authorization", self.auth_header())
-            .json(req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(%device_id, %status, body = %body, "core.speak failed");
-            bail!("Core speak failed ({status}): {body}");
-        }
-        let outcome: ArbiterOutcome = resp.json().await.context("decode speak outcome")?;
-        info!(%device_id, accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "core.speak completed");
-        Ok(outcome)
-    }
-
-    pub async fn play_url(
+    pub async fn submit(
         &self,
         device_id: &str,
-        req: &CorePlayUrlRequest,
-    ) -> Result<ArbiterOutcome> {
-        let url = format!("{}/speaker/{}/play_url", self.base_url, device_id);
-        info!(%device_id, priority = ?req.priority, force = req.force, direct = req.direct, "core.play_url request");
-        let resp = self
+        action: VoiceAction,
+        panel: Option<String>,
+    ) -> Result<ActionResult> {
+        let mut request = self
             .http
-            .post(&url)
+            .post(format!("{}/actions", self.base_url))
             .header("authorization", self.auth_header())
-            .json(req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(%device_id, %status, body = %body, "core.play_url failed");
-            bail!("Core play_url failed ({status}): {body}");
+            .json(&ActionRequest {
+                device_id: device_id.into(),
+                action,
+            });
+        if let Some(panel) = panel {
+            request = request.header("x-xa-panel", panel);
         }
-        let outcome: ArbiterOutcome = resp.json().await.context("decode play_url outcome")?;
-        info!(%device_id, accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "core.play_url completed");
-        Ok(outcome)
-    }
-
-    pub async fn media_play(&self, req: &CoreMediaPlayRequest) -> Result<CoreMediaPlayOutcome> {
-        let url = format!("{}/media/play", self.base_url);
-        info!(
-            device_id = %req.device_id,
-            media_session_id = %req.session_id.as_deref().unwrap_or_default(),
-            duration_sec = ?req.duration_sec,
-            seek_ms = ?req.seek_ms,
-            resumable = req.resumable,
-            "core.media_play request"
-        );
-        let resp = self
-            .http
-            .post(&url)
-            .header("authorization", self.auth_header())
-            .json(req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(device_id = %req.device_id, %status, body = %body, "core.media_play failed");
-            bail!("Core media_play failed ({status}): {body}");
+        let response = request.send().await?;
+        if response.status() == StatusCode::CONFLICT {
+            return Err(DndActive.into());
         }
-        let outcome: CoreMediaPlayOutcome =
-            resp.json().await.context("decode media_play outcome")?;
-        info!(
-            device_id = %req.device_id,
-            accepted = outcome.accepted,
-            media_session_id = %outcome.session_id.as_deref().unwrap_or_default(),
-            skipped = ?outcome.skipped_reason,
-            "core.media_play completed"
-        );
-        Ok(outcome)
-    }
-
-    pub async fn media_stop(&self, req: &CoreMediaStopRequest) -> Result<()> {
-        let url = format!("{}/media/stop", self.base_url);
-        info!(device_id = %req.device_id, media_session_id = %req.session_id.as_deref().unwrap_or_default(), "core.media_stop request");
-        let resp = self
-            .http
-            .post(&url)
-            .header("authorization", self.auth_header())
-            .json(req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(device_id = %req.device_id, %status, body = %body, "core.media_stop failed");
-            bail!("Core media_stop failed ({status}): {body}");
+        if !response.status().is_success() {
+            bail!(
+                "action rejected ({}): {}",
+                response.status(),
+                response.text().await?
+            )
         }
-        Ok(())
-    }
-
-    pub async fn control(&self, device_id: &str, req: &CoreControlRequest) -> Result<()> {
-        let url = format!("{}/speaker/{}/control", self.base_url, device_id);
-        info!(%device_id, action = ?req.action, value = ?req.value, "core.control request");
-        let resp = self
-            .http
-            .post(&url)
-            .header("authorization", self.auth_header())
-            .json(req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(%device_id, %status, body = %body, "core.control failed");
-            bail!("Core control failed ({status}): {body}");
-        }
-        Ok(())
-    }
-
-    pub async fn send_udp(&self, device_id: &str, req: &UdpDatagram) -> Result<()> {
-        req.validate().map_err(anyhow::Error::msg)?;
-        let url = format!("{}/speaker/{}/udp", self.base_url, device_id);
-        info!(%device_id, address = %req.address, bytes = req.payload.len(), port = req.port, "core.send_udp request");
-        let resp = self
-            .http
-            .post(&url)
-            .header("authorization", self.auth_header())
-            .json(req)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            warn!(%device_id, %status, body = %body, "core.send_udp failed");
-            bail!("Core send_udp failed ({status}): {body}");
-        }
-        Ok(())
+        Ok(response.json().await?)
     }
 
     pub async fn update_dynamic_triggers(&self, req: &CoreDynamicTriggersRequest) -> Result<()> {
@@ -270,19 +165,64 @@ impl CoreClient {
     }
 }
 
-/// Shared context passed to every `SkillHandler` callback.
+// Panel credentials are scoped to the incoming HTTP handler.
+tokio::task_local! {static PANEL: String;}
+struct Plan {
+    device: std::sync::OnceLock<String>,
+    media_session: String,
+    steps: std::sync::Mutex<Vec<VoiceAction>>,
+}
 #[derive(Clone)]
 pub struct SkillContext {
+    plan: Option<Arc<Plan>>,
     pub env: SkillEnv,
     pub core: CoreClient,
 }
 
 impl SkillContext {
-    /// URL for a private audio source hosted by this skill's loopback listener.
-    pub fn audio_url(&self, token: &str) -> String {
-        format!("http://{}/audio/{token}", self.env.listen_addr)
+    fn for_call(&self, device: &str, session: &str) -> Self {
+        self.callback(Some(device), session)
     }
-
+    fn callback(&self, device: Option<&str>, session: &str) -> Self {
+        Self {
+            plan: Some(Arc::new(Plan {
+                device: device
+                    .map(|id| std::sync::OnceLock::from(id.to_owned()))
+                    .unwrap_or_default(),
+                media_session: session.into(),
+                steps: Default::default(),
+            })),
+            ..self.clone()
+        }
+    }
+    /// In /invoke callbacks this appends to the HTTP response. The first cron
+    /// action selects the target for the whole response. Outside callbacks this submits directly.
+    pub async fn action(&self, device: &str, action: VoiceAction) -> Result<ActionResult> {
+        if let Some(plan) = &self.plan {
+            anyhow::ensure!(
+                !device.trim().is_empty()
+                    && plan.device.get_or_init(|| device.to_owned()) == device,
+                "cannot target another speaker during a callback"
+            );
+            let media = matches!(action, VoiceAction::PlayMedia { .. });
+            let mut steps = plan.steps.lock().unwrap();
+            anyhow::ensure!(steps.len() < 16, "too many actions");
+            steps.push(action);
+            Ok(ActionResult {
+                media_session_id: media.then(|| plan.media_session.clone()),
+            })
+        } else {
+            self.core
+                .submit(device, action, PANEL.try_with(Clone::clone).ok())
+                .await
+        }
+    }
+    fn steps(&self) -> Vec<VoiceAction> {
+        self.plan
+            .as_ref()
+            .map(|p| std::mem::take(&mut *p.steps.lock().unwrap()))
+            .unwrap_or_default()
+    }
     pub fn load_config<T: DeserializeOwned + Default>(&self) -> Result<T> {
         if !self.env.config_path.exists() {
             return Ok(T::default());
@@ -320,7 +260,6 @@ pub trait SkillHandler: Send + Sync + 'static {
     ) -> Result<VoiceInvokeResponse> {
         Ok(VoiceInvokeResponse {
             handled: false,
-            reply: None,
             ..Default::default()
         })
     }
@@ -350,7 +289,7 @@ pub trait SkillHandler: Send + Sync + 'static {
     }
 
     /// Local audio sources mounted under /audio, outside the public /api proxy.
-    fn audio_router(&self) -> Option<Router> {
+    fn audio_router(&self, _ctx: SkillContext) -> Option<Router> {
         None
     }
 
@@ -393,6 +332,7 @@ impl SkillRuntime {
 
         let core = CoreClient::new(&env.core_api_url, &env.skill_secret)?;
         let ctx = SkillContext {
+            plan: None,
             env: env.clone(),
             core,
         };
@@ -416,11 +356,26 @@ impl SkillRuntime {
                 ctx: ctx.clone(),
             });
 
-        if let Some(audio) = handler.audio_router() {
-            app = app.nest("/audio", audio);
+        if let Some(audio) = handler.audio_router(ctx.clone()) {
+            let secret = env.skill_secret.clone();
+            app = app.nest(
+                "/audio",
+                audio.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let ok = check_core_auth(req.headers(), &secret);
+                        async move {
+                            if ok {
+                                next.run(req).await
+                            } else {
+                                StatusCode::UNAUTHORIZED.into_response()
+                            }
+                        }
+                    },
+                )),
+            );
         }
         if let Some(api) = handler.api_router(ctx.clone()) {
-            app = app.nest("/api", api);
+            app = app.nest("/api", api.layer(axum::middleware::from_fn(panel_context)));
         }
 
         let listener = TcpListener::bind(&env.listen_addr)
@@ -441,6 +396,18 @@ impl SkillRuntime {
         info!(skill_id = %env.skill_id, "skill subprocess stopped cleanly");
         Ok(())
     }
+}
+
+async fn panel_context(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if let Some(token) = req.headers().get("x-xa-panel").cloned() {
+        return PANEL
+            .scope(token.to_str().unwrap_or_default().into(), next.run(req))
+            .await;
+    }
+    next.run(req).await
 }
 
 fn check_core_auth(headers: &HeaderMap, expected_secret: &str) -> bool {
@@ -487,6 +454,11 @@ async fn handle_voice<H: SkillHandler>(
         )
             .into_response();
     }
+    let reservation = headers
+        .get("x-xa-media-session")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let ctx = state.ctx.for_call(&req.device_id, reservation);
     let started = std::time::Instant::now();
     let device_id = req.device_id.clone();
     let dialog_id = req.dialog_id.clone();
@@ -499,8 +471,11 @@ async fn handle_voice<H: SkillHandler>(
     ids.insert("dialog_id".into(), dialog_id.into());
     xa_log::scope(ids, async move {
         tracing::debug!(event_name = "skill.voice.received", "收到语音请求");
-        match state.handler.on_voice(&state.ctx, req).await {
-            Ok(resp) => {
+        match state.handler.on_voice(&ctx, req).await {
+            Ok(mut resp) => {
+                let mut actions = ctx.steps();
+                actions.append(&mut resp.actions);
+                resp.actions = actions;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 tracing::debug!(
                     event_name = "skill.voice.returned",
@@ -536,8 +511,16 @@ async fn handle_event<H: SkillHandler>(
             .into_response();
     }
     tracing::debug!(device_id = %req.device_id, event = ?req.event, status = ?req.status, "on_event received");
-    match state.handler.on_event(&state.ctx, req).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+    let reservation = headers
+        .get("x-xa-media-session")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let ctx = state.ctx.callback(Some(&req.device_id), reservation);
+    match state.handler.on_event(&ctx, req).await {
+        Ok(()) => Json(EventInvokeResponse {
+            actions: ctx.steps(),
+        })
+        .into_response(),
         Err(err) => {
             warn!(skill = %state.ctx.env.skill_id, error = %err, "on_event failed");
             (
@@ -570,8 +553,9 @@ async fn handle_media_event<H: SkillHandler>(
     let mut ids = xa_log::Fields::new();
     ids.insert("device_id".into(), req.device_id.clone().into());
     ids.insert("media_session_id".into(), req.session_id.clone().into());
-    match xa_log::scope(ids, state.handler.on_media_event(&state.ctx, req)).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+    let ctx = state.ctx.for_call(&req.device_id, &req.session_id);
+    match xa_log::scope(ids, state.handler.on_media_event(&ctx, req)).await {
+        Ok(()) => Json(serde_json::json!({"actions":ctx.steps()})).into_response(),
         Err(err) => {
             warn!(skill = %state.ctx.env.skill_id, error = %err, "on_media_event failed");
             (
@@ -596,8 +580,20 @@ async fn handle_cron<H: SkillHandler>(
             .into_response();
     }
     info!(cron_id = %req.cron_id, triggered_at = %req.triggered_at, "on_cron received");
-    match state.handler.on_cron(&state.ctx, req).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+    let reservation = headers
+        .get("x-xa-media-session")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let ctx = state.ctx.callback(None, reservation);
+    match state.handler.on_cron(&ctx, req).await {
+        Ok(()) => Json(CronInvokeResponse {
+            device_id: ctx
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.device.get().cloned()),
+            actions: ctx.steps(),
+        })
+        .into_response(),
         Err(err) => {
             warn!(skill = %state.ctx.env.skill_id, error = %err, "on_cron failed");
             (
@@ -621,7 +617,15 @@ async fn handle_config_reload<H: SkillHandler>(
             .into_response();
     }
     info!("on_config_reload triggered");
-    match state.handler.on_config_reload(&state.ctx).await {
+    let reload = async {
+        state.handler.on_config_reload(&state.ctx).await?;
+        if let Some(triggers) = state.handler.dynamic_triggers() {
+            state.ctx.core.update_dynamic_triggers(&triggers).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    match reload {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(err) => {
             warn!(skill = %state.ctx.env.skill_id, error = %err, "on_config_reload failed");
@@ -660,6 +664,31 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn callback_actions_are_returned_and_bound_to_one_device() {
+        let ctx = SkillContext {
+            env: SkillEnv {
+                skill_id: "fixture".into(),
+                skill_secret: "test".into(),
+                listen_addr: String::new(),
+                core_api_url: String::new(),
+                data_dir: PathBuf::new(),
+                config_path: PathBuf::new(),
+            },
+            core: CoreClient::new("http://127.0.0.1:1", "test").unwrap(),
+            plan: None,
+        };
+        for target in [None, Some("speaker")] {
+            let call = ctx.callback(target, "ms-test");
+            if target.is_some() {
+                assert!(call.action("other", VoiceAction::Pause {}).await.is_err());
+            }
+            call.action("speaker", VoiceAction::Pause {}).await.unwrap();
+            assert!(call.action("other", VoiceAction::Stop {}).await.is_err());
+            assert_eq!(call.steps(), vec![VoiceAction::Pause {}]);
+        }
+    }
 
     #[test]
     fn constant_time_compare() {

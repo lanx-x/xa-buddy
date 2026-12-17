@@ -14,12 +14,10 @@ use axum::{Json, Router};
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
-use xa_skill_sdk::{
-    CoreSpeakRequest, CronInvokeRequest, VoiceInvokeRequest, VoiceInvokeResponse, priority,
-};
+use xa_skill_sdk::{CronInvokeRequest, VoiceAction, VoiceInvokeRequest, VoiceInvokeResponse};
 use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};
 
-use crate::ics::{IcsEvent, ScheduleOccurrence, occurrences_for_date, parse_ics};
+use crate::ics::{occurrences_for_date, parse_ics, IcsEvent, ScheduleOccurrence};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IcsSubscription {
@@ -107,7 +105,8 @@ fn normalize_schedule_config(cfg: &mut ScheduleConfig) {
         default_summary_time()
     };
     cfg.daily_summary_time = fallback.clone();
-    cfg.daily_summary_schedule.retain(|d, _| (1..=7).contains(d));
+    cfg.daily_summary_schedule
+        .retain(|d, _| (1..=7).contains(d));
     for d in 1u8..=7 {
         cfg.daily_summary_schedule
             .entry(d)
@@ -202,7 +201,11 @@ impl ScheduleShared {
             }
         }
 
-        list.sort_by(|a, b| a.start_time.cmp(&b.start_time).then_with(|| a.title.cmp(&b.title)));
+        list.sort_by(|a, b| {
+            a.start_time
+                .cmp(&b.start_time)
+                .then_with(|| a.title.cmp(&b.title))
+        });
         list
     }
 
@@ -221,7 +224,12 @@ impl ScheduleShared {
             if it.all_day {
                 parts.push(format!("全天{}{}", it.title, loc));
             } else {
-                parts.push(format!("{}{}{}", format_spoken_time(&it.start_time), it.title, loc));
+                parts.push(format!(
+                    "{}{}{}",
+                    format_spoken_time(&it.start_time),
+                    it.title,
+                    loc
+                ));
             }
         }
         format!("{label}共有{}项安排：{}。", items.len(), parts.join("；"))
@@ -290,15 +298,11 @@ impl ScheduleShared {
             if should_fire {
                 let text = self.format_day_summary("早上好，今天", today);
                 if let Err(err) = ctx
-                    .core
-                    .speak(
+                    .action(
                         &target_device,
-                        &CoreSpeakRequest {
+                        VoiceAction::Speak {
+                            expect_reply: None,
                             text,
-                            priority: Some(priority::REMINDER),
-                            force: false,
-                            dialog_id: None,
-                            interrupt_first: Some(false),
                         },
                     )
                     .await
@@ -343,15 +347,11 @@ impl ScheduleShared {
                         loc
                     );
                     if let Err(err) = ctx
-                        .core
-                        .speak(
+                        .action(
                             &target_device,
-                            &CoreSpeakRequest {
+                            VoiceAction::Speak {
+                                expect_reply: None,
                                 text,
-                                priority: Some(priority::REMINDER),
-                                force: false,
-                                dialog_id: None,
-                                interrupt_first: Some(false),
                             },
                         )
                         .await
@@ -383,7 +383,11 @@ impl SkillHandler for ScheduleSkill {
         normalize_schedule_config(&mut loaded);
         let subs = loaded.ics_subscriptions.len();
         {
-            let mut guard = self.shared.config.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .shared
+                .config
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             *guard = loaded;
         }
         info!(subs, "schedule skill config loaded");
@@ -413,11 +417,9 @@ impl SkillHandler for ScheduleSkill {
 
         if text.contains("明天") || text.contains("明日") {
             let tomorrow = today + chrono::Duration::days(1);
-            return Ok(VoiceInvokeResponse {
-                handled: true,
-                reply: Some(self.shared.format_day_summary("明天", tomorrow)),
-                ..Default::default()
-            });
+            return Ok(VoiceInvokeResponse::text(
+                self.shared.format_day_summary("明天", tomorrow),
+            ));
         }
 
         if text.contains("下一个") || text.contains("下一项") {
@@ -437,26 +439,20 @@ impl SkillHandler for ScheduleSkill {
                 }
                 None => "今天剩余时间没有更多日程了。".to_string(),
             };
-            return Ok(VoiceInvokeResponse {
-                handled: true,
-                reply: Some(reply),
-                ..Default::default()
-            });
+            return Ok(VoiceInvokeResponse::text(reply));
         }
 
-        if text.contains("今天") || text.contains("今日") || text.contains("日程") || text.contains("安排") {
-            return Ok(VoiceInvokeResponse {
-                handled: true,
-                reply: Some(self.shared.format_day_summary("今天", today)),
-                ..Default::default()
-            });
+        if text.contains("今天")
+            || text.contains("今日")
+            || text.contains("日程")
+            || text.contains("安排")
+        {
+            return Ok(VoiceInvokeResponse::text(
+                self.shared.format_day_summary("今天", today),
+            ));
         }
 
-        Ok(VoiceInvokeResponse {
-            handled: false,
-            reply: None,
-            ..Default::default()
-        })
+        Ok(VoiceInvokeResponse::default())
     }
 
     fn api_router(&self, ctx: SkillContext) -> Option<Router> {
@@ -493,7 +489,12 @@ async fn api_today(State(st): State<ApiState>) -> impl IntoResponse {
 }
 
 async fn api_get_config(State(st): State<ApiState>) -> impl IntoResponse {
-    let cfg = st.shared.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let cfg = st
+        .shared
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     Json(cfg)
 }
 
@@ -540,8 +541,6 @@ async fn api_refresh_ics(State(st): State<ApiState>) -> impl IntoResponse {
 struct TestSummaryReq {
     #[serde(default)]
     device_id: Option<String>,
-    #[serde(default)]
-    force: bool,
 }
 
 async fn api_test_summary(
@@ -564,26 +563,14 @@ async fn api_test_summary(
     let today = Local::now().date_naive();
     let text = st.shared.format_day_summary("今天", today);
 
-    match st
-        .ctx
-        .core
-        .speak(
-            &target,
-            &CoreSpeakRequest {
-                text: text.clone(),
-                priority: Some(priority::REMINDER),
-                force: req.force,
-                dialog_id: None,
-                interrupt_first: Some(false),
-            },
-        )
-        .await
-    {
-        Ok(outcome) => Json(serde_json::json!({
-            "ok": true,
-            "text": text,
-            "accepted": outcome.accepted,
-            "skipped_reason": outcome.skipped_reason,
+    let action = VoiceAction::Speak {
+        expect_reply: None,
+        text: text.clone(),
+    };
+    match st.ctx.action(&target, action).await {
+        Ok(_) => Json(serde_json::json!({"ok":true,"text":text,"accepted":true})).into_response(),
+        Err(e) if e.is::<xa_skill_sdk::DndActive>() => Json(serde_json::json!({
+            "ok": true, "text": text, "accepted": false, "skipped_reason": "dnd_active"
         }))
         .into_response(),
         Err(err) => (

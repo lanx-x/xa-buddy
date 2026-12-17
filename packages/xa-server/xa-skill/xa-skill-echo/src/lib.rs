@@ -130,7 +130,6 @@ impl SkillHandler for EchoSkill {
             dynamic_keywords = triggers.keywords.len(),
             "echo skill config loaded"
         );
-        let _ = ctx.core.update_dynamic_triggers(&triggers).await;
         Ok(())
     }
 
@@ -150,17 +149,9 @@ impl SkillHandler for EchoSkill {
                 text = %req.text,
                 "echo skill matched rule"
             );
-            return Ok(VoiceInvokeResponse {
-                handled: true,
-                reply: Some(item.reply),
-                ..Default::default()
-            });
+            return Ok(VoiceInvokeResponse::text(item.reply));
         }
-        Ok(VoiceInvokeResponse {
-            handled: false,
-            reply: None,
-            ..Default::default()
-        })
+        Ok(VoiceInvokeResponse::default())
     }
 
     fn api_router(&self, ctx: SkillContext) -> Option<Router> {

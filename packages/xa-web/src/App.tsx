@@ -117,11 +117,7 @@ const EVENT_STYLES: Record<string, { border: string; badge: string; label: strin
     badge: 'bg-accent-100 text-accent-700',
     label: '语音输入方式',
   },
-  audio_dispatch: {
-    border: 'border-l-cyan-500',
-    badge: 'bg-cyan-100 text-cyan-700',
-    label: '语音/播放',
-  },
+
 }
 
 function isImageIcon(icon?: string | null): boolean {
@@ -563,19 +559,6 @@ export default function App() {
         data,
       )
       loadDevices()
-    })
-
-    es.addEventListener('audio_dispatch', (e) => {
-      const data = JSON.parse((e as MessageEvent).data)
-      const actLabel = data.action === 'speak' ? '播报语音' : '推送音频'
-      const statusSuffix = data.accepted
-        ? ''
-        : ` [跳过/失败: ${data.skipped_reason ?? 'unknown'}]`
-      push(
-        'audio_dispatch',
-        `[${data.device_id}] 技能 ${data.skill_id} ${actLabel}：${data.detail}${statusSuffix}`,
-        data,
-      )
     })
 
     return () => es.close()

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 use xa_skill_sdk::{
-    CoreDynamicTriggersRequest, VoiceAction, VoiceInvokeRequest, VoiceInvokeResponse,
+    AudioSource, CoreDynamicTriggersRequest, VoiceAction, VoiceInvokeRequest, VoiceInvokeResponse,
 };
 use xa_skill_sdk::{SkillContext, SkillHandler, SkillRuntime};
 
@@ -53,6 +53,8 @@ struct WebhookRule {
     pub fallback_reply: String,
     #[serde(default)]
     pub ignore_response: bool,
+    #[serde(default)]
+    pub allow_udp: bool,
 }
 
 fn default_method() -> String {
@@ -69,7 +71,7 @@ struct ActionPlan {
 }
 
 impl ActionPlan {
-    fn parse(raw: &str) -> Result<Self> {
+    fn parse(raw: &str, allow_udp: bool) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_str(raw)?;
         let items = if value.get("actions").is_some() {
             #[derive(Deserialize)]
@@ -84,8 +86,12 @@ impl ActionPlan {
         let mut actions = Vec::new();
         let mut headers = HashMap::new();
         for (idx, mut item) in items.into_iter().enumerate() {
-            if item.get("type").and_then(|v| v.as_str()) == Some("audio") {
-                if let Some(raw) = item.as_object_mut().and_then(|obj| obj.remove("headers")) {
+            if item["type"] == "play_audio" {
+                if let Some(raw) = item
+                    .get_mut("source")
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|obj| obj.remove("headers"))
+                {
                     let fields: HashMap<String, String> = serde_json::from_value(raw)?;
                     for (key, val) in &fields {
                         header::HeaderName::from_bytes(key.as_bytes())?;
@@ -97,7 +103,15 @@ impl ActionPlan {
                 }
             }
             let action: VoiceAction = serde_json::from_value(item)?;
-            if let VoiceAction::Audio { url } = &action {
+            if matches!(action, VoiceAction::SendUdp { .. }) {
+                anyhow::ensure!(allow_udp, "此规则未允许发送 UDP 数据包");
+            }
+            if let VoiceAction::Audio { source, .. } | VoiceAction::PlayMedia { source, .. } =
+                &action
+            {
+                let AudioSource::Url { url, direct: false } = source else {
+                    anyhow::bail!("Webhook 仅支持由服务器中转的 URL 来源");
+                };
                 let url = reqwest::Url::parse(url)?;
                 anyhow::ensure!(
                     matches!(url.scheme(), "http" | "https")
@@ -178,6 +192,8 @@ struct CompiledRule {
 struct LoadedState {
     config: WebhookConfig,
     compiled_rules: Vec<CompiledRule>,
+    // One route per speaker. Only the server can mark a turn as in-session.
+    routes: HashMap<String, (String, usize)>,
 }
 
 #[derive(Clone)]
@@ -192,6 +208,8 @@ struct TemplateVars<'a> {
     rule_id: &'a str,
     device_id: &'a str,
     dialog_id: &'a str,
+    session_id: &'a str,
+    in_session: bool,
     text: &'a str,
     voiceprint_name: Option<&'a str>,
     captures: &'a [String],
@@ -262,6 +280,11 @@ fn render_url_template(tpl: &str, vars: &TemplateVars<'_>) -> String {
         .replace("{{text}}", &percent_encode_component(vars.text))
         .replace("{{device_id}}", &percent_encode_component(vars.device_id))
         .replace("{{dialog_id}}", &percent_encode_component(vars.dialog_id))
+        .replace("{{session_id}}", &percent_encode_component(vars.session_id))
+        .replace(
+            "{{in_session}}",
+            if vars.in_session { "true" } else { "false" },
+        )
         .replace("{{rule_id}}", &percent_encode_component(vars.rule_id))
         .replace(
             "{{voiceprint_name}}",
@@ -278,6 +301,11 @@ fn render_body_template(tpl: &str, vars: &TemplateVars<'_>) -> String {
             .replace("{{text}}", &json_escape_inner(vars.text))
             .replace("{{device_id}}", &json_escape_inner(vars.device_id))
             .replace("{{dialog_id}}", &json_escape_inner(vars.dialog_id))
+            .replace("{{session_id}}", &json_escape_inner(vars.session_id))
+            .replace(
+                "{{in_session}}",
+                if vars.in_session { "true" } else { "false" },
+            )
             .replace("{{rule_id}}", &json_escape_inner(vars.rule_id))
             .replace(
                 "{{voiceprint_name}}",
@@ -289,6 +317,11 @@ fn render_body_template(tpl: &str, vars: &TemplateVars<'_>) -> String {
             .replace("{{text}}", vars.text)
             .replace("{{device_id}}", vars.device_id)
             .replace("{{dialog_id}}", vars.dialog_id)
+            .replace("{{session_id}}", vars.session_id)
+            .replace(
+                "{{in_session}}",
+                if vars.in_session { "true" } else { "false" },
+            )
             .replace("{{rule_id}}", vars.rule_id)
             .replace("{{voiceprint_name}}", vars.voiceprint_name.unwrap_or(""));
         replace_match_vars(&base, vars.captures, identity_str)
@@ -310,6 +343,8 @@ fn prepare_request(rule: &WebhookRule, vars: &TemplateVars<'_>) -> PreparedReque
                 "rule_id": vars.rule_id,
                 "device_id": vars.device_id,
                 "dialog_id": vars.dialog_id,
+                "session_id": vars.session_id,
+                "in_session": vars.in_session,
                 "text": vars.text,
                 "voiceprint_name": vars.voiceprint_name,
                 "matches": vars.captures,
@@ -411,6 +446,7 @@ impl WebhookSkill {
             state: Arc::new(RwLock::new(LoadedState {
                 config: WebhookConfig::default(),
                 compiled_rules: Vec::new(),
+                routes: HashMap::new(),
             })),
             streams: Arc::new(RwLock::new(HashMap::new())),
             http,
@@ -442,6 +478,7 @@ impl WebhookSkill {
         let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
         guard.config = cfg;
         guard.compiled_rules = compiled;
+        guard.routes.clear();
         rule_count
     }
 
@@ -466,19 +503,36 @@ impl WebhookSkill {
         CoreDynamicTriggersRequest { keywords, regex }
     }
 
-    fn match_rule(
-        state: &Arc<RwLock<LoadedState>>,
-        text: &str,
-    ) -> Option<(WebhookRule, Vec<String>)> {
-        let guard = state.read().unwrap_or_else(|e| e.into_inner());
-        for compiled in &guard.compiled_rules {
+    fn voice_rule(&self, req: &VoiceInvokeRequest) -> Option<(WebhookRule, Vec<String>)> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if req.in_session {
+            let (session, idx) = state.routes.get(&req.device_id)?;
+            if session != &req.session_id {
+                return None;
+            }
+            let rule = state.compiled_rules.get(*idx)?;
+            let captures = Self::match_rule(std::slice::from_ref(rule), &req.text)
+                .map(|(_, captures)| captures)
+                .unwrap_or_default();
+            return Some((rule.rule.clone(), captures));
+        }
+        state.routes.remove(&req.device_id);
+        let (idx, captures) = Self::match_rule(&state.compiled_rules, &req.text)?;
+        state
+            .routes
+            .insert(req.device_id.clone(), (req.session_id.clone(), idx));
+        Some((state.compiled_rules[idx].rule.clone(), captures))
+    }
+
+    fn match_rule(rules: &[CompiledRule], text: &str) -> Option<(usize, Vec<String>)> {
+        for (idx, compiled) in rules.iter().enumerate() {
             if compiled
                 .rule
                 .keywords
                 .iter()
                 .any(|kw| !kw.is_empty() && text.contains(kw))
             {
-                return Some((compiled.rule.clone(), Vec::new()));
+                return Some((idx, Vec::new()));
             }
             for re in &compiled.compiled_regex {
                 if let Some(caps) = re.captures(text) {
@@ -489,7 +543,7 @@ impl WebhookSkill {
                                 .unwrap_or_default()
                         })
                         .collect();
-                    return Some((compiled.rule.clone(), groups));
+                    return Some((idx, groups));
                 }
             }
         }
@@ -533,18 +587,21 @@ impl WebhookSkill {
 
     fn action_reply(
         &self,
-        ctx: &SkillContext,
+        _ctx: &SkillContext,
         mut plan: ActionPlan,
     ) -> Result<VoiceInvokeResponse> {
-        // Only the skill sees upstream credentials. The server receives a local URL.
+        // Only the skill sees upstream credentials. The server receives a stream ID.
         for (idx, headers) in plan.headers {
-            if let VoiceAction::Audio { url } = &mut plan.actions[idx] {
+            if let VoiceAction::Audio { source, .. } = &mut plan.actions[idx] {
+                let AudioSource::Url { url, .. } = source else {
+                    anyhow::bail!("鉴权请求头仅适用于 URL 音频");
+                };
                 let token = self.register_stream(StreamEntry::Upstream {
                     url: std::mem::take(url),
                     headers,
                     expires_at: Instant::now() + SOURCE_TTL,
                 })?;
-                *url = ctx.audio_url(&token);
+                *source = AudioSource::stream(token);
             }
         }
         VoiceInvokeResponse::sequence(plan.actions).map_err(anyhow::Error::msg)
@@ -557,8 +614,6 @@ impl SkillHandler for WebhookSkill {
         let cfg: WebhookConfig = ctx.load_config()?;
         let rule_count = Self::apply_config(&self.state, cfg);
         info!(rules = rule_count, "webhook skill config loaded");
-        let triggers = Self::collect_dynamic_triggers(&self.state);
-        let _ = ctx.core.update_dynamic_triggers(&triggers).await;
         Ok(())
     }
 
@@ -571,18 +626,16 @@ impl SkillHandler for WebhookSkill {
         ctx: &SkillContext,
         req: VoiceInvokeRequest,
     ) -> Result<VoiceInvokeResponse> {
-        let Some((rule, captures)) = Self::match_rule(&self.state, &req.text) else {
-            return Ok(VoiceInvokeResponse {
-                handled: false,
-                reply: None,
-                ..Default::default()
-            });
+        let Some((rule, captures)) = self.voice_rule(&req) else {
+            return Ok(VoiceInvokeResponse::default());
         };
 
         let vars = TemplateVars {
             rule_id: &rule.id,
             device_id: &req.device_id,
             dialog_id: &req.dialog_id,
+            session_id: &req.session_id,
+            in_session: req.in_session,
             text: &req.text,
             voiceprint_name: (!req.voiceprint_name.is_empty())
                 .then_some(req.voiceprint_name.as_str()),
@@ -617,11 +670,7 @@ impl SkillHandler for WebhookSkill {
         let status = resp.status();
         if !status.is_success() {
             warn!(rule_id = %rule.id, status = %status, "webhook returned non-2xx");
-            return Ok(VoiceInvokeResponse {
-                handled: true,
-                reply: Some("外部服务调用失败".to_string()),
-                ..Default::default()
-            });
+            return Ok(VoiceInvokeResponse::text("外部服务调用失败".to_string()));
         }
 
         let fallback = (!rule.fallback_reply.trim().is_empty())
@@ -634,11 +683,7 @@ impl SkillHandler for WebhookSkill {
                 ignore_response = rule.ignore_response,
                 "webhook succeeded without parsing response body"
             );
-            return Ok(VoiceInvokeResponse {
-                handled: true,
-                reply: fallback,
-                ..Default::default()
-            });
+            return Ok(VoiceInvokeResponse::optional_text(fallback));
         }
 
         let content_type = resp
@@ -675,29 +720,21 @@ impl SkillHandler for WebhookSkill {
                     }
                 };
                 let token = self.register_stream(entry)?;
-                Ok(VoiceInvokeResponse::audio(ctx.audio_url(&token)))
+                Ok(VoiceInvokeResponse::from_source(AudioSource::stream(token)))
             }
             ResponseKind::Json | ResponseKind::Other => {
                 let body = resp.text().await?;
                 if body.trim().is_empty() {
-                    return Ok(VoiceInvokeResponse {
-                        handled: true,
-                        reply: fallback,
-                        ..Default::default()
-                    });
+                    return Ok(VoiceInvokeResponse::optional_text(fallback));
                 }
-                match ActionPlan::parse(&body) {
+                match ActionPlan::parse(&body, rule.allow_udp) {
                     Ok(plan) => self.action_reply(ctx, plan),
                     Err(err) => {
                         warn!(rule_id=%rule.id,error=%err,"invalid webhook response");
-                        Ok(VoiceInvokeResponse {
-                            handled: true,
-                            reply: fallback.or_else(|| {
-                                (kind == ResponseKind::Json)
-                                    .then(|| "外部服务返回格式不符合 Webhook 协议".into())
-                            }),
-                            ..Default::default()
-                        })
+                        Ok(VoiceInvokeResponse::optional_text(fallback.or_else(|| {
+                            (kind == ResponseKind::Json)
+                                .then(|| "外部服务返回格式不符合 Webhook 协议".into())
+                        })))
                     }
                 }
             }
@@ -709,16 +746,12 @@ impl SkillHandler for WebhookSkill {
                 } else {
                     Some(trimmed.to_string())
                 };
-                Ok(VoiceInvokeResponse {
-                    handled: true,
-                    reply,
-                    ..Default::default()
-                })
+                Ok(VoiceInvokeResponse::optional_text(reply))
             }
         }
     }
 
-    fn audio_router(&self) -> Option<Router> {
+    fn audio_router(&self, _ctx: SkillContext) -> Option<Router> {
         Some(
             Router::new()
                 .route("/{token}", get(api_stream))
@@ -827,7 +860,9 @@ async fn api_test_rule(
                 (c.rule.clone(), caps)
             })
     } else {
-        WebhookSkill::match_rule(&api.state, &text)
+        let state = api.state.read().unwrap_or_else(|e| e.into_inner());
+        WebhookSkill::match_rule(&state.compiled_rules, &text)
+            .map(|(idx, captures)| (state.compiled_rules[idx].rule.clone(), captures))
     };
 
     let Some((rule, captures)) = matched else {
@@ -842,6 +877,8 @@ async fn api_test_rule(
         rule_id: &rule.id,
         device_id: "panel-test",
         dialog_id: "test-dialog",
+        session_id: "test-session",
+        in_session: false,
         text: &text,
         voiceprint_name: None,
         captures: &captures,
@@ -939,7 +976,7 @@ async fn api_test_rule(
                     if raw_body.trim().is_empty() {
                         (None, fallback, None)
                     } else {
-                        match ActionPlan::parse(&raw_body) {
+                        match ActionPlan::parse(&raw_body, rule.allow_udp) {
                             Ok(parsed) => (Some(parsed.actions), None, None),
                             Err(err) => (None, None, Some(format!("JSON 不符合动作协议：{err}"))),
                         }
@@ -958,7 +995,7 @@ async fn api_test_rule(
                     )
                 }
                 _ => {
-                    if let Ok(parsed) = ActionPlan::parse(&raw_body) {
+                    if let Ok(parsed) = ActionPlan::parse(&raw_body, rule.allow_udp) {
                         (Some(parsed.actions), None, None)
                     } else {
                         (None, fallback, None)
@@ -1156,10 +1193,28 @@ mod tests {
             rule_id: "r1",
             device_id: "lx06",
             dialog_id: "d1",
+            session_id: "s1",
+            in_session: false,
             text: "查一下北京天气",
             voiceprint_name: None,
             captures: &captures,
         };
+        assert_eq!(
+            render_url_template("{{session_id}}?follow={{in_session}}", &vars),
+            "s1?follow=false"
+        );
+        let follow_up = TemplateVars {
+            in_session: true,
+            ..vars
+        };
+        let body = render_body_template(
+            r#"{"id":"{{session_id}}","follow":{{in_session}}}"#,
+            &follow_up,
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"id":"s1","follow":true})
+        );
         let url = render_url_template(
             "http://10.0.0.2/q?city={{match.1}}&unused={{match.2}}",
             &vars,
@@ -1176,9 +1231,9 @@ mod tests {
     fn action_plan_validates_every_step_and_keeps_credentials_local() {
         let plan = ActionPlan::parse(r#"{"actions":[
             {"type":"set_volume","value":0},
-            {"type":"audio","url":"http://example.local/test","headers":{"Authorization":"test-secret"}},
+            {"type":"play_audio","source":{"type":"url","url":"http://example.local/test","headers":{"Authorization":"test-secret"}}},
             {"type":"resume"}
-        ]}"#).unwrap();
+        ]}"#, false).unwrap();
         assert_eq!(plan.headers[&1]["Authorization"], "test-secret");
         assert!(!serde_json::to_string(&plan.actions)
             .unwrap()
@@ -1189,11 +1244,33 @@ mod tests {
             r#"{"type":"play","url":"https://example.local"}"#,
             r#"{"type":"pause","value":42}"#,
             r#"{"type":"set_volume","value":101}"#,
-            r#"{"type":"audio","url":"file:///etc/test"}"#,
+            r#"{"type":"audio","url":"https://example.local/test"}"#,
+            r#"{"type":"play_audio","source":{"type":"url","url":"file:///etc/test"}}"#,
+            r#"{"type":"play_audio","source":{"type":"stream","id":"private"}}"#,
+            r#"{"type":"play_media","source":{"type":"file","path":"secret"}}"#,
+            r#"{"type":"play_media","source":{"type":"url","url":"https://example.local/test","direct":true}}"#,
+            r#"{"actions":[{"type":"play_media","source":{"type":"url","url":"https://example.local/test"}},{"type":"pause"}]}"#,
             r#"{"actions":[{"type":"stop"},{"type":"pause"}]}"#,
         ] {
-            assert!(ActionPlan::parse(bad).is_err(), "{bad}");
+            assert!(ActionPlan::parse(bad, true).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn webhook_actions_use_protocol_fields_and_require_udp_opt_in() {
+        let raw = r#"{"actions":[
+            {"type":"send_udp","via":"server","packet":{"address":"192.168.1.10","port":9000,"payload":[0,255]}},
+            {"type":"play_media","source":{"type":"url","url":"https://example.local/live","direct":false},"title":"Live","duration_sec":42,"seek_ms":500,"resumable":false}
+        ]}"#;
+        assert!(ActionPlan::parse(raw, false).is_err());
+        let plan = ActionPlan::parse(raw, true).unwrap();
+        assert_eq!(
+            plan.actions,
+            serde_json::from_value::<Vec<VoiceAction>>(
+                serde_json::from_str::<serde_json::Value>(raw).unwrap()["actions"].clone()
+            )
+            .unwrap()
+        );
     }
 
     #[test]

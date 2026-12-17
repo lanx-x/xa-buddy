@@ -102,6 +102,19 @@ impl UdpDatagram {
         {
             return Err("expected a LAN IPv4 or broadcast address");
         }
+        self.validate_payload()
+    }
+
+    /// Local server delivery also supports host-only services.
+    pub fn validate_server(&self) -> Result<(), &'static str> {
+        if self.address.is_loopback() {
+            self.validate_payload()
+        } else {
+            self.validate()
+        }
+    }
+
+    fn validate_payload(&self) -> Result<(), &'static str> {
         if self.port == 0 {
             return Err("UDP port must be nonzero");
         }

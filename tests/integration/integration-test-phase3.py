@@ -12,10 +12,11 @@ Launches:
 Verifies all Phase 3 acceptance criteria:
   - Embedded React Web Shell served directly at `/` + custom Skill UIs at `/skills/jellyfin/ui/` & `/skills/schedule/ui/`
   - Adding & testing Jellyfin media library, searching tracks, voice playback, and `playback_finished` auto-advance
-  - Signed HTTP `Range` proxy audio streaming via `/skills/jellyfin/api/stream/{token}`
+  - Signed HTTP `Range` proxy audio streaming via `/audio/reply/{token}`
   - Schedule `.ics` subscription + weekly timetable, voice query, and DND-aware reminder/summary broadcast
 """
 
+import os
 import asyncio
 import base64
 import hashlib
@@ -186,6 +187,7 @@ async def main():
             str(tmp_data / "skills"),
         ],
         cwd=str(repo_root),
+        env=dict(os.environ,XA_AUDIO_BASE_URL=f"http://127.0.0.1:{server_port}"),
         stdout=None,
         stderr=subprocess.STDOUT,
         text=True,
@@ -229,7 +231,7 @@ async def main():
         st, _ = await ahttp_json(
             "PUT",
             f"{base}/skills/music/api/settings",
-            {"stream_mode": "proxy", "public_base_url": base, "default_device_id": "lx06-phase3"},
+            {"stream_mode": "proxy", "default_device_id": "lx06-phase3"},
         )
         assert st == 200
 
@@ -277,7 +279,7 @@ async def main():
                 "msg_id": "vc-jf-1",
                 "ts_ms": int(time.time() * 1000),
                 "kind": "voice_command",
-                "payload": {"dialog_id": "dlg-jf-1", "text": "本地播放晴天", "voiceprint_name": ""},
+                "payload": {"dialog_id": "dlg-jf-1", "text": "本地播放音乐", "voiceprint_name": ""},
             }
         )
         deadline = time.time() + 5
@@ -285,7 +287,7 @@ async def main():
             await asyncio.sleep(0.1)
         assert len(agent_state.play_urls) == 1
         first_stream_url = agent_state.play_urls[0]
-        assert "/skills/music/api/stream/" in first_stream_url
+        assert "/audio/reply/" in first_stream_url
 
         # Verify HTTP Range request on the signed stream URL returns 206 Partial Content
         st, hdrs, chunk = await ahttp_raw("GET", first_stream_url, headers={"Range": "bytes=0-9"})
@@ -306,6 +308,7 @@ async def main():
         while time.time() < deadline and len(agent_state.play_urls) < 2:
             await asyncio.sleep(0.1)
         assert len(agent_state.play_urls) >= 2, "Auto-advance on playback_finished did not trigger"
+        assert (await ahttp_raw("GET", first_stream_url))[0] == 404
         print("      OK: Jellyfin library, voice play, 206 Range stream, and playback_finished auto-advance verified.")
 
         # 4. Schedule: ICS subscription + voice query

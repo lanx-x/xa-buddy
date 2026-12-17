@@ -50,6 +50,7 @@ jobs:
       - run: cargo build -p xa-server -p xa-skill-webhook --locked
       - run: python tests/integration/dialog_audio.py
       - run: python tests/integration/webhook_audio.py
+      - run: python tests/integration/skill_callbacks.py
 
   xa-voice:
     name: xa-voice Python Tests
