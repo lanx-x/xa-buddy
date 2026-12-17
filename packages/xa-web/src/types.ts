@@ -72,6 +72,8 @@ export interface QrStartResponse {
 }
 
 export interface SkillSummary {
+  runtime?: string | null
+  runtime_error?: string | null
   id: string
   name: string
   version: string
@@ -158,6 +160,8 @@ export interface ActivityEntry {
 }
 
 export interface RemoteCatalogSkill {
+  runtime?: string | null
+  runtime_error?: string | null
   id: string
   name: string
   version: string

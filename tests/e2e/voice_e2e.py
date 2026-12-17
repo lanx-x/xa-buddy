@@ -20,14 +20,14 @@
 运行前请确保：
   - Mac 音频输出到音箱附近可清晰听见的扬声器，音量足够让音箱拾音；
   - xa-server 正在运行（默认 http://127.0.0.1:37890），且目标音箱在线；
-  - 内置 echo / webhook 技能处于 running 状态；
+  - 语音规则（rules） 技能处于 running 状态；
   - 如要测试音乐/中断场景，需安装并启用 music（或 radio）技能并配置至少一首可播放曲目；
   - 原厂交互测试（12、13）支持 cloud 模式，或 agent 模式且语音输入为 xiaomi_aivs_hook；
   - 每条本地技能回复都会校验本地播报请求/发送文本，并在 cloud 模式下轮询音箱播放状态，
     确认本地播报真实开始并完成，避免 cloud 模式下原厂抢答或尚未播完就误判通过；
   - 如要测试自定义唤醒词，需可用的 xa-voice 服务（默认 ws://xa-voice:37900/ws，可在 Web UI 中预先配置）。
 
-脚本运行期间会临时修改 echo/webhook 技能配置、DND 策略、语音引擎与语音输入方案，
+脚本运行期间会临时修改 语音规则配置、DND 策略、语音引擎与语音输入方案，
 结束时（包括 Ctrl-C / 失败退出）会恢复原配置，并停止所有播放。
 
 常用环境变量：
@@ -473,8 +473,7 @@ class VoiceE2E:
         self.last_voice_event: Optional[Dict[str, Any]] = None
 
         self.health_ok = False
-        self.modified_echo = False
-        self.modified_webhook = False
+        self.modified_rules = False
         self.modified_dnd = False
         self.modified_voice = False
         self.modified_provider = False
@@ -492,8 +491,7 @@ class VoiceE2E:
         self.media_session_id = ""
         self._playback_watcher: Optional[PlaybackWatcher] = None
 
-        self.echo_backup: Optional[Dict[str, Any]] = None
-        self.webhook_backup: Optional[Dict[str, Any]] = None
+        self.rules_backup: Optional[Dict[str, Any]] = None
         self.dnd_backup: Optional[Dict[str, Any]] = None
         self.voice_backup: Optional[Dict[str, Any]] = None
 
@@ -509,8 +507,7 @@ class VoiceE2E:
         (self.tmp_dir / "backups").mkdir(parents=True, exist_ok=True)
         self.sse_file = self.tmp_dir / "sse.log"
         self.sse_err = self.tmp_dir / "sse.err"
-        self.echo_backup_file = self.tmp_dir / "backups" / "echo.json"
-        self.webhook_backup_file = self.tmp_dir / "backups" / "webhook.json"
+        self.rules_backup_file = self.tmp_dir / "backups" / "rules.json"
         self.dnd_backup_file = self.tmp_dir / "backups" / "dnd.json"
         self.voice_backup_file = self.tmp_dir / "backups" / "voice_engine.json"
 
@@ -769,59 +766,17 @@ class VoiceE2E:
     # ------------------------------------------------------------------
     # Config snapshots / mutations
     # ------------------------------------------------------------------
-    def echo_sanitize(self) -> Dict[str, Any]:
-        cfg = self.api("GET", "/api/v1/skills/echo/config")
-        items = cfg.get("items") or []
-        kept = [i for i in items if not str(i.get("id", "")).startswith("e2e-")]
-        if len(kept) != len(items):
-            cfg["items"] = kept
-            cfg = self.api("PUT", "/api/v1/skills/echo/config", cfg)
-        return cfg
+    def set_rule(self, rule_id: str, keyword: str, response: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self.api("GET", "/skills/rules/api/config")
+        keep = [r for r in cfg["rules"] if r["id"] != rule_id]
+        rule = {"id": rule_id, "enabled": True, "keywords": [keyword], "response": response}
+        return self.api("PUT", "/skills/rules/api/config", {"rules": [rule, *keep]})
 
     def echo_add_rule(self, keyword: str, reply: str, rule_id: str) -> Dict[str, Any]:
-        cfg = self.api("GET", "/api/v1/skills/echo/config")
-        items = [i for i in (cfg.get("items") or []) if i.get("id") != rule_id]
-        items.append(
-            {
-                "id": rule_id,
-                "name": "E2E 固定回复测试",
-                "keywords": [keyword],
-                "reply": reply,
-                "enabled": True,
-            }
-        )
-        cfg["items"] = items
-        return self.api("PUT", "/api/v1/skills/echo/config", cfg)
-
-    def webhook_sanitize(self) -> Dict[str, Any]:
-        cfg = self.api("GET", "/api/v1/skills/webhook/config")
-        rules = cfg.get("rules") or []
-        kept = [r for r in rules if not str(r.get("id", "")).startswith("e2e-")]
-        if len(kept) != len(rules):
-            cfg["rules"] = kept
-            cfg = self.api("PUT", "/api/v1/skills/webhook/config", cfg)
-        return cfg
+        return self.set_rule(rule_id, keyword, {"mode": "local", "actions": [{"type": "speak", "text": reply}]})
 
     def webhook_set_rule(self, url: str, keyword: str, rule_id: str) -> Dict[str, Any]:
-        cfg = self.api("GET", "/api/v1/skills/webhook/config")
-        rules = [r for r in (cfg.get("rules") or []) if r.get("id") != rule_id]
-        rules.append(
-            {
-                "id": rule_id,
-                "name": "E2E Webhook 测试",
-                "keywords": [keyword],
-                "regex": [],
-                "method": "POST",
-                "url": url,
-                "body_template": '{"text":"{{text}}","device_id":"{{device_id}}","dialog_id":"{{dialog_id}}"}',
-                "headers": {},
-                "timeout_ms": 5000,
-                "fallback_reply": "",
-                "ignore_response": False,
-            }
-        )
-        cfg["rules"] = rules
-        return self.api("PUT", "/api/v1/skills/webhook/config", cfg)
+        return self.set_rule(rule_id, keyword, {"mode": "remote", "url": url, "timeout_ms": 5000})
 
     def dnd_apply(
         self,
@@ -1542,7 +1497,7 @@ class VoiceE2E:
             return True
         if not self.start_mock_webhook():
             return False
-        self.modified_webhook = True
+        self.modified_rules = True
         chosen = ""
         for host in self.local_host_candidates():
             url = f"http://{host}:{self.mock_port}/hook"
@@ -1559,7 +1514,7 @@ class VoiceE2E:
                 "dry_run": False,
             }
             try:
-                probe = self.api("POST", "/skills/webhook/api/test", payload)
+                probe = self.api("POST", "/skills/rules/api/test", payload)
             except Exception:
                 continue
             if (
@@ -1781,14 +1736,10 @@ class VoiceE2E:
                 for s in skills
             )
 
-        has_echo = running("echo")
-        has_webhook = running("webhook")
         self.has_music = running("music")
         self.has_radio = running("radio")
-        if not has_echo:
-            raise DieError("内置技能 echo 未处于 running 状态，无法执行端到端测试")
-        if not has_webhook:
-            raise DieError("内置技能 webhook 未处于 running 状态，无法执行端到端测试")
+        if not running("rules"):
+            raise DieError("请先安装并启用语音规则技能（rules）")
 
         try:
             dep = self.api("GET", "/api/v1/skills/deploy/info")
@@ -1863,13 +1814,9 @@ class VoiceE2E:
     def backup_configs(self) -> None:
         print("==> 备份当前配置...")
         try:
-            self.echo_backup = self.echo_sanitize()
+            self.rules_backup = self.api("GET", "/skills/rules/api/config")
         except Exception as exc:
-            raise DieError(f"备份 echo 配置失败: {exc}")
-        try:
-            self.webhook_backup = self.webhook_sanitize()
-        except Exception as exc:
-            raise DieError(f"备份 webhook 配置失败: {exc}")
+            raise DieError(f"备份语音规则失败: {exc}")
         try:
             self.dnd_backup = self.api("GET", "/api/v1/system/dnd")
         except Exception as exc:
@@ -1879,12 +1826,8 @@ class VoiceE2E:
         except Exception as exc:
             raise DieError(f"备份语音引擎配置失败: {exc}")
         try:
-            self.echo_backup_file.write_text(
-                json.dumps(self.echo_backup, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            self.webhook_backup_file.write_text(
-                json.dumps(self.webhook_backup, ensure_ascii=False, indent=2),
+            self.rules_backup_file.write_text(
+                json.dumps(self.rules_backup, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             self.dnd_backup_file.write_text(
@@ -1966,7 +1909,7 @@ class VoiceE2E:
             print("    [warn] DND 当前仍显示生效，继续测试", file=sys.stderr)
         self.stop_all_playback()
         self.calibrate_clock()
-        self.modified_echo = True
+        self.modified_rules = True
         try:
             self.echo_add_rule(E2E_ECHO_KEYWORD, E2E_ECHO_REPLY, E2E_ECHO_RULE_ID)
         except Exception as exc:
@@ -2043,18 +1986,11 @@ class VoiceE2E:
                     self.api("PUT", "/api/v1/system/dnd", self.dnd_backup)
                 except Exception:
                     print("  [warn] 恢复 DND 配置失败", file=sys.stderr)
-            if self.modified_echo and self.echo_backup is not None:
+            if self.modified_rules and self.rules_backup is not None:
                 try:
-                    self.api("PUT", "/api/v1/skills/echo/config", self.echo_backup)
+                    self.api("PUT", "/skills/rules/api/config", self.rules_backup)
                 except Exception:
-                    print("  [warn] 恢复 echo 配置失败", file=sys.stderr)
-            if self.modified_webhook and self.webhook_backup is not None:
-                try:
-                    self.api(
-                        "PUT", "/api/v1/skills/webhook/config", self.webhook_backup
-                    )
-                except Exception:
-                    print("  [warn] 恢复 webhook 配置失败", file=sys.stderr)
+                    print("  [warn] 恢复语音规则失败", file=sys.stderr)
         if self.sse is not None:
             self.sse.stop()
             self.sse = None
@@ -2079,7 +2015,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "echo"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY
@@ -2162,7 +2098,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "webhook"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_WEBHOOK_REPLY
@@ -2234,7 +2170,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "echo"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY
@@ -2363,7 +2299,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "webhook"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_WEBHOOK_REPLY
@@ -2559,7 +2495,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "echo"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY
@@ -2733,7 +2669,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "echo"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY
@@ -2785,7 +2721,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "echo"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY
@@ -2887,7 +2823,7 @@ class VoiceE2E:
 
         def pred(e: Dict[str, Any]) -> bool:
             return (
-                e.get("matched_skill") == "echo"
+                e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY
@@ -3209,7 +3145,7 @@ class VoiceE2E:
                 "voice_activity",
                 lambda e: e.get("device_id") == self.device_id
                 and str(e.get("dialog_id", "")).startswith("xv-")
-                and e.get("matched_skill") == "echo"
+                and e.get("matched_skill") == "rules"
                 and e.get("handled") is True
                 and e.get("failed") is False
                 and (e.get("reply") or "") == E2E_ECHO_REPLY,

@@ -52,7 +52,7 @@ Runtime data (`data/`) is local state and must never be committed.
 - **Microkernel + Subprocess Skills**:
   - `xa-server` spawns each enabled skill as an independent localhost HTTP subprocess (`xa-skill-sdk`), proxies `/skills/<id>/api/*` and `/skills/<id>/ui/*`, dispatches voice triggers & playback events, and enforces global DND + arbitration (`src/speaker/mod.rs`).
   - Voice and media HTTP responses carry actions. The server validates the whole sequence and binds file, private stream or URL sources. Declare extra permissions in skill.toml and grant custom skills explicitly via XA_SKILL_GRANTS.
-  - Dynamic triggers (e.g., `radio` favorites, `webhook` rules) are pushed via `core.update_dynamic_triggers` and synced to `xa-agent` for zero-leakage hook interception.
+  - Dynamic triggers (e.g., `radio` favorites, `rules` entries) are published via `Triggers::update` and synced to `xa-agent` for zero-leakage hook interception.
 - **Embedded Web UI (`xa-web`)**:
   - Built into `packages/xa-web/dist` and embedded directly into `xa-server` via `rust-embed`.
   - Skill panels (`../xa-buddy-skills/skills/*/ui/index.html`) are rendered inside `<SkillFrame>` iframes and receive theme updates via `postMessage({ type: 'xa:context', theme })`.
@@ -65,6 +65,7 @@ Runtime data (`data/`) is local state and must never be committed.
 # Local Docker development (Linux musl binaries, port 37890, shared ./data)
 make dev
 make dev-all       # Start xa-server and xa-voice on the same Compose network
+make dev-voice-runtime  # Rebuild the voice image after dependency or Dockerfile changes
 make dev-voice     # Start or refresh only xa-voice with mounted Python sources
 make dev-web       # Refresh mounted Web UI
 make dev-agent     # Refresh speaker binary separately

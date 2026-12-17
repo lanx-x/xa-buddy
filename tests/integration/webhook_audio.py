@@ -90,7 +90,7 @@ async def exercise(base, source):
         while True:
             try:
                 _, raw = await asyncio.to_thread(fetch, base + "/api/v1/skills")
-                if any(s["id"] == "webhook" and s["status"] == "running" for s in json.loads(raw)):
+                if any(s["id"] == "rules" and s["status"] == "running" for s in json.loads(raw)):
                     break
             except OSError:
                 pass
@@ -162,9 +162,9 @@ async def exercise(base, source):
         await wait_until(lambda: len(agent.speaks) == 2)
         assert "协议" in agent.speaks[-1]
         assert not any(kind == "playback_ctrl" for kind, _ in agent.commands)
-        _, raw = await asyncio.to_thread(fetch, base + "/api/v1/logs?dialog_id=batch&skill_id=webhook")
+        _, raw = await asyncio.to_thread(fetch, base + "/api/v1/logs?dialog_id=batch&skill_id=rules")
         entries = json.loads(raw)["logs"]
-        assert any(e["target"] == "xa_skill_webhook" and e.get("stream") == "stdout"
+        assert any(e["target"] == "xa_skill_rules" and e.get("stream") == "stdout"
                    and e.get("backend") == "agent" for e in entries)
         assert len({e["session_id"] for e in entries}) == 1
         clips = [e["playback_id"] for e in entries if e["event"] == "playback.finished"]
@@ -218,11 +218,11 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
     src.hits = Counter()
     src.turns = []
     threading.Thread(target=src.serve_forever, daemon=True).start()
-    stage_skills(Path(tmp), "webhook")
-    cfg = Path(tmp) / "data/skills/webhook/config.json"
+    stage_skills(Path(tmp), "rules")
+    cfg = Path(tmp) / "data/skills/rules/config.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(json.dumps({"rules": [
-        dict(id=k, keywords=[k], allow_udp=k == "radio", method="GET" if k == "getclip" else "POST", url=src.base + "/" + k)
+        dict(id=k, enabled=True, keywords=[k], response=dict(mode="remote", allow_udp=k == "radio", method="GET" if k == "getclip" else "POST", url=src.base + "/" + k))
         for k in CASES + ["batch", "bad", "pause", "resume", "stop", "radio", "question"]]}))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

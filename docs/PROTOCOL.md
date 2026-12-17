@@ -117,7 +117,7 @@ regex = ["^播放(.+)$"]
 
 | 接口 | 请求 | 成功响应 |
 | --- | --- | --- |
-| `GET /health` | 无请求体 | `{"status":"ok","skill_id":"echo"}`，可附加 `dynamic_triggers`，与下文 `PUT /triggers` 同形 |
+| `GET /health` | 无请求体 | `{"status":"ok","skill_id":"rules"}`，可附加 `dynamic_triggers`，与下文 `PUT /triggers` 同形 |
 | `POST /invoke/voice` | 当前设备的一轮语音 | 必填 `handled`，按需返回动作和追问意图 |
 | `POST /invoke/media` | 当前或刚失去焦点的媒体会话事件 | `{"actions":[]}` 或一个 `play_media` 动作 |
 | `POST /invoke/event` | 订阅的普通播放事件 | `{"actions":[]}` 或针对事件音箱的动作数组 |
@@ -224,9 +224,9 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。容器部署可设置 `XA_AUDIO_BASE_URL` 为音箱可访问的服务器地址。
 
-#### 出站 Webhook 的远端响应
+#### 语音规则的远端响应（Webhook）
 
-远端 HTTP 服务可返回单个动作对象或 `{"actions":[...]}`。数组元素使用上表的动作名、字段与顺序约束。Webhook 负责生成技能响应的 `handled` 等会话字段。远端无需实现技能回调。最后一项 `speak` 或 `play_audio` 可携带 `expect_reply`。同一设备和会话的后续回答直接交给发起追问的规则，规则配置重载会清除该关联。
+`rules` 的本地动作只支持单轮响应。选择远端响应后，HTTP 服务可返回单个动作对象或 `{"actions":[...]}`。数组元素使用上表的动作名、字段与顺序约束。语音规则技能负责生成技能响应的 `handled` 等会话字段。远端无需实现技能回调。最后一项 `speak` 或 `play_audio` 可携带 `expect_reply`。同一设备和会话的后续回答直接交给发起追问的规则，规则配置重载会清除该关联。
 
 - `play_audio` 和 `play_media` 只接受 HTTP(S) 的 `source.type="url"`，禁止 `direct:true`、技能文件和私有流 ID。短音频可附加 Webhook 专用的 `source.headers`。技能将其转换为私有流，发给服务端的动作中不含这些请求头。
 - `send_udp` 需要规则开启 `allow_udp`，默认关闭。服务端仍会检查技能权限和发送端能力。规则不允许的动作会使整组校验失败。
@@ -285,6 +285,9 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
   - `POST /api/v1/skill-sources/install`：`{ "download_url": "https://...", "sha256": "<optional-64-hex>" }` 下载远程 `.zip` 技能包、校验 SHA-256 并热安装
 
 #### Skill Registry 索引 JSON 规范（v1）
+
+技能条目与包内 `skill.toml` 共用可选的顶层 `runtime` 字段。原生技能省略，`python` 要求 `python3`，`python-uv` 还要求 `uv`。平台匹配与运行环境独立，`any` 不代表已安装解释器。目录与已安装技能接口返回 `runtime` 和 `runtime_error`，后者为空表示运行环境检查通过。安装或更新 ZIP 时，服务端在覆盖现有技能前检查包内要求，缺少工具或不支持声明的运行环境时拒绝安装。
+
 技能仓库索引（默认官方源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
 ```json
 {

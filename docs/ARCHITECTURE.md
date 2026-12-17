@@ -43,7 +43,9 @@
 3. 第二轮请求带有 `in_session: true`。技能返回第二段音频并省略 `expect_reply`。播放结束后释放前台，按策略恢复音乐。
 4. 中转令牌只对应一个固定来源。容器或多网卡部署时，设置 `XA_AUDIO_BASE_URL` 为音箱实际可访问的服务端地址。令牌可重复读取，按敏感信息处理，避免记录完整 URL。只安装可信技能，服务端可以访问技能提供的内网来源。
 
-## Webhook 音频中转
+## 语音规则与 Webhook 音频中转
+
+`rules` 统一维护关键词与正则。首轮按列表顺序匹配，本地响应返回有序动作。远端响应只有在动作明确请求追问后才记录设备和会话对应的规则，重载会清除关联。
 
 音箱只从 xa-server 的 `/audio/reply/{token}` 取音频。Webhook 直接收到音频时，通过 SDK 的本地 `/audio/{token}` 提供这次响应，用 `play_audio` 的 `stream` 来源交给服务端管理对话。这个本地接口不挂在技能面板的 `/api` 下。
 
@@ -73,6 +75,7 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 先构建正式前端，再运行 `cargo build --workspace` 和 `cargo test --workspace`。使用 Python 3.11 及以上版本并安装 websockets 14 或更高版本。
 
+- 测试外部技能前，先在同级 `xa-buddy-skills` 仓库运行 `cargo build --workspace --locked` 和 `cargo build --locked -p xa-skill-sdk --example greeting`。运行 `python tests/integration/skill_sdk.py` 可验证六个 Rust 技能的启动、API 及主动请求授权。
 - `python tests/integration/webhook_audio.py` 验证 GET、POST、一次性流、普通与带鉴权的播放动作、中转地址回收、组合动作顺序、过期事件和整组校验。
 - `python tests/integration/dialog_audio.py` 在临时目录启动真实服务端、独立测试技能和模拟音箱。
 - 编译同级目录 xa-buddy-skills 的工作区后，可运行 `tests/integration/integration-test-phase2.py` 与 `integration-test-phase3.py`，验证 Webhook、局域网唤醒、模拟音乐库和日程播报。

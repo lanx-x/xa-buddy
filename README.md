@@ -26,15 +26,14 @@ xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后�
 
 ## 技能安装与镜像预置
 
-核心镜像默认不预置技能。首次使用时在「技能中心」从仓库安装或上传技能包。升级前请为原先使用的固定回复、日程管理和 Webhook 准备独立技能包，按原 ID 安装并按需授权。自定义技能和配置继续保存在 `./data`。
+核心镜像默认不预置技能。首次使用时在「技能中心」从仓库安装或上传技能包。原固定回复和 Webhook 已合并为「语音规则」(`rules`)。请停用旧技能，在新面板中重新建立规则，旧配置不会自动导入。自定义技能和配置继续保存在 `./data`。
 
 维护者可在 [deploy/presets.toml](deploy/presets.toml) 指定需要预置的版本及 amd64、arm64 的 ZIP 下载地址与 SHA-256。仅添加可信来源，预置技能会获得清单声明的权限。运行 `python3 scripts/presets.py --check` 检查清单。Docker 发布和 `make dev` 共用清单，空清单不会请求技能仓库。
 
 以下技能在 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 独立开发和发布。
 
 - **日程管理（`schedule`）**：支持 `webcal://` / `.ics` 日历订阅（完整支持 `UNTIL` / `COUNT` / `EXDATE` / `RECURRENCE-ID` / `CANCELLED`）、按星期自定义早间播报时间与临近日程提前提醒。
-- **出站 Webhook（`webhook`）**：可视化配置语音关键词与正则捕获（`{{match.N}}`）转发外部 HTTP 服务，支持文本播报、服务端中转音频、按顺序执行的 [JSON 动作](docs/SKILL_DEV_GUIDE.md#远端响应格式按-content-type-自动分发)与「仅触发不解析响应」模式，动态规则自动同步至音箱劫持层。
-- **固定回复（`echo`）**：添加多条自定义关键词规则，命中任意一条即回复预设的固定语音内容，动态触发词自动同步至音箱劫持层。
+- **语音规则（`rules`）** 将关键词或正则匹配到的语音交给本地动作或远端 Webhook。本地响应执行完即结束，远端响应可以追问。见[配置示例](docs/VOICE_RULES_DESIGN.md)。
 
 更多扩展技能托管于独立仓库 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 与官方索引 [xa-buddy-registry](https://github.com/lanx-x/xa-buddy-registry)，可在 Web 控制台「技能中心 → 官方技能仓库」按当前架构一键安装、停用与卸载：
 
@@ -68,6 +67,8 @@ docker compose --profile all up -d
 | 不设置 `XA_RT` 或留空（默认） | Alpine 基础版，适合原生二进制技能 |
 | `XA_RT=py` | 包含 Python 3.12 和 uv，支持原生技能和 Python 脚本技能 |
 
+技能仓库和已安装列表会标出「需要 Python」或「需要 Python + uv」。缺少对应工具时，技能中心会提示切换镜像，并暂停该技能的安装、更新或启用。原生部署请将缺少的工具加入服务端的 PATH。已安装且带界面的技能都会列在桌面侧栏「技能面板」，停用的技能可从面板入口启用。
+
 **升级前**，如果已安装「这瓜保熟吗」等 Python 技能，请先在 `docker-compose.yml` 同目录的 `.env` 中设置以下内容。
 
 ```dotenv
@@ -98,6 +99,7 @@ docker compose pull && docker compose up -d
 make dev          # 只启动或更新 xa-server，访问 http://127.0.0.1:37890
 make dev-all      # 启动 xa-server 和 xa-voice 联调
 make dev-voice    # 只启动或更新 xa-voice，保留正在运行的 xa-server
+make dev-voice-runtime  # 只重建语音开发镜像，不重启容器
 make log     # 跟踪开发服务日志
 make dev-shell    # 进入 xa-server 容器
 make dev-stop     # 停止两个开发服务，保留数据和模型
@@ -115,10 +117,10 @@ make dev-stop     # 停止两个开发服务，保留数据和模型
 ### 联调独立语音引擎
 
 1. 运行 `make dev-all`。首次启动会构建 Python 运行环境（镜像内使用 `uv` 安装依赖），并下载缺少的模型到 `packages/xa-voice/models/`。控制台就绪时模型可能仍在下载，用 `make log` 查看进度。
-2. 在「全局策略」启用独立语音引擎，填写 `ws://xa-voice:37900/ws` 和全局唤醒词。两个容器通过同一个 Compose 网络通信。
+2. 在「设置」启用独立语音引擎，填写 `ws://xa-voice:37900/ws` 和全局唤醒词。两个容器通过同一个 Compose 网络通信。
 3. 在音箱管理中，将支持 PCM 上行的音箱切换到「独立语音引擎」，说出唤醒词和语音指令，观察两个服务的日志。
 
-修改 Rust 代码后运行 `make dev`，不会重启语音引擎。修改 `packages/xa-voice/xa_voice/` 或 `download_models.py` 后运行 `make dev-voice`，容器会重新加载挂载的源码。修改语音引擎的依赖或 Dockerfile 后，先运行 `docker compose -f docker-compose.dev.yml --profile all build xa-voice`，再运行 `make dev-voice`。`make build-voice` 在本机准备 `.venv` 时同样优先使用 `uv`，未安装时回退 `pip`。
+修改 Rust 代码后运行 `make dev`，不会重启语音引擎。修改 `packages/xa-voice/xa_voice/` 或 `download_models.py` 后运行 `make dev-voice`，容器会重新加载挂载的源码。修改语音引擎的依赖或 Dockerfile 后，运行 `make dev-voice-runtime && make dev-voice` 重建镜像并替换语音容器。模型目录会保留，服务端的语音引擎开关保持原值。`make build-voice` 在本机准备 `.venv` 时同样优先使用 `uv`，未安装时回退 `pip`。
 
 宿主机调试可连接 `ws://127.0.0.1:37900/ws`。根目录 `.env` 中的 `XA_VOICE_PORT` 只改变宿主机端口，容器之间仍使用 37900。切换到独立部署或原生运行前，请先停止使用同一端口和模型目录的实例。
 
@@ -137,7 +139,7 @@ Rust 技能独立编译，在 `src/main.rs` 中为结构体的 `impl` 添加 `#[
 
 技能通过 HTTP 返回动作，由服务端操作音箱。音频可以来自 URL、技能包内文件或技能私有流。外部技能的主动操作、媒体播放、音量和 UDP 等权限需要在清单中声明并由部署者授权。例如自定义播放器需要主动播放时，在 Compose 的 `.env` 中设置 `XA_SKILL_GRANTS='{"my-player":["proactive","play_media","media_control"]}'` 并重新创建容器。完整示例见[权限与主动操作](docs/SKILL_DEV_GUIDE.md#52-权限与主动操作)。
 
-安装 Webhook 技能后，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
+安装「语音规则」并选择远端响应后，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
 自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 内置的 **Python 3 + `uv`** 编写脚本技能：
 

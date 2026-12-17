@@ -180,6 +180,17 @@ function formatBytes(bytes?: number | null): string | null {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+function RuntimeBadge({ runtime }: { runtime?: string | null }) {
+  if (!runtime) return null
+  const name = runtime === 'python-uv' ? 'Python + uv' : runtime === 'python' ? 'Python' : runtime
+  return <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-700 font-medium">需要 {name}</span>
+}
+
+function RuntimeHint({ message }: { message?: string | null }) {
+  if (!message) return null
+  return <p className="text-xs leading-relaxed mt-2 p-2 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200 break-words">{message}</p>
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>(() => readCurrentRoute())
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -965,7 +976,7 @@ export default function App() {
         body: buf,
       })
       if (res.ok) {
-        showToast('success', `已热安装 Skill 包: ${file.name}`)
+        showToast('success', `已安装技能包： ${file.name}`)
         loadSkills()
         loadRemoteCatalog()
       } else {
@@ -987,7 +998,7 @@ export default function App() {
         { method: 'DELETE' },
       )
       if (res.ok) {
-        showToast('success', `已删除自定义技能「${target.name}」及其配置`)
+        showToast('success', `已删除技能「${target.name}」及其配置`)
         if (drawerSkill?.id === target.id) setDrawerSkill(null)
         if (editingSkill?.id === target.id) setEditingSkill(null)
         if (logModalSkill?.id === target.id) setLogModalSkill(null)
@@ -1171,7 +1182,7 @@ export default function App() {
       body: JSON.stringify(dnd),
     })
     if (res.ok) {
-      showToast('success', '勿扰模式策略已更新')
+      showToast('success', '勿扰设置已更新')
       loadSystem()
     }
   }
@@ -1274,9 +1285,11 @@ export default function App() {
   const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills])
   const disabledSkills = useMemo(() => skills.filter((s) => !s.enabled), [skills])
   const runningSkillsCount = skills.filter((s) => s.status === 'running').length
+  const panelSkills = skills.filter(s => s.ui_mount)
   const activePanelSkillId = tab.startsWith('panel:') ? tab.slice('panel:'.length) : null
+  const mobileTab = drawerSkill || activePanelSkillId ? 'skills' : tab
   const activePanelSkill = activePanelSkillId
-    ? skills.find((s) => s.id === activePanelSkillId && s.ui_mount) ?? null
+    ? panelSkills.find((s) => s.id === activePanelSkillId) ?? null
     : null
   const parsedPreviewKeywords = triggerKeywordsText
     .split(/[,，\n]/)
@@ -1348,7 +1361,7 @@ export default function App() {
           {[
             { key: 'devices' as const, label: '音箱管理', badge: `${onlineCount}/${devices.length}` },
             { key: 'skills' as const, label: '技能中心', badge: `${runningSkillsCount}` },
-            { key: 'system' as const, label: '全局策略', badge: dnd.enabled ? '勿扰已启用' : undefined },
+            { key: 'system' as const, label: '设置', badge: dnd.enabled ? '勿扰已启用' : undefined },
             { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
             const active = tab === item.key
@@ -1376,14 +1389,12 @@ export default function App() {
           })}
 
           {/* Standalone Skill Display Panel Pages (/panel/:id) */}
-          {skills.some((s) => s.enabled && s.status === 'running' && s.ui_mount) && (
+          {panelSkills.length > 0 && (
             <div className="xa-panel-links mt-2 pt-2 border-t border-slate-200/80">
               <div className="px-3 pb-1 text-xs leading-6 font-bold text-slate-500">
                 技能面板
               </div>
-              {skills
-                .filter((s) => s.enabled && s.status === 'running' && s.ui_mount)
-                .map((s) => {
+              {panelSkills.map((s) => {
                   const isPanelActive = tab === `panel:${s.id}`
                   return (
                     <button
@@ -1400,6 +1411,11 @@ export default function App() {
                     >
                       <NavIcon name={s.id} />
                       <span className="truncate">{s.name}</span>
+                      {(!s.enabled || s.status !== 'running') && (
+                        <span className="ml-auto shrink-0 text-[11px] text-slate-500">
+                          {!s.enabled ? '已停用' : s.status === 'error' ? '异常' : s.status === 'installing' ? '安装中' : '启动中'}
+                        </span>
+                      )}
                     </button>
                   )
                 })}
@@ -1460,14 +1476,14 @@ export default function App() {
               <div className="xa-toolbar">
                 <h2 className="xa-toolbar-title">
                   <NavIcon name={tab} />
-                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '运行日志'}</span>
+                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '设置' : '运行日志'}</span>
                 </h2>
                 <span className="xa-toolbar-status">在线音箱 {onlineCount} / {devices.length}</span>
               </div>
             )}
             {activePanelSkillId ? (
               <div className="h-full flex flex-col pb-16 md:pb-0">
-                {activePanelSkill && activePanelSkill.status === 'running' ? (
+                {activePanelSkill?.enabled && activePanelSkill.status === 'running' ? (
                   <>
                     <div className="xa-toolbar xa-skill-toolbar">
                       <h2 className="xa-toolbar-title min-w-0" title={activePanelSkill.description}>
@@ -1512,8 +1528,12 @@ export default function App() {
                 ) : (
                   <div className="p-8 text-center space-y-3">
                     <div className="text-base font-semibold text-slate-700">
-                      展示面板「{activePanelSkillId}」暂不可用或未启用
+                      「{activePanelSkill?.name || activePanelSkillId}」{activePanelSkill && !activePanelSkill.enabled ? '已停用' : '面板暂不可用'}
                     </div>
+                    <RuntimeHint message={activePanelSkill?.runtime_error || activePanelSkill?.error} />
+                    {activePanelSkill && !activePanelSkill.enabled && !activePanelSkill.runtime_error && (
+                      <button className="xa-action mr-2" onClick={() => toggleSkill(activePanelSkill)}>启用技能</button>
+                    )}
                     <button
                       onClick={() => navigate('skills')}
                       className="xa-action"
@@ -2105,11 +2125,10 @@ export default function App() {
                                                     ? '异常'
                                                     : '启动中'}
                                             </span>
-                                            {s.source === 'custom' && (
-                                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-medium">
-                                                自定义
-                                              </span>
+                                            {s.source === 'builtin' && (
+                                              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">预置</span>
                                             )}
+                                            <RuntimeBadge runtime={s.runtime} />
                                             {s.triggers_customized && (
                                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-medium">
                                                 已自定义关键词
@@ -2123,6 +2142,7 @@ export default function App() {
                                     <p className="text-xs text-slate-500 mt-3 leading-relaxed">
                                       {s.description}
                                     </p>
+                                    <RuntimeHint message={s.runtime_error} />
 
                                     {s.triggers.keywords.length > 0 && (
                                       <div className="flex flex-wrap gap-1.5 mt-3">
@@ -2141,7 +2161,7 @@ export default function App() {
                                         )}
                                       </div>
                                     )}
-                                    {s.error && (
+                                    {s.error && s.error !== s.runtime_error && (
                                       <p className="text-xs text-rose-600 bg-rose-50 rounded-lg p-2 mt-2">
                                         {s.error}
                                       </p>
@@ -2226,11 +2246,10 @@ export default function App() {
                                               <span className="text-[11px] px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-500">
                                                 已停用
                                               </span>
-                                              {s.source !== 'builtin' && (
-                                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
-                                                  自定义
-                                                </span>
+                                              {s.source === 'builtin' && (
+                                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">预置</span>
                                               )}
+                                              <RuntimeBadge runtime={s.runtime} />
                                               {s.triggers_customized && (
                                                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-600 font-medium">
                                                   已自定义关键词
@@ -2244,6 +2263,7 @@ export default function App() {
                                       <p className="text-xs text-slate-500 mt-3 leading-relaxed">
                                         {s.description}
                                       </p>
+                                      <RuntimeHint message={s.runtime_error} />
 
                                       {s.triggers.keywords.length > 0 && (
                                         <div className="flex flex-wrap gap-1.5 mt-3">
@@ -2267,6 +2287,7 @@ export default function App() {
                                     <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
                                       <button
                                         onClick={() => toggleSkill(s)}
+                                        disabled={!!s.runtime_error}
                                         className="xa-action"
                                       >
                                         启用
@@ -2378,6 +2399,7 @@ export default function App() {
                                                       不支持当前架构
                                                     </span>
                                                   )}
+                                                  <RuntimeBadge runtime={item.runtime} />
                                                   {sizeText && (
                                                     <span className="text-[11px] text-slate-400 font-mono">
                                                       {sizeText}
@@ -2399,6 +2421,7 @@ export default function App() {
                                             </p>
                                           )}
 
+                                          <RuntimeHint message={item.runtime_error} />
                                           {item.keywords.length > 0 && (
                                             <div className="flex flex-wrap gap-1.5 mt-2.5">
                                               {item.keywords.slice(0, 5).map((kw) => (
@@ -2430,9 +2453,9 @@ export default function App() {
                                           )}
                                           <button
                                             onClick={() => installRemoteSkill(item)}
-                                            disabled={busy || !item.compatible || !item.download_url}
+                                            disabled={busy || !item.compatible || !item.download_url || !!item.runtime_error}
                                             className={
-                                              !item.compatible || (item.installed && !item.has_update)
+                                              item.runtime_error || !item.compatible || (item.installed && !item.has_update)
                                                 ? 'xa-action secondary'
                                                 : 'xa-action'
                                             }
@@ -2441,6 +2464,8 @@ export default function App() {
                                               ? '安装中...'
                                               : !item.compatible
                                                 ? '暂不支持'
+                                                : item.runtime_error
+                                                ? '缺少运行环境'
                                                 : item.has_update
                                                   ? `更新至 v${item.version}`
                                                   : item.installed
@@ -2952,7 +2977,7 @@ export default function App() {
                       </label>
 
                       <div className="xa-actions">
-                        <button onClick={saveDnd} className="xa-action">保存全局策略</button>
+                        <button onClick={saveDnd} className="xa-action">保存勿扰设置</button>
                       </div>
                     </div>
 
@@ -3269,10 +3294,10 @@ export default function App() {
           {[
             { key: 'devices' as const, label: '设备' },
             { key: 'skills' as const, label: '技能' },
-            { key: 'system' as const, label: '策略' },
+            { key: 'system' as const, label: '设置' },
             { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
-            const active = tab === item.key
+            const active = mobileTab === item.key
             return (
               <button
                 key={item.key}
@@ -3280,8 +3305,8 @@ export default function App() {
                   setDrawerSkill(null)
                   navigate(item.key)
                 }}
-                aria-current={active && !drawerSkill ? 'page' : undefined}
-                className={`py-2 px-1 rounded-md text-xs font-semibold transition flex flex-col items-center justify-center gap-1 cursor-pointer ${active && !drawerSkill
+                aria-current={active ? 'page' : undefined}
+                className={`py-2 px-1 rounded-md text-xs font-semibold transition flex flex-col items-center justify-center gap-1 cursor-pointer ${active
                   ? 'xa-nav-active'
                   : 'text-slate-600'
                   }`}
@@ -3813,7 +3838,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
             <Modal size="install" onDismiss={() => setShowAddSkillModal(false)} onHostChange={setDialogHost}>
               <div className="xa-dialog-header">
                 <div>
-                  <h3 id="title-install" className="font-semibold text-base text-slate-900">添加自定义技能</h3>
+                  <h3 id="title-install" className="font-semibold text-base text-slate-900">添加本地技能</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                   </p>
                 </div>
@@ -3823,7 +3848,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                 {/* Section 1: 简单介绍 */}
                 <section className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    每个自定义技能是一个独立子进程（支持 Rust / Go / C / C++ 等编译为原生二进制），包含 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">skill.toml</code> 与可执行入口，监听 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">XA_SKILL_LISTEN_ADDR</code> 并提供 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">/health</code> 与 <code className="px-1 py-0.5 rounded bg-slate-200/70 font-mono text-[11px]">/invoke/voice</code> 即可接入。本地直接运行按当前系统编译即可，仅使用官方 Alpine Docker 镜像时需编译为 Linux musl 二进制。
+                    上传包含 skill.toml 和入口文件的 ZIP 包。原生技能需匹配服务端架构，官方 Docker 镜像使用 Linux musl。Python 技能请使用带 Python 和 uv 的镜像，在部署目录的 .env 设置 XA_RT=py 后运行 docker compose pull &amp;&amp; docker compose up -d。
                     <a
                       href={localGuideUrl}
                       target="_blank"
@@ -4051,7 +4076,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
             onHostChange={setDialogHost}
           >
             <div className="xa-dialog-header">
-              <h3 className="text-base font-bold text-slate-900">删除自定义技能</h3>
+              <h3 className="text-base font-bold text-slate-900">删除技能</h3>
               <button
                 className="xa-action secondary"
                 disabled={deletingSkillBusy}
@@ -4062,7 +4087,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
             </div>
             <div className="p-5 space-y-2.5 text-sm text-slate-600">
               <p>
-                确定要彻底删除自定义技能{' '}
+                确定要彻底删除技能{' '}
                 <span className="font-semibold text-slate-900">{deletingSkill.name}</span>{' '}
                 <code className="text-xs font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">
                   {deletingSkill.id}

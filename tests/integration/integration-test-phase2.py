@@ -6,13 +6,13 @@ Launches:
   1. Mock LX06 xa-agent (outbound WebSocket)
   2. Local UDP WoL magic-packet listener (verifies exact 102-byte WoL packet)
   3. Local Outbound Webhook HTTP receiver
-  4. Real `xa-server` binary spawning real `xa-skill-wol` and `xa-skill-webhook` subprocesses
+  4. Real `xa-server` binary spawning real `xa-skill-wol` and `xa-skill-rules` subprocesses
 
 Verifies all Phase 2 ROADMAP acceptance criteria:
   - Connection & binding of LX06 speaker
   - HTTP push token auth, normal TTS speak, DND skip, and `force: true` DND bypass
   - Voice command -> xa-skill-wol -> 102-byte WoL magic packet received + TTS feedback reply
-  - Voice command -> xa-skill-webhook outbound forwarding -> reply spoken
+  - Voice command -> xa-skill-rules outbound forwarding -> reply spoken
   - Hot disable & re-enable of a Skill without restarting xa-server
 """
 
@@ -124,7 +124,7 @@ async def main():
     wol_task = asyncio.create_task(run_wol_udp_listener(wol_listen_port, wol_packets, stop_event))
 
     agent_task = None
-    stage_skills(tmp_data, "wol", "webhook")
+    stage_skills(tmp_data, "wol", "rules")
     proc = subprocess.Popen(
         [
             str(server_bin),
@@ -141,7 +141,7 @@ async def main():
     base = f"http://127.0.0.1:{server_port}"
     try:
         # 1. Wait for xa-server health + both skills running
-        print("[1/6] Waiting for xa-server and official skills (wol, webhook) to start...")
+        print("[1/6] Waiting for xa-server and official skills (wol, rules) to start...")
         deadline = time.time() + 15
         skills_ready = False
         while time.time() < deadline:
@@ -151,15 +151,15 @@ async def main():
                     by_id = {s["id"]: s for s in skills}
                     if (
                         by_id.get("wol", {}).get("status") == "running"
-                        and by_id.get("webhook", {}).get("status") == "running"
+                        and by_id.get("rules", {}).get("status") == "running"
                     ):
                         skills_ready = True
                         break
             except Exception:
                 pass
             await asyncio.sleep(0.25)
-        assert skills_ready, "Skills wol and webhook did not reach running state"
-        print("      OK: wol and webhook skills are running.")
+        assert skills_ready, "Skills wol and rules did not reach running state"
+        print("      OK: wol and rules skills are running.")
 
         agent_task = asyncio.create_task(agent_state.connect(server_port))
         await asyncio.wait_for(agent_state.connected.wait(), timeout=5.0)
@@ -168,7 +168,7 @@ async def main():
         assert st == 200 and any(d["device_id"] == "lx06-e2e-test" and d["online"] for d in devs), f"Devices: {devs}"
         print("      OK: LX06 connected and online.")
 
-        # 3. Configure Webhook skill & test inbound token, normal speak, DND skip, and force: true bypass
+        # 3. Configure rules skill & test inbound token, normal speak, DND skip, and force: true bypass
         print("[3/6] Testing HTTP push (token auth, normal speak, DND skip, force bypass)...")
         wh_cfg = {
 
@@ -178,11 +178,12 @@ async def main():
                     "name": "天气转发",
                     "keywords": ["查一下天气"],
                     "regex": [],
-                    "url": f"http://127.0.0.1:{outbound_wh_port}/hook",
+                    "enabled": True,
+                    "response": {"mode": "remote", "url": f"http://127.0.0.1:{outbound_wh_port}/hook"},
                 }
             ],
         }
-        st, _ = await ahttp_json("PUT", f"{base}/api/v1/skills/webhook/config", wh_cfg)
+        st, _ = await ahttp_json("PUT", f"{base}/api/v1/skills/rules/config", wh_cfg)
         assert st == 200
 
         st, _ = await ahttp_json("PUT", f"{base}/api/v1/system/http-api",
@@ -298,7 +299,7 @@ async def main():
         print("      OK: The skill built identical bytes for local and speaker delivery.")
 
         # 5. Outbound Webhook voice forwarding
-        print("[5/6] Testing VoiceCommand -> xa-skill-webhook outbound forwarding...")
+        print("[5/6] Testing VoiceCommand -> xa-skill-rules outbound forwarding...")
         await agent_state.ws_send_queue.put(
             {
                 "msg_id": "vc-wh-1",
@@ -319,19 +320,19 @@ async def main():
         print("      OK: Outbound webhook forwarded voice command and spoke reply.")
 
         # 6. Hot disable & re-enable skill without restarting xa-server
-        print("[6/6] Testing hot disable and re-enable of webhook skill without restarting xa-server...")
+        print("[6/6] Testing hot disable and re-enable of rules skill without restarting xa-server...")
         server_pid_before = proc.pid
-        st, res = await ahttp_json("POST", f"{base}/api/v1/skills/webhook/disable")
+        st, res = await ahttp_json("POST", f"{base}/api/v1/skills/rules/disable")
         assert st == 200 and res.get("status") == "stopped", f"Disable failed: {st} {res}"
 
-        st, _ = await ahttp_json("GET", f"{base}/skills/webhook/api/status")
+        st, _ = await ahttp_json("GET", f"{base}/skills/rules/api/status")
         assert st == 503, f"Expected 503 while disabled, got {st}"
 
         # Re-enable skill
-        st, res = await ahttp_json("POST", f"{base}/api/v1/skills/webhook/enable")
+        st, res = await ahttp_json("POST", f"{base}/api/v1/skills/rules/enable")
         assert st == 200 and res.get("status") == "running", f"Enable failed: {st} {res}"
 
-        st, _ = await ahttp_json("GET", f"{base}/skills/webhook/api/status")
+        st, _ = await ahttp_json("GET", f"{base}/skills/rules/api/status")
         assert st == 200
         assert proc.poll() is None and proc.pid == server_pid_before
         print("      OK: Hot disable -> 503 -> hot enable -> 200 verified with same xa-server PID.")

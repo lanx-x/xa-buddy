@@ -2,15 +2,45 @@
 
 基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 镜像内置的 Python 3 + `uv` 编写脚本技能。
 
-## 开发前提示：大部分场景可直接使用 Webhook 完成
+## 使用语音规则
 
-> **无需写代码也能接入**：绝大多数语音控制、查询播报、智能家居联动（Home Assistant / n8n / 自动化脚本）或外部音频流播放需求，在技能中心安装并启用 **「出站 Webhook」** 技能即可满足，无需编写和编译独立技能。仅当你需要**常驻后台定时任务、复杂状态机或独立 Web 管理面板**时，再按本文开发自定义技能。
+安装并启用「语音规则」(`rules`)，在技能面板中填写名称、关键词或正则表达式。规则从上到下匹配，停用的规则不会同步触发词。每次只执行首条命中规则，修改顺序即可调整优先级。
+
+- **本地响应** 适合固定回复、播报短音频和音量控制等操作。可以安排 1 至 16 个动作，按顺序执行，媒体播放放在最后。执行完就结束对话，本地动作不能设置 `expect_reply`。
+- **远端响应** 适合动态查询、接入已有服务或连续对话。只有远端返回的最后一个播报或短音频动作带有 `expect_reply` 时才会等待下一句。
+
+在「规则测试」中输入模拟语音，点击「测试」或按回车。面板按顺序匹配已保存且启用的规则，未命中时会直接提示。
+
+- 命中本地规则时，面板显示规则名称和替换变量后的预期动作。
+- 命中远端规则时，面板显示规则名称和 HTTP 请求预览。只有这时才会出现「发送请求」。点击并确认后，面板会发送真实请求并显示响应，外部服务可能执行实际操作。
+
+测试不会在音箱上执行动作。更改模拟语音或保存规则变更后，请重新测试。
+
+配置 API 为 `GET /skills/rules/api/config` 和 `PUT /skills/rules/api/config`。保存时提交完整规则列表，每条规则只保存当前响应方式。
+
+```json
+{
+  "rules": [
+    {
+      "id": "morning", "name": "早安", "enabled": true, "keywords": ["早上好"],
+      "response": {"mode": "local", "actions": [{"type":"speak","text":"早上好，今天也要开心！"}]}
+    },
+    {
+      "id": "weather", "name": "天气", "enabled": true, "regex": ["^查(.+)天气$"],
+      "response": {"mode": "remote", "method": "GET", "url": "https://example.local/weather?city={{match.1}}"}
+    }
+  ]
+}
+```
+
+使用本地音量、媒体控制、媒体播放或 UDP 动作时，按需给 `rules` 授予 `set_volume`、`media_control`、`play_media` 或 `send_udp`。远端发送 UDP 还需在该规则中开启 `allow_udp`。规则本身不需要 `proactive`。音乐和电台的面板播放、LLM 面板播报、WoL 面板唤醒均通过 `Executor` 提交，需要 `proactive` 和具体动作权限。
 
 ### Webhook 快速使用说明
 
-- **配置规则**：在控制台左侧打开「技能面板 → 出站 Webhook」，填写规则名称、触发**关键词**或**正则表达式**（动态规则会自动同步到音箱劫持层，实现零漏音抢答）、目标 URL 与请求方法（`GET` / `POST`）。
+选择「远端响应」，填写服务地址、请求方法和可选的请求头、请求体。默认 POST 会发送本轮语音、设备、会话、声纹和匹配结果。后续追问会送回该规则，无需重复关键词。
+
 - **模板变量**：URL 与 Body 模板均支持 `{{text}}`（完整语音文本）、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 以及正则捕获组 `{{match.1}}`、`{{match.2}}`…（URL 内自动编码，JSON Body 内自动转义）。
-- **兼容第三方接口**：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 **「忽略响应 / 仅触发」** 并填写「兜底播报」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。
+- **兼容第三方接口**：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 **「仅触发」** 并填写「兜底回复」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。
 
 ### 远端响应格式（按 `Content-Type` 自动分发）
 
@@ -106,6 +136,7 @@ version = "0.1.0"                     # 语义化版本号
 description = "测试自定义语音回复技能"
 permissions = []
 icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
+# runtime = "python-uv"               # Python 3 加 uv。只用 Python 3 时填 "python"，原生技能省略
 # setup = "uv sync --frozen"          # 可选：首次安装或版本升级时在技能目录异步执行的初始化命令（最长 300s）
 entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路径
 # ui_dir = "ui"                       # 可选：独立管理面板静态目录
@@ -442,6 +473,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.g
 
 在部署目录的 `.env` 中设置 `XA_RT=py`，执行 `docker compose pull && docker compose up -d`。该镜像包含 Python 3.12 与 `uv`（缓存持久化于 `/app/data/.cache/uv`）。
 
+脚本技能在 `skill.toml` 顶层声明运行环境，纯 Python 3 脚本填写 `runtime = "python"`，使用 uv 的脚本填写 `runtime = "python-uv"`。发布到技能仓库时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
+
 #### 方式 1：纯标准库脚本（零依赖，需 `chmod +x bin/gua-skill`）
 
 ```python
@@ -499,6 +532,7 @@ if __name__ == "__main__":
 id = "gua-skill"
 name = "买瓜技能"
 version = "0.1.0"
+runtime = "python-uv"
 setup = "uv sync --frozen"
 entrypoint = "bin/start.sh"
 ```
@@ -644,7 +678,7 @@ print(json.dumps({
 
 ## 9. 自定义技能 UI 面板规范（可选）
 
-在 `skill.toml` 中声明 `ui_dir = "ui"` 并放置单文件 `ui/index.html` 后，控制台会自动在侧边栏「技能面板」以 `<iframe>` 渲染该页面，并将技能自身 `/api/*` 路由代理至 `/skills/<skill_id>/api/*`。
+在 `skill.toml` 中声明 `ui_dir = "ui"` 并放置单文件 `ui/index.html` 后，桌面控制台会在侧边栏「技能面板」列出该技能。停用时可以从这里启用，运行后以 `<iframe>` 渲染该页面，并将技能自身 `/api/*` 路由代理至 `/skills/<skill_id>/api/*`。
 
 ### 布局、宽度与留白
 

@@ -7,11 +7,11 @@ Launches:
   2. Mock Jellyfin media server (Users, Views/Libraries, Audio Search, HTTP Range Stream)
   3. Mock iCalendar (.ics) HTTP server
   4. Real `xa-server` binary (with rust-embed React Web UI) spawning all 4 official Skills:
-     `wol`, `webhook`, `jellyfin`, `schedule`
+     `wol`, `rules`, `jellyfin`, `schedule`
 
 Verifies all Phase 3 acceptance criteria:
   - Embedded React Web Shell served directly at `/` + custom Skill UIs at `/skills/jellyfin/ui/` & `/skills/schedule/ui/`
-  - Adding & testing Jellyfin media library, searching tracks, voice playback, and `playback_finished` auto-advance
+  - Adding & testing Jellyfin media library, searching tracks, voice playback, and `track_finished` auto-advance
   - Signed HTTP `Range` proxy audio streaming via `/audio/reply/{token}`
   - Schedule `.ics` subscription + weekly timetable, voice query, and DND-aware reminder/summary broadcast
 """
@@ -175,7 +175,7 @@ async def main():
     mock_http = await run_mock_jellyfin_and_ics(mock_http_port)
 
     agent_task = None
-    stage_skills(tmp_data, "wol", "webhook", "music", "schedule")
+    stage_skills(tmp_data, "wol", "rules", "music", "schedule")
     proc = subprocess.Popen(
         [
             str(server_bin),
@@ -196,7 +196,7 @@ async def main():
     base = f"http://127.0.0.1:{server_port}"
     try:
         # 1. Wait for all 4 skills to run
-        print("[1/5] Waiting for xa-server and all 4 official skills (wol, webhook, music, schedule)...")
+        print("[1/5] Waiting for xa-server and all 4 official skills (wol, rules, music, schedule)...")
         deadline = time.time() + 15
         ready = False
         while time.time() < deadline:
@@ -204,7 +204,7 @@ async def main():
                 st, skills = await ahttp_json("GET", f"{base}/api/v1/skills")
                 if st == 200:
                     by_id = {s["id"]: s for s in skills}
-                    if all(by_id.get(k, {}).get("status") == "running" for k in ("wol", "webhook", "music", "schedule")):
+                    if all(by_id.get(k, {}).get("status") == "running" for k in ("wol", "rules", "music", "schedule")):
                         ready = True
                         break
             except Exception:
@@ -226,7 +226,7 @@ async def main():
         agent_task = asyncio.create_task(agent_state.connect(server_port))
         await asyncio.wait_for(agent_state.connected.wait(), timeout=5.0)
 
-        # 3. Music: add media library, test connection, proxy Range stream, voice play + playback_finished auto-advance
+        # 3. Music: add media library, test connection, proxy Range stream, voice play + track_finished auto-advance
         print("[3/5] Testing xa-skill-music (add/edit library, search, proxy Range stream, voice play, auto-advance)...")
         st, _ = await ahttp_json(
             "PUT",
@@ -295,7 +295,7 @@ async def main():
 
         # Finish the four-second test track after the buffering grace window.
         await asyncio.sleep(4)
-        # Emit playback_finished -> auto-advance to 2nd track!
+        # Emit track_finished -> auto-advance to 2nd track!
         await agent_state.ws_send_queue.put(
             {
                 "msg_id": "pb-fin-1",
@@ -307,9 +307,9 @@ async def main():
         deadline = time.time() + 5
         while time.time() < deadline and len(agent_state.play_urls) < 2:
             await asyncio.sleep(0.1)
-        assert len(agent_state.play_urls) >= 2, "Auto-advance on playback_finished did not trigger"
+        assert len(agent_state.play_urls) >= 2, "Auto-advance on track_finished did not trigger"
         assert (await ahttp_raw("GET", first_stream_url))[0] == 404
-        print("      OK: Jellyfin library, voice play, 206 Range stream, and playback_finished auto-advance verified.")
+        print("      OK: Jellyfin library, voice play, 206 Range stream, and track_finished auto-advance verified.")
 
         # 4. Schedule: ICS subscription + voice query
         print("[4/5] Testing xa-skill-schedule (.ics subscription, voice query)...")

@@ -65,7 +65,7 @@ class DemoEventSource extends EventTarget {
         emit('device_status', { device_id, change: 'playback', online: true, playback_status })
       }
       emit('mic_opened', { device_id, session_id: turn.session_id, dialog_id: turn.dialog_id })
-      emit('voice_activity', { ...turn, matched_skill: 'webhook', failed: false, handled: true,
+      emit('voice_activity', { ...turn, matched_skill: 'rules', failed: false, handled: true,
         elapsed_ms: 4001, reply: null, voiceprint_name: '' })
     }, 50)
   }
@@ -345,7 +345,7 @@ export function installDemoMock() {
   const demoTurn = (turn: number, offset: number, category: string, event: string, message: string, fields = {}) =>
     pushLog(category,'xa_server',message,'INFO',{
       event, ts_ms:now-90000+offset,session_id:'demo-chat',dialog_id:'demo-turn-'+turn,
-      device_id:'lx06-demo001',backend:'agent',skill_id:'webhook',fields,
+      device_id:'lx06-demo001',backend:'agent',skill_id:'rules',fields,
       playback_id: ['audio','playback'].includes(category) ? 'demo-clip-'+turn : undefined,
     })
   demoTurn(1,0,'conversation','dialog.started','收到语音指令',{text:'这瓜保熟吗'})
@@ -441,7 +441,7 @@ export function installDemoMock() {
           id: 'gua-skill',
           name: '买瓜技能（示例）',
           version: '0.1.0',
-          description: '通过拖拽上传安装的自定义演示技能',
+          description: '通过本地上传安装的演示技能',
           icon: '🍉',
           source: 'custom',
           enabled: true,
@@ -581,17 +581,19 @@ export function installDemoMock() {
               },
               {
                 id: 'demo-podcast',
+                runtime: 'python-uv',
+                runtime_error: '缺少 python3、uv。请在部署目录的 .env 中设置 XA_RT=py，然后运行 docker compose pull && docker compose up -d。',
                 name: '播客订阅播放',
                 version: '0.2.0',
                 description: '订阅 RSS 播客并按语音指令播放最新一期节目（Demo 演示条目）',
                 author: 'xa-buddy',
                 icon: '🎙️',
-                download_url: 'https://example.local/registry/demo-podcast-linux-x86_64-musl.zip',
+                download_url: 'https://example.local/registry/demo-podcast-any.zip',
                 sha256: '0000000000000000000000000000000000000000000000000000000000000000',
                 size: 4404019,
                 compatible: true,
-                matched_platform: 'linux-x86_64-musl',
-                supported_platforms: ['linux-x86_64-musl', 'linux-aarch64-musl'],
+                matched_platform: 'any',
+                supported_platforms: ['any'],
                 min_server_version: '0.1.3',
                 homepage: 'https://github.com/lanx-x/xa-buddy-registry',
                 keywords: ['播放播客', '最新一期'],

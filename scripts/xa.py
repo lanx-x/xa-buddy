@@ -46,7 +46,7 @@ USAGE = """xa-buddy 统一开发、构建与镜像发布脚本
 Usage: ./scripts/xa.py <command> [subcommand/options]
 
 Commands:
-  docker-dev [start|all|voice|stop|web|agent|logs|shell|runtime]  Docker 增量开发
+  docker-dev [start|all|voice|stop|web|agent|logs|shell|runtime|voice-runtime]  Docker 增量开发
   dev <action> [options]
       start   [--build] [--release] [--with-voice] [-- <xa-server args...>]
               启动本地开发服务（默认端口 37890；--build 重建前端+全部 Rust 项目+音箱端 xa-agent；--with-voice 同时启动 xa-voice）
@@ -1308,9 +1308,9 @@ def configure_dev_audio() -> None:
         )
 
 
-def prepare_dev_voice() -> None:
+def prepare_dev_voice(*, rebuild: bool = False) -> None:
     (VOICE_DIR / "models").mkdir(parents=True, exist_ok=True)
-    if not docker_image_exists("xa-buddy-voice:dev-runtime"):
+    if rebuild or not docker_image_exists("xa-buddy-voice:dev-runtime"):
         dev_compose("--profile", "all", "build", "xa-voice")
 
 
@@ -1414,6 +1414,9 @@ def cmd_docker_dev(args: list[str]) -> int:
         return 0
     if action == "shell":
         dev_compose("exec", "xa-server", "sh")
+        return 0
+    if action == "voice-runtime":
+        prepare_dev_voice(rebuild=True)
         return 0
     if action == "runtime":
         dev_compose("build", "xa-server")

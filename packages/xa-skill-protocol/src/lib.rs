@@ -16,6 +16,9 @@ pub struct SkillManifest {
     #[serde(default)]
     pub icon: Option<String>,
     pub entrypoint: String,
+    /// Omit for native packages. Script packages declare "python" or "python-uv".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// Optional one-time setup command executed inside the skill directory before
     /// starting `entrypoint` (e.g. `"uv sync --frozen"`). Re-run only when `version`
     /// or `setup` changes; skipped on subsequent restarts.

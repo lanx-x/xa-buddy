@@ -55,6 +55,8 @@ pub enum SkillRunStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SkillSummary {
+    pub runtime: Option<String>,
+    pub runtime_error: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -104,6 +106,7 @@ pub struct RemoteSkillAsset {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSkillEntry {
+    pub runtime: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -144,6 +147,8 @@ struct RemoteSourceIndex {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteCatalogSkill {
+    pub runtime: Option<String>,
+    pub runtime_error: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -443,6 +448,7 @@ impl SkillManager {
             };
 
             let (manifest, _, _) = load_manifest(&pkg_root.join("skill.toml"))?;
+            check_runtime(&manifest)?;
             let skill_id = manifest.id.clone();
 
             let ep = pkg_root.join(&manifest.entrypoint);
@@ -534,6 +540,7 @@ impl SkillManager {
             );
         }
         let (manifest, _, _) = load_manifest(&manifest_path)?;
+        check_runtime(&manifest)?;
         let rel_ep = Path::new(&manifest.entrypoint);
         if rel_ep.is_absolute()
             || rel_ep
@@ -694,6 +701,10 @@ impl SkillManager {
 
         for id in to_start {
             if let Err(err) = self.start_skill_process_locked(&id).await {
+                if let Some(skill) = self.skills.write().await.get_mut(&id) {
+                    skill.status = SkillRunStatus::Error;
+                    skill.last_error = Some(err.to_string());
+                }
                 warn!(skill_id = %id, error = %format!("{err:#}"), "failed to start skill on scan");
             }
         }
@@ -715,6 +726,7 @@ impl SkillManager {
             let Some(skill) = map.get_mut(skill_id) else {
                 bail!("skill `{skill_id}` not found");
             };
+            check_runtime(&skill.manifest)?;
             skill.enabled = true;
         }
         self.persist_state().await?;
@@ -786,6 +798,7 @@ impl SkillManager {
             .dir
             .join("skill.toml");
         let (manifest, default_regex, crons) = load_manifest(&path)?;
+        check_runtime(&manifest)?;
         anyhow::ensure!(manifest.id == skill_id, "skill id changed during restart");
         let customized = self.trigger_overrides.read().await.contains_key(skill_id);
         let running = {
@@ -1818,6 +1831,8 @@ impl SkillManager {
                                     .map(|v| v != entry.version.as_str())
                                     .unwrap_or(false);
                                 RemoteCatalogSkill {
+                                    runtime_error: runtime_error(entry.runtime.as_deref()),
+                                    runtime: entry.runtime,
                                     id: entry.id,
                                     name: entry.name,
                                     version: entry.version,
@@ -1928,6 +1943,7 @@ impl SkillManager {
             if !skill.enabled {
                 return Ok(());
             }
+            check_runtime(&skill.manifest)?;
             (
                 skill.dir.clone(),
                 skill.manifest.entrypoint.clone(),
@@ -2375,6 +2391,72 @@ fn compile_trigger_regexes(skill_id: &str, patterns: &[String]) -> Result<Vec<Re
     Ok(compiled)
 }
 
+fn executable_on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let file = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        meta.is_file()
+    })
+}
+
+fn runtime_error(runtime: Option<&str>) -> Option<String> {
+    let runtime = runtime?;
+    missing_runtime(
+        runtime,
+        executable_on_path,
+        Path::new("/.dockerenv").exists(),
+    )
+}
+
+fn missing_runtime(
+    runtime: &str,
+    available: impl Fn(&str) -> bool,
+    docker: bool,
+) -> Option<String> {
+    let tools: &[&str] = match runtime {
+        "python" => &["python3"],
+        "python-uv" => &["python3", "uv"],
+        _ => {
+            return Some(format!(
+                "当前版本不支持运行环境「{runtime}」，请升级服务端。"
+            ))
+        }
+    };
+    let missing = tools
+        .iter()
+        .filter(|tool| !available(tool))
+        .copied()
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return None;
+    }
+    let hint = if docker {
+        "请在部署目录的 .env 中设置 XA_RT=py，然后运行 docker compose pull && docker compose up -d。"
+    } else {
+        "请安装缺少的工具，确保 xa-server 能通过 PATH 找到它们，然后重启服务。"
+    };
+    Some(format!("缺少 {}。{hint}", missing.join("、")))
+}
+
+fn check_runtime(manifest: &SkillManifest) -> Result<()> {
+    if let Some(message) = runtime_error(manifest.runtime.as_deref()) {
+        bail!("{message}");
+    }
+    Ok(())
+}
+
 fn load_manifest(path: &Path) -> Result<(SkillManifest, Vec<Regex>, Vec<CronJob>)> {
     let raw = std::fs::read_to_string(path)?;
     let manifest: SkillManifest = toml::from_str(&raw)?;
@@ -2608,6 +2690,8 @@ fn to_summary(skill: &ManagedSkill) -> SkillSummary {
             }
         });
     SkillSummary {
+        runtime_error: runtime_error(skill.manifest.runtime.as_deref()),
+        runtime: skill.manifest.runtime.clone(),
         id: skill.manifest.id.clone(),
         name: skill.manifest.name.clone(),
         version: skill.manifest.version.clone(),
@@ -2923,6 +3007,18 @@ mod tests {
     }
 
     #[test]
+    fn skill_runtime_requirements_are_independent_of_platform() {
+        assert!(runtime_error(None).is_none());
+        assert!(missing_runtime("python", |name| name == "python3", false).is_none());
+        assert!(missing_runtime("python-uv", |_| true, true).is_none());
+        let base = missing_runtime("python-uv", |_| false, true).unwrap();
+        assert!(base.contains("XA_RT=py") && base.contains("docker compose up -d"));
+        let native = missing_runtime("python-uv", |name| name == "python3", false).unwrap();
+        assert!(native.contains("缺少 uv") && !native.contains("XA_RT"));
+        assert!(missing_runtime("unknown", |_| true, false).is_some());
+    }
+
+    #[test]
     fn selects_compatible_registry_asset_with_musl_and_any_fallbacks() {
         let mut assets = HashMap::new();
         assets.insert(
@@ -2934,6 +3030,7 @@ mod tests {
             },
         );
         let entry = RemoteSkillEntry {
+            runtime: None,
             id: "demo".to_string(),
             name: "Demo".to_string(),
             version: "1.0.0".to_string(),
@@ -2962,6 +3059,17 @@ mod tests {
         let m3 = select_compatible_asset("linux", "x86_64", "musl", &entry, None);
         assert!(!m3.compatible);
         assert!(m3.download_url.is_none());
+
+        let mut mac = entry.clone();
+        for arch in ["aarch64", "x86_64"] {
+            let key = format!("darwin-{arch}");
+            mac.assets
+                .insert(key, entry.assets["linux-aarch64-musl"].clone());
+        }
+        for arch in ["aarch64", "x86_64"] {
+            let matched = select_compatible_asset("macos", arch, "darwin", &mac, None);
+            assert_eq!(matched.matched_platform, Some(format!("darwin-{arch}")));
+        }
 
         // Legacy download_url falls back to `any`
         let mut legacy = entry.clone();
@@ -2995,6 +3103,7 @@ mod tests {
             dir: PathBuf::new(),
             source: "builtin".into(),
             manifest: SkillManifest {
+                runtime: None,
                 permissions: vec![],
                 id: "radio".into(),
                 name: "网络电台".into(),
