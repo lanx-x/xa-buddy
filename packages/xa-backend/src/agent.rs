@@ -694,6 +694,7 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
             });
         }
         AgentMessage::PreemptEvent {
+            counts,
             stage,
             dialog_id,
             namespace,
@@ -701,6 +702,7 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
             detail,
         } => {
             let _ = shared.event_tx.send(BackendEvent::PreemptEvent {
+                counts,
                 device_id: shared.device_id.clone(),
                 stage,
                 dialog_id,

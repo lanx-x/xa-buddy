@@ -32,7 +32,7 @@ use xa_skill_protocol::{priority, BackendKind, EventInvokeRequest, VoiceInvokeRe
 use crate::api::{build_router, AppState};
 use crate::config::{Cli, ServerConfig};
 use crate::devices::SpeakerRegistry;
-use crate::events::SseEvent;
+use crate::events::{DeviceChange, SseEvent};
 use crate::log_hub::ServerLogHub;
 use crate::playback::PlaybackCoordinator;
 use crate::skills::SkillManager;
@@ -44,9 +44,9 @@ async fn main() -> Result<()> {
     let log_hub = ServerLogHub::new();
     let stdout_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let hub_filter = EnvFilter::new("info,xa_backend::cloud=debug,xa_server=debug");
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()));
+    let hub_filter = EnvFilter::try_from_env("XA_LOG_FILTER")
+        .unwrap_or_else(|_| EnvFilter::new("warn,xa_backend=debug,xa_server=debug"));
+    let fmt_layer = xa_log::LogLayer(|record: xa_log::Record| record.print());
     tracing_subscriber::registry()
         .with(tracing_subscriber::Layer::with_filter(
             fmt_layer,
@@ -148,11 +148,11 @@ async fn main() -> Result<()> {
     });
 
     info!(
-        server_id = %config.server_id,
+        event_name="server.started", server_id = %config.server_id,
         bind = %local_addr,
         data_dir = ?config.data_dir,
         skills_dir = ?config.skills_dir,
-        "xa-server microkernel started"
+        "服务已启动"
     );
 
     axum::serve(listener, app)
@@ -183,6 +183,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 };
                 if backend.mode() != source {
                     let _ = state.sse_tx.send(SseEvent::DeviceStatus {
+                        change: DeviceChange::Refresh,
                         device_id,
                         online: backend.is_online(),
                         playback_status: backend.playback_status(),
@@ -192,13 +193,14 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 if source == BackendKind::Agent {
                     state.speaker_runtime.remove(&device_id).await;
                 }
-                info!(%device_id, model = %info.model, "speaker connected");
+                info!(category="connection",event_name="speaker.connected",backend=source.as_str(),%device_id, model = %info.model, "音箱已连接");
                 let backend = state.devices.get_backend(&device_id);
                 let status = backend
                     .as_ref()
                     .map(|d| d.playback_status())
                     .unwrap_or(PlaybackStatus::Idle);
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
+                    change: DeviceChange::Connection,
                     device_id: device_id.clone(),
                     online: state
                         .devices
@@ -212,7 +214,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     tokio::spawn(async move {
                         if drv.mode() == BackendKind::Agent {
                             if let Err(err) = drv.activate().await {
-                                tracing::warn!(%device_id,%err,"agent activation failed");
+                                tracing::warn!(category="connection",backend="agent",event_name="agent.failed",%device_id,%err,"音箱助手激活失败");
                                 return;
                             }
                         }
@@ -244,10 +246,11 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 {
                     continue;
                 }
-                info!(%device_id, "speaker offline");
+                info!(category="connection",event_name="speaker.offline",backend="agent",%device_id, "音箱已离线");
                 state.speaker_runtime.remove(&device_id).await;
                 state.voice_engine.on_device_disconnected(&device_id);
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
+                    change: DeviceChange::Connection,
                     device_id,
                     online: false,
                     playback_status: PlaybackStatus::Idle,
@@ -266,9 +269,11 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     .focus(&device_id)
                     .accepts_event(&device_id, playback_id.as_deref())
                 {
+                    tracing::debug!(category="playback",event_name="playback.stale",%device_id,playback_id=playback_id.as_deref().unwrap_or_default(),"忽略不属于当前播放的事件");
                     continue;
                 }
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
+                    change: DeviceChange::Playback,
                     device_id: device_id.clone(),
                     online: state
                         .devices
@@ -324,6 +329,21 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                         match phase {
                             DialogPhase::Started => {
                                 if is_factory {
+                                    info!(category="conversation",event_name="factory.dialog.started",%device_id,%dialog_id,"原厂对话开始");
+                                    if playback.foreground_active(&device_id) {
+                                        info!(category="conversation",event_name="playback.interrupted",%device_id,%dialog_id,reason="factory_dialog","原厂对话打断当前前台播放");
+                                        if let Some(ref drv) = backend {
+                                            if let Err(err) = drv
+                                                .interrupt(
+                                                    Some(dialog_id.clone()),
+                                                    xa_agent_protocol::InterruptMode::Soft,
+                                                )
+                                                .await
+                                            {
+                                                warn!(category="conversation",event_name="dialog.interrupt_failed",%device_id,%dialog_id,error=%err,"打断前台播放失败");
+                                            }
+                                        }
+                                    }
                                     playback
                                         .begin_foreground_dialog(&device_id, dialog_id, true, None)
                                         .await;
@@ -331,6 +351,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                             }
                             DialogPhase::Finished => {
                                 if is_factory {
+                                    info!(category="conversation",event_name="factory.dialog.finished",%device_id,%dialog_id,estimated_tts_ms=estimated_tts_ms.unwrap_or(0),"原厂对话结束");
                                     let extra = estimated_tts_ms
                                         .filter(|&ms| ms > 0)
                                         .map(std::time::Duration::from_millis);
@@ -347,6 +368,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 device_id,
                 dialog_id,
             }) => {
+                info!(category="playback",event_name="factory.media.started",%device_id,%dialog_id,"原厂媒体播放开始");
                 let playback = state.speaker_runtime.focus(&device_id);
                 state
                     .speaker_runtime
@@ -372,13 +394,16 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     .turn(
                         crate::skills::is_global_quiet_command(&text),
                         Box::pin(async move {
-                            handle_voice_command(
-                                st,
-                                device_id,
-                                dialog_id,
-                                text,
-                                voiceprint_name,
-                                target_skill,
+                            xa_log::scope(
+                                Default::default(),
+                                handle_voice_command(
+                                    st,
+                                    device_id,
+                                    dialog_id,
+                                    text,
+                                    voiceprint_name,
+                                    target_skill,
+                                ),
                             )
                             .await;
                         }),
@@ -391,7 +416,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 active,
                 detail,
             }) => {
-                info!(
+                tracing::trace!(category="connection",event_name="input.status",backend="agent",
                     %device_id,
                     %requested,
                     %active,
@@ -416,7 +441,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 format,
                 s32_shift,
             }) => {
-                info!(
+                info!(category="conversation",
                     %device_id,
                     stream_id,
                     sample_rate,
@@ -446,10 +471,11 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 device_id,
                 stream_id,
             }) => {
-                info!(%device_id, stream_id, "speaker audio uplink stopped");
+                info!(category="conversation",%device_id, stream_id, "speaker audio uplink stopped");
                 state.voice_engine.on_uplink_stop(&device_id, stream_id);
             }
             Ok(BackendEvent::PreemptEvent {
+                counts,
                 device_id,
                 stage,
                 dialog_id,
@@ -457,15 +483,31 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 name,
                 detail,
             }) => {
-                info!(
-                    %device_id,
-                    %stage,
-                    %dialog_id,
-                    %namespace,
-                    %name,
-                    %detail,
-                    "speaker preempt event"
-                );
+                match stage.as_str() {
+                    "dialog_finish" => {
+                        if let Some(c) = counts {
+                            let total =
+                                u64::from(c.speech) + u64::from(c.display) + u64::from(c.other);
+                            tracing::debug!(category="conversation",event_name="preempt.summary",%device_id,%dialog_id,
+                                total, speech=c.speech, display=c.display, other=c.other,
+                                "小爱原厂对话结束，已拦截 {total} 条指令（语音 {}，展示 {}，其他 {}）", c.speech, c.display, c.other);
+                        }
+                        continue;
+                    }
+                    "fallback_mute" | "fallback_stop" => {
+                        tracing::debug!(category="conversation",event_name="preempt.fallback",%device_id,%dialog_id,%stage,%namespace,%name,"通过备用方式拦截小爱回复");
+                        continue;
+                    }
+                    "hook_ready" => {
+                        info!(category="connection",event_name="preempt.ready",%device_id,%name,"语音拦截已就绪")
+                    }
+                    "suppressed" => {
+                        info!(category="conversation",event_name="preempt.suppressed",%device_id,%dialog_id,"已接管小爱对话")
+                    }
+                    _ => {
+                        warn!(category="conversation",event_name="preempt.error",%device_id,%dialog_id,%stage,%namespace,%name,"语音拦截异常")
+                    }
+                }
                 let _ = state.sse_tx.send(SseEvent::PreemptEvent {
                     device_id,
                     stage,
@@ -483,6 +525,22 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
     }
 }
 
+// Dropping a pending turn is how the actor handles interruption or disconnect.
+struct TurnLog(Option<xa_log::Fields>);
+impl Drop for TurnLog {
+    fn drop(&mut self) {
+        if let Some(fields) = self.0.take() {
+            xa_log::with_fields(fields, || {
+                info!(
+                    category = "conversation",
+                    event_name = "dialog.cancelled",
+                    "本轮对话已中断"
+                )
+            });
+        }
+    }
+}
+
 async fn handle_voice_command(
     state: AppState,
     device_id: String,
@@ -495,14 +553,34 @@ async fn handle_voice_command(
     let playback = state.speaker_runtime.focus(&device_id);
     let sessions = speaker.conversation.clone();
     let started = Instant::now();
-    info!(%device_id, %dialog_id, %text, "routing voice command to skills");
+    xa_log::set("device_id", device_id.clone());
+    xa_log::set("dialog_id", dialog_id.clone());
+    let backend = state.devices.get_backend(&device_id);
+    if let Some(drv) = &backend {
+        xa_log::set("backend", drv.mode().as_str());
+    }
+    let active_session_skill = sessions.active_skill(&device_id);
+    let mut session_id = active_session_skill
+        .as_ref()
+        .and_then(|_| sessions.session_id())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    xa_log::set("session_id", session_id.clone());
+
+    let notify_received = |session_id: &str| {
+        let _ = state.sse_tx.send(SseEvent::VoiceReceived {
+            session_id: session_id.to_owned(),
+            device_id: device_id.clone(),
+            dialog_id: dialog_id.clone(),
+            text: text.clone(),
+        });
+    };
 
     // Global built-in quiet/stop interception: immediately silence active music/TTS/factory audio
     // and revoke media focus + any active multi-turn voice session cleanly.
     if crate::skills::is_global_quiet_command(&text) {
-        info!(%device_id, %dialog_id, %text, "handling global quiet/stop command in core");
-        let backend = state.devices.get_backend(&device_id);
-        sessions.clear(&device_id, backend.clone()).await;
+        notify_received(&session_id);
+        info!(category="conversation", event_name="dialog.stopped",%text,%voiceprint_name,"用户已停止播放");
+        sessions.end(&device_id, backend.clone(), "user_stop").await;
         if let Some(ref drv) = backend {
             let _ = drv.dialog_claimed(dialog_id.clone()).await;
         }
@@ -513,6 +591,8 @@ async fn handle_voice_command(
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let _ = state.sse_tx.send(SseEvent::VoiceActivity {
+            failed: false,
+            session_id,
             device_id,
             dialog_id,
             text,
@@ -525,15 +605,12 @@ async fn handle_voice_command(
         return;
     }
 
-    let backend = state.devices.get_backend(&device_id);
-
     // Resolve active multi-turn voice session (if any):
     // - If an explicit target_skill was provided (e.g. dedicated wake word), use it.
     // - Else if an active session exists on this device AND no other skill has a concrete
     //   trigger matching `text`, route directly to the session's skill with `in_session = true`.
     // - If another skill DOES have a concrete trigger match, exit the active session so the
     //   user can seamlessly switch tasks (e.g. "播放本地音乐..." while in a chat session).
-    let active_session_skill = sessions.active_skill(&device_id);
     let (effective_target_skill, in_session) = if target_skill.is_some() {
         (target_skill, false)
     } else if let Some(ref sess_skill) = active_session_skill {
@@ -542,13 +619,13 @@ async fn handle_voice_command(
             .has_specific_voice_match_excluding(&text, Some(sess_skill.as_str()))
             .await
         {
-            info!(
+            info!(category="conversation",
                 %device_id,
                 session_skill = %sess_skill,
                 %text,
                 "explicit trigger from another skill preempted active voice session"
             );
-            sessions.clear(&device_id, backend.clone()).await;
+            sessions.end(&device_id, backend.clone(), "preempted").await;
             (None, false)
         } else {
             (Some(sess_skill.clone()), true)
@@ -557,6 +634,13 @@ async fn handle_voice_command(
         (None, false)
     };
 
+    if !in_session && active_session_skill.is_some() {
+        session_id = uuid::Uuid::new_v4().to_string();
+        xa_log::set("session_id", session_id.clone());
+    }
+    notify_received(&session_id);
+    info!(category="conversation",event_name="dialog.started",in_session,%text,%voiceprint_name,"收到语音指令");
+    let mut turn = TurnLog(Some(xa_log::current()));
     // Notify speaker early when a concrete skill trigger or active session matches (each platform
     // decides internally whether any edge preemption is needed; server stays vendor-agnostic).
     let claimed_early = if effective_target_skill.is_some()
@@ -568,6 +652,17 @@ async fn handle_voice_command(
             tokio::spawn(async move {
                 let _ = drv_clone.dialog_claimed(dlg).await;
             });
+            // Interrupt any active foreground audio (proactive TTS, previous reply, factory
+            // response, or PCM stream) before this turn takes over.
+            if playback.foreground_active(&device_id) {
+                info!(category="conversation",event_name="playback.interrupted",%device_id,%dialog_id,reason="voice_claim","语音指令打断当前前台播放");
+                if let Err(err) = drv
+                    .interrupt(Some(dialog_id.clone()), state.config.voice_interrupt_mode)
+                    .await
+                {
+                    warn!(category="conversation",event_name="dialog.interrupt_failed",%device_id,%dialog_id,error=%err,"打断前台播放失败");
+                }
+            }
             // Suspend background media immediately so LLM thinking / skill execution never collides with music.
             playback
                 .begin_foreground_dialog(&device_id, dialog_id.clone(), false, Some(drv.clone()))
@@ -581,6 +676,8 @@ async fn handle_voice_command(
     };
 
     let req = VoiceInvokeRequest {
+        backend: backend.as_ref().map(|b| b.mode()),
+        session_id: session_id.clone(),
         device_id: device_id.clone(),
         dialog_id: dialog_id.clone(),
         text: text.clone(),
@@ -603,23 +700,24 @@ async fn handle_voice_command(
         session_timeout_secs,
         actions,
     } = response;
+    if let Some(skill) = &matched_skill {
+        xa_log::set("skill_id", skill.clone());
+        turn.0 = Some(xa_log::current());
+    }
+    let mut failed = false;
     let mixed = !actions.is_empty() && (reply.is_some() || reply_audio.is_some());
-    let (audio, _lease) = match reply_audio {
-        Some(clip) if handled && !mixed => match state.audio_proxy.register(clip) {
-            Ok((url, lease)) => (
-                Some(AudioAction::DialogAudio {
-                    url,
-                    dialog_id: dialog_id.clone(),
-                }),
-                lease,
-            ),
-            Err(err) => {
-                warn!(%device_id,%err,"invalid skill audio");
-                (None, None)
-            }
-        },
-        _ => (None, None),
-    };
+    let audio = reply_audio.filter(|_| handled && !mixed).and_then(|clip| {
+        if let Err(err) = audio_proxy::validate(&clip.url) {
+            failed = true;
+            warn!(category="audio",event_name="audio.invalid",%err,"音频地址无效");
+            return None;
+        }
+        Some(AudioAction::DialogAudio {
+            relay: (!clip.direct).then(|| state.audio_proxy.clone()),
+            url: clip.url,
+            dialog_id: dialog_id.clone(),
+        })
+    });
     let idle_timeout = Duration::from_secs(session_timeout_secs.unwrap_or(60).clamp(5, 300));
     // Keep capture active while playing, with a bounded fallback if the turn is abandoned.
     let timeout = idle_timeout + Duration::from_secs(330);
@@ -642,7 +740,13 @@ async fn handle_voice_command(
         }
     } else {
         if in_session || active_session_skill.is_some() {
-            sessions.clear(&device_id, backend.clone()).await;
+            sessions
+                .end(
+                    &device_id,
+                    backend.clone(),
+                    if handled { "final_reply" } else { "unhandled" },
+                )
+                .await;
         }
         None
     };
@@ -651,6 +755,15 @@ async fn handle_voice_command(
         if handled {
             if !claimed_early {
                 let _ = backend.dialog_claimed(dialog_id.clone()).await;
+                if playback.foreground_active(&device_id) {
+                    info!(category="conversation",event_name="playback.interrupted",%device_id,%dialog_id,reason="voice_claim","语音指令打断当前前台播放");
+                    if let Err(err) = backend
+                        .interrupt(Some(dialog_id.clone()), state.config.voice_interrupt_mode)
+                        .await
+                    {
+                        warn!(category="conversation",event_name="dialog.interrupt_failed",%device_id,%dialog_id,error=%err,"打断前台播放失败");
+                    }
+                }
                 playback
                     .begin_foreground_dialog(
                         &device_id,
@@ -675,7 +788,8 @@ async fn handle_voice_command(
             if !actions.is_empty() {
                 if mixed {
                     reply_ok = false;
-                    warn!(%device_id,"actions cannot be combined with reply or reply_audio");
+                    failed = true;
+                    warn!(category="conversation",event_name="dialog.error",%device_id,"技能同时返回动作和直接回复");
                 } else {
                     let transcript = actions
                         .iter()
@@ -698,7 +812,8 @@ async fn handle_voice_command(
                         .await;
                     reply_ok = result.is_ok() && has_output;
                     if let Err(err) = result {
-                        warn!(%device_id,%err,"voice action sequence failed");
+                        failed = true;
+                        warn!(category="conversation",event_name="dialog.error",%device_id,%err,"技能动作执行失败");
                     } else if !transcript.is_empty() {
                         reply = Some(transcript);
                     }
@@ -715,28 +830,34 @@ async fn handle_voice_command(
                     )
                     .await
                 {
-                    warn!(%device_id, error = %err, "failed to deliver skill reply");
+                    failed = true;
+                    warn!(category="conversation",event_name="dialog.error",%device_id, error = %err, "技能回复未能播完");
                     reply_ok = false;
                 }
             }
-            drop(_lease);
             if !reply_ok
                 && session_gen.is_some_and(|g| sessions.is_generation_current(&device_id, g))
             {
-                sessions.clear(&device_id, Some(backend.clone())).await;
+                sessions
+                    .end(&device_id, Some(backend.clone()), "delivery_failed")
+                    .await;
             }
             if let (true, Some(generation)) = (reply_ok, session_gen) {
                 sessions.finish_audio_reply(&device_id, generation, idle_timeout, backend.clone());
             }
             let _ = backend.dialog_finished(dialog_id.clone(), true).await;
-            let should_reopen_mic = reply_ok
-                && continue_session
-                && backend
-                    .device_info()
-                    .is_some_and(|i| i.speaker_caps.reopen_mic && i.mic_muted != Some(true))
-                && session_gen
-                    .map(|g| sessions.is_generation_current(&device_id, g))
-                    .unwrap_or(false);
+            let mic_skip_reason = match backend.device_info() {
+                None => Some("未获取到音箱信息"),
+                Some(info) if !info.speaker_caps.reopen_mic => Some("音箱不支持自动开麦"),
+                Some(info) if info.mic_muted == Some(true) => Some("麦克风已静音"),
+                _ if !session_gen
+                    .is_some_and(|g| sessions.is_generation_current(&device_id, g)) =>
+                {
+                    Some("会话已失效")
+                }
+                _ => None,
+            };
+            let should_reopen_mic = reply_ok && continue_session && mic_skip_reason.is_none();
             if should_reopen_mic {
                 // Hold media for the actual follow-up deadline.
                 playback.end_foreground_dialog_with_delay(
@@ -753,16 +874,45 @@ async fn handle_voice_command(
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     if sessions.is_generation_current(&dev_for_mic, expected_gen) {
                         if let Err(err) = drv_mic.reopen_mic().await {
-                            warn!(device_id = %dev_for_mic, error = %err, "failed to reopen mic for multi-turn follow-up");
+                            failed = true;
+                            warn!(category="conversation",event_name="dialog.error",device_id = %dev_for_mic, error = %err, "重新开麦失败");
+                        } else {
+                            info!(
+                                category = "conversation",
+                                event_name = "mic.opened",
+                                "已重新开麦"
+                            );
+                            let _ = state.sse_tx.send(SseEvent::MicOpened {
+                                session_id: session_id.clone(),
+                                device_id: device_id.clone(),
+                                dialog_id: dialog_id.clone(),
+                            });
                         }
                     }
                 }
             } else {
+                if continue_session && reply_ok {
+                    info!(
+                        category = "conversation",
+                        event_name = "mic.skipped",
+                        "未自动开麦，{}",
+                        mic_skip_reason.unwrap_or_default()
+                    );
+                }
                 playback.end_foreground_dialog(&device_id, &dialog_id, Some(backend.clone()));
             }
         } else {
             let _ = backend.dialog_finished(dialog_id.clone(), false).await;
             if backend.mode() == BackendKind::Cloud {
+                if playback.foreground_active(&device_id) {
+                    info!(category="conversation",event_name="playback.interrupted",%device_id,%dialog_id,reason="factory_dialog","原厂对话打断当前前台播放");
+                    if let Err(err) = backend
+                        .interrupt(Some(dialog_id.clone()), state.config.voice_interrupt_mode)
+                        .await
+                    {
+                        warn!(category="conversation",event_name="dialog.interrupt_failed",%device_id,%dialog_id,error=%err,"打断前台播放失败");
+                    }
+                }
                 playback
                     .begin_cloud_factory_dialog(
                         &device_id,
@@ -786,7 +936,19 @@ async fn handle_voice_command(
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    turn.0 = None;
+    info!(
+        category = "conversation",
+        event_name = "dialog.finished",
+        elapsed_ms,
+        handled,
+        failed,
+        continue_session = continue_session && sessions.active_skill(&device_id).is_some(),
+        "本轮处理结束"
+    );
     let _ = state.sse_tx.send(SseEvent::VoiceActivity {
+        failed,
+        session_id,
         device_id,
         dialog_id,
         text,

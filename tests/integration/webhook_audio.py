@@ -138,6 +138,15 @@ async def exercise(base, source):
         await wait_until(lambda: len(agent.speaks) == 2)
         assert "协议" in agent.speaks[-1]
         assert not any(kind == "playback_ctrl" for kind, _ in agent.commands)
+        _, raw = await asyncio.to_thread(fetch, base + "/api/v1/logs?dialog_id=batch&skill_id=webhook")
+        entries = json.loads(raw)["logs"]
+        assert any(e["target"] == "xa_skill_webhook" and e.get("stream") == "stdout"
+                   and e.get("backend") == "agent" for e in entries)
+        assert len({e["session_id"] for e in entries}) == 1
+        clips = [e["playback_id"] for e in entries if e["event"] == "playback.finished"]
+        assert len(set(clips)) == 2
+        _, raw = await asyncio.to_thread(fetch, base + "/api/v1/logs?tail=2000")
+        assert b"Bearer fixture" not in raw and b"/audio/reply/" not in raw
         print("ordered batch, stale event and invalid batch passed")
         for name, action in (("pause", "pause"), ("resume", "play"), ("stop", "pause")):
             agent.commands.clear()

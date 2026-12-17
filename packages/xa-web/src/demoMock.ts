@@ -54,7 +54,19 @@ class DemoEventSource extends EventTarget {
     setTimeout(() => {
       const ev = new Event('open')
       this.onopen?.call(this as unknown as EventSource, ev)
+      if (this.readyState === this.CLOSED) return
       this.dispatchEvent(ev)
+      const device_id = 'lx06-demo001'
+      const turn = { device_id, session_id: 'demo-chat', dialog_id: 'demo-turn-1', text: '这瓜保熟吗' }
+      const emit = (event_type: string, data: object) =>
+        this.dispatchEvent(new MessageEvent(event_type, { data: JSON.stringify({ event_type, ...data }) }))
+      emit('voice_received', turn)
+      for (const playback_status of ['playing', 'idle']) {
+        emit('device_status', { device_id, change: 'playback', online: true, playback_status })
+      }
+      emit('mic_opened', { device_id, session_id: turn.session_id, dialog_id: turn.dialog_id })
+      emit('voice_activity', { ...turn, matched_skill: 'webhook', failed: false, handled: true,
+        elapsed_ms: 4001, reply: null, voiceprint_name: '' })
     }, 50)
   }
 
@@ -352,109 +364,57 @@ export function installDemoMock() {
     available_oww_models: ['alexa', 'hey_jarvis'],
   }
 
-  let nextLogId = 20
-  const serverLogs: ServerLogEntry[] = [
-    {
-      id: 1,
-      ts_ms: now - 300_000,
-      level: 'INFO',
-      target: 'xa_server',
-      category: 'system',
-      message: 'xa-server microkernel started (Demo 演示模式，所有操作仅在浏览器本地模拟)',
-    },
-    {
-      id: 2,
-      ts_ms: now - 285_000,
-      level: 'INFO',
-      target: 'xa_backend::enhanced',
-      category: 'device',
-      message: '音箱助手已连接 · lx06-demo001',
-    },
-    {
-      id: 3,
-      ts_ms: now - 270_000,
-      level: 'INFO',
-      target: 'xa_backend::cloud',
-      category: 'cloud',
-      message: 'xiaomi cloud conversation poller started device_id=l05b-demo002 hardware=L05B interval_ms=1800',
-    },
-    {
-      id: 4,
-      ts_ms: now - 240_000,
-      level: 'INFO',
-      target: 'xa_skill_schedule',
-      category: 'skill',
-      message: 'refreshed ICS subscriptions url=webcal://calendar.example.local/family.ics events=5',
-    },
-    {
-      id: 5,
-      ts_ms: now - 210_000,
-      level: 'INFO',
-      target: 'xa_server::voice',
-      category: 'voice',
-      message: 'matched voice trigger skill=schedule device_id=lx06-demo001 text="今天有什么日程"',
-    },
-    {
-      id: 6,
-      ts_ms: now - 208_000,
-      level: 'INFO',
-      target: 'xa_server::arbiter',
-      category: 'playback',
-      message: 'speak completed device_id=lx06-demo001 skill=schedule chars=46',
-    },
-    {
-      id: 7,
-      ts_ms: now - 150_000,
-      level: 'INFO',
-      target: 'xa_server::voice',
-      category: 'voice',
-      message: 'matched voice trigger skill=webhook device_id=lx06-demo001 text="打开书房灯"',
-    },
-    {
-      id: 8,
-      ts_ms: now - 149_000,
-      level: 'INFO',
-      target: 'xa_skill_webhook',
-      category: 'skill',
-      message: 'webhook executed rule="打开书房灯" url=http://homeassistant.local:8123/api/webhook/study_light_on status=200',
-    },
-    {
-      id: 9,
-      ts_ms: now - 90_000,
-      level: 'INFO',
-      target: 'xa_server::voice',
-      category: 'voice',
-      message: 'matched voice trigger skill=music device_id=lx06-demo001 text="本地播放港乐经典"',
-    },
-    {
-      id: 10,
-      ts_ms: now - 88_000,
-      level: 'INFO',
-      target: 'xa_skill_music',
-      category: 'playback',
-      message: 'started music track playback device_id=lx06-demo001 title=相思风雨中 artist=张学友&汤宝如 duration_sec=252',
-    },
-    {
-      id: 11,
-      ts_ms: now - 30_000,
-      level: 'INFO',
-      target: 'xa_backend::cloud',
-      category: 'cloud',
-      message: 'xiaomi cloud poller heartbeat device_id=l05b-demo002 status=ok',
-    },
-  ]
-
-  const pushLog = (category: string, target: string, message: string, level = 'INFO') => {
-    serverLogs.push({
-      id: nextLogId++,
-      ts_ms: Date.now(),
-      level,
-      target,
-      category,
-      message,
-    })
-    if (serverLogs.length > 200) serverLogs.shift()
+  let nextLogId = 1
+  const serverLogs: ServerLogEntry[] = []
+  const pushLog = (category: string, target: string, message: string, level = 'INFO', data: Partial<ServerLogEntry> = {}) => {
+    serverLogs.push({ id: nextLogId++, ts_ms: Date.now(), level, target, category,
+      event: 'log', fields: {}, message, ...data })
+    if (serverLogs.length > 2000) serverLogs.shift()
   }
+  pushLog('system', 'xa_server', '演示服务已启动', 'INFO', { ts_ms: now - 300000 })
+  pushLog('connection', 'xa_backend::cloud', '音箱已连接', 'INFO', {
+    event: 'speaker.connected', device_id: 'l05b-demo002', backend: 'cloud', ts_ms: now - 240000,
+  })
+  for (const skill of skills.filter(s=>s.enabled)) pushLog('skill','xa_server::skills','技能已启动','INFO',{
+    event:'skill.lifecycle',skill_id:skill.id,stream:'system',ts_ms:now-200000,
+  })
+  const mediaTurn = { device_id:'lx06-demo001',backend:'agent',session_id:'demo-music',dialog_id:'demo-music-1' }
+  const mediaTrack = { ...mediaTurn,skill_id:'music',playback_id:'demo-track',media_session_id:'demo-queue' }
+  pushLog('conversation','xa_server','收到语音指令','INFO',{
+    ...mediaTurn,event:'dialog.started',ts_ms:now-120000,fields:{text:'本地播放音乐'},
+  })
+  pushLog('playback','xa_server::playback','请求播放媒体','INFO',{
+    ...mediaTrack,event:'media.requested',ts_ms:now-119900,fields:{title:'夏夜微风',duration_sec:218,url:'https://example.local/song.mp3'},
+  })
+  pushLog('playback','xa_server::playback','音箱已接受播放请求','INFO',{
+    ...mediaTrack,event:'media.ack',ts_ms:now-119800,
+  })
+  pushLog('skill','xa_server::skills','技能已处理，无文字或音频回复','INFO',{
+    ...mediaTurn,skill_id:'music',event:'skill.responded',ts_ms:now-119710,elapsed_ms:290,fields:{handled:true,response:{handled:true,reply:null}},
+  })
+  pushLog('conversation','xa_server','本轮处理结束','INFO',{
+    ...mediaTurn,event:'dialog.finished',ts_ms:now-119700,fields:{handled:true},
+  })
+  pushLog('playback','xa_server::playback','启动阶段收到播放结束信号，暂不切歌','WARN',{
+    ...mediaTrack,event:'media.early_finish',ts_ms:now-118800,elapsed_ms:1100,fields:{reported_playing:false},
+  })
+  const demoTurn = (turn: number, offset: number, category: string, event: string, message: string, fields = {}) =>
+    pushLog(category,'xa_server',message,'INFO',{
+      event, ts_ms:now-90000+offset,session_id:'demo-chat',dialog_id:'demo-turn-'+turn,
+      device_id:'lx06-demo001',backend:'agent',skill_id:'webhook',fields,
+      playback_id: ['audio','playback'].includes(category) ? 'demo-clip-'+turn : undefined,
+    })
+  demoTurn(1,0,'conversation','dialog.started','收到语音指令',{text:'这瓜保熟吗'})
+  demoTurn(1,25,'skill','skill.responded','技能返回了音频回复',{handled:true,audio:true,response:{handled:true,reply_audio:{url:'https://example.local/part1.mp3'}}})
+  demoTurn(1,32,'audio','audio.registered','已创建音频中转地址')
+  demoTurn(1,3800,'playback','playback.finished','回复音频播放完成')
+  demoTurn(1,4000,'conversation','mic.opened','已重新开麦')
+  demoTurn(1,4001,'conversation','dialog.finished','本轮处理结束',{continue_session:true,handled:true})
+  demoTurn(2,7000,'conversation','dialog.started','收到语音指令',{text:'我问你这瓜保熟吗'})
+  demoTurn(2,7050,'skill','skill.responded','技能返回了音频回复',{handled:true,audio:true,response:{handled:true,reply_audio:{url:'https://example.local/part2.mp3'}}})
+  demoTurn(2,9500,'playback','playback.finished','回复音频播放完成')
+  demoTurn(2,9510,'conversation','dialog.finished','本轮处理结束',{handled:true})
+  pushLog('connection','xa_backend::cloud','连接中断，正在重试','WARN',{device_id:'l05b-demo002',backend:'cloud',ts_ms:now-30000})
 
   // ---- Skill-specific demo states ----
   const musicServers = [
@@ -931,7 +891,7 @@ export function installDemoMock() {
       if (method === 'PUT') {
         const body = await readJsonBody(init)
         dnd = { ...dnd, ...(body as unknown as DndPolicy) }
-        pushLog('system', 'xa_server::arbiter', 'updated global DND policy (Demo)')
+        pushLog('system', 'xa_server::speaker', 'updated global DND policy (Demo)')
       }
       return jsonResp(dnd)
     }
@@ -968,8 +928,7 @@ export function installDemoMock() {
       return jsonResp(httpApiCfg)
     }
     if (path === '/api/v1/push' && method === 'POST') {
-      const body = await readJsonBody(init)
-      pushLog('playback', 'xa_server::api', `demo push speak text=${String(body.text ?? '')}`)
+      pushLog('playback', 'xa_server::api', '请求文字播报')
       return jsonResp({ accepted: true, skipped_reason: null })
     }
     if (path === '/api/v1/logs') {
@@ -977,14 +936,16 @@ export function installDemoMock() {
         serverLogs.length = 0
         return jsonResp({ ok: true })
       }
-      const cat = parsed.searchParams.get('category') || ''
-      const q = (parsed.searchParams.get('q') || '').toLowerCase()
-      const filtered = serverLogs.filter(
-        (l) =>
-          (!cat || l.category === cat) &&
-          (!q || l.message.toLowerCase().includes(q) || l.target.toLowerCase().includes(q)),
-      )
-      return jsonResp({ logs: filtered })
+      const params = parsed.searchParams
+      const q = (params.get('q') || '').toLowerCase()
+      const levels = ['TRACE','DEBUG','INFO','WARN','ERROR']
+      const keys = ['category','event','device_id','backend','skill_id','session_id','dialog_id','playback_id','media_session_id'] as const
+      const filtered = serverLogs.filter(l =>
+        keys.every(k => !params.get(k) || l[k] === params.get(k)) &&
+        (params.get('conversations') !== 'true' || (l.session_id && l.dialog_id)) &&
+        levels.indexOf(l.level) >= levels.indexOf(params.get('level') || '') &&
+        (!q || JSON.stringify(l).toLowerCase().includes(q)))
+      return jsonResp({ logs: filtered.slice(-Math.min(2000,Math.max(1,Number(params.get('tail') || 300)))) })
     }
     if (path === '/api/v1/skill-sources/catalog' && method === 'GET') {
       return jsonResp({
@@ -1085,7 +1046,7 @@ export function installDemoMock() {
       if (!dev) return jsonResp({ error: 'device not found' }, 404)
       if (body.action === 'volume' && typeof body.value === 'number') {
         dev.volume = Math.max(0, Math.min(100, Math.round(body.value)))
-        pushLog('playback', 'xa_driver', `set speaker volume device_id=${id} volume=${dev.volume}`)
+        pushLog('playback', 'xa_server::api', `set speaker volume device_id=${id} volume=${dev.volume}`)
       } else if (body.action === 'play') {
         dev.playback_status = 'playing'
       } else if (body.action === 'pause') {
@@ -1096,8 +1057,7 @@ export function installDemoMock() {
     const devTtsMatch = path.match(/^\/api\/v1\/devices\/([^/]+)\/test-tts$/)
     if (devTtsMatch && method === 'POST') {
       const id = decodeURIComponent(devTtsMatch[1])
-      const body = await readJsonBody(init)
-      pushLog('playback', 'xa_server::api', `test TTS device_id=${id} text="${String(body.text ?? '')}"`)
+      pushLog('playback','xa_server::api','测试播报','INFO',{device_id:id})
       return jsonResp({ accepted: true })
     }
     const devModeMatch = path.match(/^\/api\/v1\/devices\/([^/]+)\/mode$/)
@@ -1178,16 +1138,11 @@ export function installDemoMock() {
         return jsonResp({ ok: true, skill })
       }
       if (op === 'logs') {
-        if (method === 'DELETE') return jsonResp({ ok: true })
-        return jsonResp({
-          logs: [
-            {
-              ts_ms: Date.now() - 60_000,
-              stream: 'stdout',
-              line: `INFO xa_skill_${sid}: skill subprocess started (Demo 模式模拟日志)`,
-            },
-          ],
-        })
+        if (method === 'DELETE') {
+          for (let i=serverLogs.length-1; i>=0; i--) if (serverLogs[i].skill_id === sid) serverLogs.splice(i,1)
+          return jsonResp({ok:true})
+        }
+        return jsonResp({skill_id:sid,logs:serverLogs.filter(e=>e.skill_id===sid).slice(-Number(parsed.searchParams.get('tail') || 200))})
       }
       if (op === 'triggers') {
         if (method === 'PUT') {

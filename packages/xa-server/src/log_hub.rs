@@ -1,196 +1,103 @@
-use std::collections::VecDeque;
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use serde::Deserialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, RwLock},
+};
+use xa_log::{LogLayer, Record};
+const LIMIT: usize = 2000;
 
-use serde::Serialize;
-use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::layer::Context;
-use tracing_subscriber::Layer;
-
-const MAX_SERVER_LOG_ENTRIES: usize = 2000;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ServerLogEntry {
-    pub id: u64,
-    pub ts_ms: u64,
-    pub level: String,
-    pub target: String,
-    /// `"cloud"` | `"skill"` | `"playback"` | `"voice"` | `"device"` | `"system"`
-    pub category: String,
-    pub message: String,
+#[derive(Debug, Deserialize, Default)]
+pub struct LogQuery {
+    pub tail: Option<usize>,
+    pub category: Option<String>,
+    pub level: Option<String>,
+    pub q: Option<String>,
+    pub device_id: Option<String>,
+    pub backend: Option<String>,
+    pub skill_id: Option<String>,
+    pub session_id: Option<String>,
+    pub dialog_id: Option<String>,
+    pub playback_id: Option<String>,
+    pub media_session_id: Option<String>,
+    pub event: Option<String>,
+    #[serde(default)]
+    pub conversations: bool,
 }
-
-#[derive(Clone)]
-pub struct ServerLogHub {
-    inner: Arc<RwLock<VecDeque<ServerLogEntry>>>,
-    next_id: Arc<AtomicU64>,
+#[derive(Default)]
+struct Buffer {
+    next: u64,
+    entries: VecDeque<Record>,
 }
-
+#[derive(Default, Clone)]
+pub struct ServerLogHub(Arc<RwLock<Buffer>>);
 impl ServerLogHub {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(VecDeque::with_capacity(256))),
-            next_id: Arc::new(AtomicU64::new(1)),
-        }
+        Self::default()
     }
-
-    pub fn layer(&self) -> ServerLogLayer {
-        ServerLogLayer { hub: self.clone() }
+    pub fn layer(&self) -> LogLayer<impl Fn(Record) + Send + Sync + 'static> {
+        let hub = self.clone();
+        LogLayer(move |mut record: Record| {
+            let mut guard = hub.0.write().unwrap_or_else(|e| e.into_inner());
+            guard.next += 1;
+            record.id = guard.next;
+            if guard.entries.len() >= LIMIT {
+                guard.entries.pop_front();
+            }
+            guard.entries.push_back(record);
+        })
     }
-
-    pub fn push(&self, level: &Level, target: &str, message: String) {
-        let category = classify_category(target, &message).to_string();
-        let entry = ServerLogEntry {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            ts_ms: xa_agent_protocol::now_ms(),
-            level: level.as_str().to_string(),
-            target: target.to_string(),
-            category,
-            message,
-        };
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.push_back(entry);
-        while guard.len() > MAX_SERVER_LOG_ENTRIES {
-            guard.pop_front();
-        }
-    }
-
-    pub fn query(
-        &self,
-        tail: usize,
-        category: Option<&str>,
-        min_level: Option<&str>,
-        keyword: Option<&str>,
-    ) -> Vec<ServerLogEntry> {
-        let limit = tail.clamp(1, MAX_SERVER_LOG_ENTRIES);
-        let cat = category
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
-        let min_rank = min_level.and_then(level_rank).unwrap_or(0);
-        let kw = keyword
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut matched: Vec<ServerLogEntry> = guard
+    pub fn query(&self, q: &LogQuery) -> Vec<Record> {
+        let limit = q.tail.unwrap_or(300).clamp(1, LIMIT);
+        let level = q.level.as_deref().and_then(level_rank).unwrap_or(0);
+        let keyword = q.q.as_deref().unwrap_or("").trim().to_lowercase();
+        let filters = [
+            ("device_id", &q.device_id),
+            ("skill_id", &q.skill_id),
+            ("backend", &q.backend),
+            ("session_id", &q.session_id),
+            ("dialog_id", &q.dialog_id),
+            ("playback_id", &q.playback_id),
+            ("media_session_id", &q.media_session_id),
+        ];
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<_> = guard
+            .entries
             .iter()
+            .rev()
             .filter(|e| {
-                if let Some(c) = cat {
-                    if e.category != c {
-                        return false;
-                    }
-                }
-                if level_rank(&e.level).unwrap_or(0) < min_rank {
-                    return false;
-                }
-                if let Some(ref k) = kw {
-                    if !e.message.to_ascii_lowercase().contains(k)
-                        && !e.target.to_ascii_lowercase().contains(k)
-                        && !e.category.contains(k)
-                    {
-                        return false;
-                    }
-                }
-                true
+                level_rank(&e.level).unwrap_or(0) >= level
+                    && q.category
+                        .as_ref()
+                        .is_none_or(|c| c == "all" || c == &e.category)
+                    && q.event.as_ref().is_none_or(|v| v == &e.event)
+                    && (!q.conversations
+                        || (e.ids.contains_key("session_id") && e.ids.contains_key("dialog_id")))
+                    && filters.iter().all(|(k, v)| {
+                        v.as_deref()
+                            .is_none_or(|s| e.ids.get(*k).and_then(|v| v.as_str()) == Some(s))
+                    })
+                    && (keyword.is_empty()
+                        || serde_json::to_string(e)
+                            .unwrap_or_default()
+                            .to_lowercase()
+                            .contains(&keyword))
             })
+            .take(limit)
             .cloned()
             .collect();
-        if matched.len() > limit {
-            matched = matched.split_off(matched.len() - limit);
-        }
-        matched
+        entries.reverse();
+        entries
     }
-
-    pub fn clear(&self) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-    }
-}
-
-pub struct ServerLogLayer {
-    hub: ServerLogHub,
-}
-
-impl<S: Subscriber> Layer<S> for ServerLogLayer {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let meta = event.metadata();
-        let target = meta.target();
-        if !(target.starts_with("xa_server") || target.starts_with("xa_backend")) {
-            return;
-        }
-        let mut visitor = FieldFormatter::default();
-        event.record(&mut visitor);
-        let msg = visitor.finish();
-        if msg.trim().is_empty() {
-            return;
-        }
-        self.hub.push(meta.level(), target, msg);
+    pub fn clear(&self, skill: Option<&str>) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .retain(|e| {
+                skill.is_some_and(|s| e.ids.get("skill_id").and_then(|v| v.as_str()) != Some(s))
+            });
     }
 }
-
-#[derive(Default)]
-struct FieldFormatter {
-    message: Option<String>,
-    fields: String,
-}
-
-impl FieldFormatter {
-    fn finish(self) -> String {
-        match (self.message, self.fields.is_empty()) {
-            (Some(m), true) => m,
-            (Some(m), false) => format!("{m} {}", self.fields),
-            (None, _) => self.fields,
-        }
-    }
-}
-
-impl Visit for FieldFormatter {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            if !self.fields.is_empty() {
-                self.fields.push(' ');
-            }
-            let _ = write!(&mut self.fields, "{}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        } else {
-            if !self.fields.is_empty() {
-                self.fields.push(' ');
-            }
-            let _ = write!(&mut self.fields, "{}={value}", field.name());
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        if !self.fields.is_empty() {
-            self.fields.push(' ');
-        }
-        let _ = write!(&mut self.fields, "{}={value}", field.name());
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        if !self.fields.is_empty() {
-            self.fields.push(' ');
-        }
-        let _ = write!(&mut self.fields, "{}={value}", field.name());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        if !self.fields.is_empty() {
-            self.fields.push(' ');
-        }
-        let _ = write!(&mut self.fields, "{}={value}", field.name());
-    }
-}
-
 fn level_rank(level: &str) -> Option<u8> {
     match level.trim().to_ascii_uppercase().as_str() {
         "TRACE" => Some(1),
@@ -202,29 +109,58 @@ fn level_rank(level: &str) -> Option<u8> {
     }
 }
 
-fn classify_category(target: &str, message: &str) -> &'static str {
-    let m = message.to_ascii_lowercase();
-    if target.contains("cloud") || m.contains("xiaomi cloud") || m.contains("mina") {
-        return "cloud";
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn category_is_independent_of_words_and_level_is_ordered() {
+        let hub = ServerLogHub::new();
+        let sub = tracing_subscriber::registry().with(hub.layer());
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(target:"xa_server::devices",device_id="room",backend="agent","speaker connected");
+            tracing::warn!(target:"xa_server::speaker::conversation",skill_id="echo","play_url");
+            tracing::debug!(target:"xa_server::playback","no keywords");
+            tracing::info!(target:"xa_backend::cloud",category="playback",event_name="tts.ack","speech");
+        });
+        let entries = hub.query(&LogQuery::default());
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.category.as_str())
+                .collect::<Vec<_>>(),
+            ["connection", "conversation", "playback", "playback"]
+        );
+        let result = hub.query(&LogQuery {
+            level: Some("INFO".into()),
+            backend: Some("cloud".into()),
+            category: Some("playback".into()),
+            ..Default::default()
+        });
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].event, "tts.ack");
+        hub.clear(Some("echo"));
+        assert_eq!(hub.query(&LogQuery::default()).len(), 3);
+        hub.clear(None);
+        assert!(hub.query(&LogQuery::default()).is_empty());
     }
-    if target.contains("::speaker")
-        || m.contains("play_url")
-        || m.contains("speak")
-        || m.contains("playback")
-    {
-        return "playback";
+
+    #[test]
+    fn ring_retains_latest_entries_in_id_order() {
+        let hub = ServerLogHub::new();
+        let sub = tracing_subscriber::registry().with(hub.layer());
+        tracing::subscriber::with_default(sub, || {
+            for n in 0..=LIMIT {
+                tracing::info!(n, "entry");
+            }
+        });
+        let rows = hub.query(&LogQuery {
+            tail: Some(LIMIT + 1),
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), LIMIT);
+        assert_eq!(rows[0].id, 2);
+        assert_eq!(rows.last().unwrap().id, LIMIT as u64 + 1);
     }
-    if target.contains("skills") {
-        return "skill";
-    }
-    if target.contains("voice") || m.contains("voice command") || m.contains("wake") {
-        return "voice";
-    }
-    if target.contains("xa_backend::agent")
-        || target.contains("agent_dist")
-        || target.contains("devices")
-    {
-        return "device";
-    }
-    "system"
 }

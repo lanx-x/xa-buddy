@@ -12,8 +12,12 @@ use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::net::TcpListener;
+/// Use `xa_skill_sdk::tracing::info!(event_name = "my_skill.ready", "Ready")`.
+pub use tracing;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+/// Propagate the current invocation's log fields into a separately spawned task.
+pub use xa_log::inherit as with_log_context;
 pub use xa_skill_protocol::*;
 
 /// Environment configuration injected by `xa-server` into every Skill subprocess.
@@ -124,12 +128,7 @@ impl CoreClient {
         req: &CorePlayUrlRequest,
     ) -> Result<ArbiterOutcome> {
         let url = format!("{}/speaker/{}/play_url", self.base_url, device_id);
-        let safe_url = if req.direct {
-            redact_sdk_url(&req.url)
-        } else {
-            "[relay]".into()
-        };
-        info!(%device_id, priority = ?req.priority, force = req.force, url = %safe_url, "core.play_url request");
+        info!(%device_id, priority = ?req.priority, force = req.force, direct = req.direct, "core.play_url request");
         let resp = self
             .http
             .post(&url)
@@ -151,14 +150,12 @@ impl CoreClient {
 
     pub async fn media_play(&self, req: &CoreMediaPlayRequest) -> Result<CoreMediaPlayOutcome> {
         let url = format!("{}/media/play", self.base_url);
-        let safe_url = redact_sdk_url(&req.url);
         info!(
             device_id = %req.device_id,
-            session_id = ?req.session_id,
+            media_session_id = %req.session_id.as_deref().unwrap_or_default(),
             duration_sec = ?req.duration_sec,
             seek_ms = ?req.seek_ms,
             resumable = req.resumable,
-            url = %safe_url,
             "core.media_play request"
         );
         let resp = self
@@ -180,7 +177,7 @@ impl CoreClient {
         info!(
             device_id = %req.device_id,
             accepted = outcome.accepted,
-            session_id = ?outcome.session_id,
+            media_session_id = %outcome.session_id.as_deref().unwrap_or_default(),
             skipped = ?outcome.skipped_reason,
             "core.media_play completed"
         );
@@ -189,7 +186,7 @@ impl CoreClient {
 
     pub async fn media_stop(&self, req: &CoreMediaStopRequest) -> Result<()> {
         let url = format!("{}/media/stop", self.base_url);
-        info!(device_id = %req.device_id, session_id = ?req.session_id, "core.media_stop request");
+        info!(device_id = %req.device_id, media_session_id = %req.session_id.as_deref().unwrap_or_default(), "core.media_stop request");
         let resp = self
             .http
             .post(&url)
@@ -381,11 +378,10 @@ pub struct SkillRuntime;
 
 impl SkillRuntime {
     pub fn init_tracing() {
-        let _ = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_env_filter(
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-            )
+        use tracing_subscriber::prelude::*;
+        let _ = tracing_subscriber::registry()
+            .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+            .with(xa_log::LogLayer(|record: xa_log::Record| record.print()))
             .try_init();
     }
 
@@ -494,27 +490,37 @@ async fn handle_voice<H: SkillHandler>(
     let started = std::time::Instant::now();
     let device_id = req.device_id.clone();
     let dialog_id = req.dialog_id.clone();
-    let text = req.text.clone();
-    info!(%device_id, %dialog_id, text = %text, "on_voice received");
-    match state.handler.on_voice(&state.ctx, req).await {
-        Ok(resp) => {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let reply_preview = resp
-                .reply
-                .as_deref()
-                .map(|s| s.chars().take(80).collect::<String>());
-            info!(%device_id, handled = resp.handled, reply = ?reply_preview, elapsed_ms, "on_voice finished");
-            (StatusCode::OK, Json(resp)).into_response()
-        }
-        Err(err) => {
-            warn!(skill = %state.ctx.env.skill_id, %device_id, error = %err, "on_voice failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": err.to_string()})),
-            )
-                .into_response()
-        }
+    let mut ids = xa_log::Fields::new();
+    if let Some(backend) = &req.backend {
+        ids.insert("backend".into(), backend.as_str().into());
     }
+    ids.insert("session_id".into(), req.session_id.clone().into());
+    ids.insert("device_id".into(), device_id.clone().into());
+    ids.insert("dialog_id".into(), dialog_id.into());
+    xa_log::scope(ids, async move {
+        tracing::debug!(event_name = "skill.voice.received", "收到语音请求");
+        match state.handler.on_voice(&state.ctx, req).await {
+            Ok(resp) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                tracing::debug!(
+                    event_name = "skill.voice.returned",
+                    handled = resp.handled,
+                    elapsed_ms,
+                    "语音请求处理结束"
+                );
+                (StatusCode::OK, Json(resp)).into_response()
+            }
+            Err(err) => {
+                warn!(skill = %state.ctx.env.skill_id, %device_id, error = %err, "on_voice failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+                    .into_response()
+            }
+        }
+    })
+    .await
 }
 
 async fn handle_event<H: SkillHandler>(
@@ -529,7 +535,7 @@ async fn handle_event<H: SkillHandler>(
         )
             .into_response();
     }
-    info!(device_id = %req.device_id, event = ?req.event, status = ?req.status, "on_event received");
+    tracing::debug!(device_id = %req.device_id, event = ?req.event, status = ?req.status, "on_event received");
     match state.handler.on_event(&state.ctx, req).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(err) => {
@@ -557,11 +563,14 @@ async fn handle_media_event<H: SkillHandler>(
     }
     info!(
         device_id = %req.device_id,
-        session_id = %req.session_id,
+        media_session_id = %req.session_id,
         kind = ?req.kind,
         "on_media_event received"
     );
-    match state.handler.on_media_event(&state.ctx, req).await {
+    let mut ids = xa_log::Fields::new();
+    ids.insert("device_id".into(), req.device_id.clone().into());
+    ids.insert("media_session_id".into(), req.session_id.clone().into());
+    match xa_log::scope(ids, state.handler.on_media_event(&state.ctx, req)).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
         Err(err) => {
             warn!(skill = %state.ctx.env.skill_id, error = %err, "on_media_event failed");
@@ -623,28 +632,6 @@ async fn handle_config_reload<H: SkillHandler>(
                 .into_response()
         }
     }
-}
-
-fn redact_sdk_url(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    let masked: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=') {
-                let kl = k.to_ascii_lowercase();
-                if matches!(
-                    kl.as_str(),
-                    "api_key" | "x-plex-token" | "p" | "token" | "t"
-                ) {
-                    return format!("{k}=***");
-                }
-            }
-            pair.to_string()
-        })
-        .collect();
-    format!("{base}?{}", masked.join("&"))
 }
 
 async fn shutdown_signal() {

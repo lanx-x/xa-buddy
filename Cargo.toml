@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "sdk/rust/xa-log",
     "packages/xa-agent",
     "packages/xa-speaker-types",
     "sdk/rust/xa-skill-protocol",
@@ -21,6 +22,7 @@ license = "MIT"
 authors = ["xa-buddy contributors"]
 
 [workspace.dependencies]
+xa-log = { path = "sdk/rust/xa-log" }
 xa-skill-protocol = { path = "sdk/rust/xa-skill-protocol" }
 xa-speaker-types = { path = "packages/xa-speaker-types" }
 xa-agent-protocol = { path = "packages/xa-agent-protocol" }

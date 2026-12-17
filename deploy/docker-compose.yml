@@ -18,6 +18,7 @@ services:
       - ./data:/app/data
     environment:
       - RUST_LOG=info
+      - XA_LOG_FILTER
       - TZ=Asia/Shanghai
 
   # Optional standalone voice engine (wake word + local ASR/VAD).

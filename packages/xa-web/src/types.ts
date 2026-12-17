@@ -99,19 +99,24 @@ export interface SkillPathsMeta {
   custom_skills_dir: string
 }
 
-export interface SkillLogEntry {
-  ts_ms: number
-  stream: 'stdout' | 'stderr' | 'system' | string
-  line: string
-}
-
 export interface ServerLogEntry {
   id: number
   ts_ms: number
   level: string
   target: string
-  category: 'cloud' | 'skill' | 'playback' | 'voice' | 'device' | 'system' | string
+  category: string
+  event: string
   message: string
+  fields: Record<string, unknown>
+  device_id?: string
+  backend?: string
+  skill_id?: string
+  session_id?: string
+  dialog_id?: string
+  playback_id?: string
+  media_session_id?: string
+  elapsed_ms?: number
+  stream?: string
 }
 
 export interface DndDaySlot {

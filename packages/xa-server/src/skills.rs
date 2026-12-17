@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -25,7 +25,6 @@ use crate::events::SseEvent;
 use crate::store::{PersistentStore, SkillSourceRecord, SkillsStateRecord};
 
 const MAX_CONSECUTIVE_HEALTH_FAILURES: u32 = 3;
-const MAX_SKILL_LOG_LINES: usize = 500;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Regex matching universal quiet/stop voice commands handled directly by `xa-server` core.
@@ -69,14 +68,6 @@ pub struct SkillSummary {
     pub triggers: SkillTriggers,
     pub triggers_customized: bool,
     pub config_schema: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SkillLogEntry {
-    pub ts_ms: u64,
-    /// `"stdout"` | `"stderr"` | `"system"`
-    pub stream: String,
-    pub line: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,7 +203,18 @@ struct ManagedSkill {
     setup_cancel: Option<watch::Sender<bool>>,
 }
 
+// Correlate an internal HTTP request only while this speaker is invoking that skill.
+// Dropping the invocation (including cancellation) removes the mapping.
+type VoiceCalls = std::sync::Mutex<HashMap<String, (String, String, String)>>;
+struct VoiceCall<'a>(&'a VoiceCalls, &'a str);
+impl Drop for VoiceCall<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
+    }
+}
+
 pub struct SkillManager {
+    voice_calls: VoiceCalls,
     skills_dir: PathBuf,
     custom_skills_dir: PathBuf,
     core_api_url: String,
@@ -221,7 +223,6 @@ pub struct SkillManager {
     http: reqwest::Client,
     local_http: reqwest::Client,
     skills: Arc<RwLock<HashMap<String, ManagedSkill>>>,
-    logs: Arc<StdRwLock<HashMap<String, VecDeque<SkillLogEntry>>>>,
     uninstalled: RwLock<HashSet<String>>,
     trigger_overrides: RwLock<HashMap<String, SkillTriggers>>,
     lifecycle_lock: Mutex<()>,
@@ -252,6 +253,7 @@ impl SkillManager {
         let saved = store.load_skills_state().unwrap_or_default();
 
         Ok(Arc::new(Self {
+            voice_calls: Default::default(),
             skills_dir,
             custom_skills_dir,
             core_api_url: core_api_url.trim_end_matches('/').to_string(),
@@ -260,7 +262,6 @@ impl SkillManager {
             http,
             local_http,
             skills: Arc::new(RwLock::new(HashMap::new())),
-            logs: Arc::new(StdRwLock::new(HashMap::new())),
             uninstalled: RwLock::new(saved.uninstalled),
             trigger_overrides: RwLock::new(saved.trigger_overrides),
             lifecycle_lock: Mutex::new(()),
@@ -329,25 +330,8 @@ impl SkillManager {
         format_platform_key(&info.os, &info.arch, &info.libc)
     }
 
-    pub fn get_logs(&self, skill_id: &str, tail: usize) -> Vec<SkillLogEntry> {
-        let guard = self.logs.read().unwrap_or_else(|e| e.into_inner());
-        let Some(buf) = guard.get(skill_id) else {
-            return Vec::new();
-        };
-        let limit = tail.clamp(1, MAX_SKILL_LOG_LINES);
-        let skip = buf.len().saturating_sub(limit);
-        buf.iter().skip(skip).cloned().collect()
-    }
-
-    pub fn clear_logs(&self, skill_id: &str) {
-        let mut guard = self.logs.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(buf) = guard.get_mut(skill_id) {
-            buf.clear();
-        }
-    }
-
     fn append_log(&self, skill_id: &str, stream: &str, line: String) {
-        append_log_entry(&self.logs, skill_id, stream, line);
+        info!(event_name="skill.lifecycle", %skill_id, %stream, "{line}");
     }
 
     /// Scans `skills_dir` for `*/skill.toml`, reconciles persisted enablement state
@@ -884,10 +868,6 @@ impl SkillManager {
             let mut tombstones = self.uninstalled.write().await;
             tombstones.remove(skill_id);
         }
-        {
-            let mut logs = self.logs.write().unwrap_or_else(|e| e.into_inner());
-            logs.remove(skill_id);
-        }
         self.persist_state().await?;
         let _ = self.sse_tx.send(SseEvent::SkillStatus {
             skill_id: skill_id.to_string(),
@@ -1196,6 +1176,26 @@ impl SkillManager {
         false
     }
 
+    pub fn callback_log_fields(
+        &self,
+        device: &str,
+        skill: &str,
+        dialog: Option<&str>,
+    ) -> xa_log::Fields {
+        let mut fields = xa_log::Fields::new();
+        fields.insert("device_id".into(), device.into());
+        fields.insert("skill_id".into(), skill.into());
+        if let Some(dialog) = dialog {
+            fields.insert("dialog_id".into(), dialog.into());
+            if let Some((owner, turn, session)) = self.voice_calls.lock().unwrap().get(device) {
+                if owner == skill && turn == dialog {
+                    fields.insert("session_id".into(), session.clone().into());
+                }
+            }
+        }
+        fields
+    }
+
     /// Routes a `VoiceCommand` across enabled & running skills ordered by `triggers.priority DESC`.
     /// When `target_skill` is specified (e.g. via a dedicated custom wake word in `xa_voice` mode),
     /// dispatches directly to that skill without keyword/regex matching.
@@ -1243,6 +1243,17 @@ impl SkillManager {
         };
 
         for (_prio, skill_id, addr, secret) in candidates {
+            self.voice_calls.lock().unwrap().insert(
+                req.device_id.clone(),
+                (
+                    skill_id.clone(),
+                    req.dialog_id.clone(),
+                    req.session_id.clone(),
+                ),
+            );
+            let _call = VoiceCall(&self.voice_calls, &req.device_id);
+            info!(event_name="skill.invoke",%skill_id,"调用技能");
+            let started = std::time::Instant::now();
             let url = format!("http://{addr}/invoke/voice");
             match self
                 .local_http
@@ -1254,10 +1265,30 @@ impl SkillManager {
             {
                 Ok(resp) if resp.status().is_success() => {
                     match resp.json::<VoiceInvokeResponse>().await {
-                        Ok(result) if result.handled => {
-                            return Some((skill_id, result));
+                        Ok(result) => {
+                            let mut fields = xa_log::current();
+                            fields.insert("response".into(), serde_json::json!(&result));
+                            let summary = if !result.handled {
+                                "技能未接管"
+                            } else if !result.actions.is_empty() {
+                                "技能返回了操作指令"
+                            } else if result.reply_audio.is_some() {
+                                "技能返回了音频回复"
+                            } else if result.reply.as_deref().is_some_and(|text| !text.is_empty()) {
+                                "技能返回了文字回复"
+                            } else {
+                                "技能已处理，无文字或音频回复"
+                            };
+                            xa_log::with_fields(fields, || {
+                                info!(category="skill",event_name="skill.responded",%skill_id,
+                                elapsed_ms=started.elapsed().as_millis() as u64, handled=result.handled,
+                                continue_session=result.continue_session,audio=result.reply_audio.is_some(),
+                                actions=result.actions.len(),reply=result.reply.as_deref().unwrap_or_default(),"{summary}")
+                            });
+                            if result.handled {
+                                return Some((skill_id, result));
+                            }
                         }
-                        Ok(_) => {}
                         Err(err) => {
                             warn!(%skill_id, error = %err, "failed to decode voice invoke response");
                         }
@@ -1881,8 +1912,7 @@ impl SkillManager {
                     status: "installing".to_string(),
                     error: None,
                 });
-                info!(%skill_id, setup = %cmd, "starting async skill setup");
-                self.append_log(skill_id, "system", format!("running setup: {cmd}"));
+                info!(event_name="skill.setup",%skill_id,stream="system","正在安装技能依赖");
 
                 let mgr = Arc::clone(self);
                 let id_owned = skill_id.to_string();
@@ -1946,11 +1976,6 @@ impl SkillManager {
             %listen_addr,
             "spawning skill subprocess"
         );
-        self.append_log(
-            skill_id,
-            "system",
-            format!("spawning {:?} on {}", bin_path, listen_addr),
-        );
 
         let mut child = Command::new(&bin_path)
             .current_dir(skill_dir)
@@ -1968,10 +1993,10 @@ impl SkillManager {
             .with_context(|| format!("failed to spawn skill `{skill_id}` at {bin_path:?}"))?;
 
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_pipe(self.logs.clone(), skill_id.to_string(), "stdout", stdout);
+            spawn_log_pipe(skill_id.to_string(), "stdout", stdout);
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_pipe(self.logs.clone(), skill_id.to_string(), "stderr", stderr);
+            spawn_log_pipe(skill_id.to_string(), "stderr", stderr);
         }
 
         let child = Arc::new(Mutex::new(child));
@@ -2036,11 +2061,7 @@ impl SkillManager {
             status: "running".to_string(),
             error: None,
         });
-        self.append_log(
-            skill_id,
-            "system",
-            format!("skill healthy on {listen_addr}"),
-        );
+        info!(event_name="skill.ready",%skill_id,stream="system","技能已就绪");
 
         let mgr = self.clone();
         let id_owned = skill_id.to_string();
@@ -2052,7 +2073,7 @@ impl SkillManager {
     }
 
     async fn mark_error(&self, skill_id: &str, err_msg: String) {
-        self.append_log(skill_id, "system", format!("error: {err_msg}"));
+        tracing::error!(event_name="skill.failed",%skill_id,stream="system",error=%err_msg,"技能运行失败");
         let running = {
             let mut map = self.skills.write().await;
             if let Some(skill) = map.get_mut(skill_id) {
@@ -2077,7 +2098,6 @@ impl SkillManager {
     /// Generation-checked error transition used by watchdogs so an obsolete monitor
     /// can never stop or clobber a replacement process.
     async fn mark_error_if_gen(&self, skill_id: &str, expected_gen: u64, err_msg: String) {
-        self.append_log(skill_id, "system", format!("error: {err_msg}"));
         let running = {
             let mut map = self.skills.write().await;
             if let Some(skill) = map.get_mut(skill_id) {
@@ -2091,6 +2111,7 @@ impl SkillManager {
                 return;
             }
         };
+        tracing::error!(event_name="skill.failed",%skill_id,stream="system",error=%err_msg,"技能运行失败");
         if let Some(proc_handle) = running {
             stop_child_gracefully(skill_id, proc_handle).await;
         }
@@ -2163,7 +2184,6 @@ async fn monitor_skill_process(
                 };
                 if let Some(status) = exited {
                     let msg = format!("skill process exited unexpectedly: {status}");
-                    warn!(%skill_id, %msg);
                     mgr.mark_error_if_gen(&skill_id, gen, msg).await;
                     return;
                 }
@@ -2569,26 +2589,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn append_log_entry(
-    logs: &Arc<StdRwLock<HashMap<String, VecDeque<SkillLogEntry>>>>,
-    skill_id: &str,
-    stream: &str,
-    line: String,
-) {
-    let mut guard = logs.write().unwrap_or_else(|e| e.into_inner());
-    let buf = guard
-        .entry(skill_id.to_string())
-        .or_insert_with(|| VecDeque::with_capacity(64));
-    buf.push_back(SkillLogEntry {
-        ts_ms: xa_agent_protocol::now_ms(),
-        stream: stream.to_string(),
-        line,
-    });
-    while buf.len() > MAX_SKILL_LOG_LINES {
-        buf.pop_front();
-    }
-}
-
 fn strip_ansi_codes(input: &str) -> String {
     if !input.contains('\x1b') {
         return input.to_string();
@@ -2633,12 +2633,8 @@ fn strip_ansi_codes(input: &str) -> String {
     out
 }
 
-fn spawn_log_pipe<R>(
-    logs: Arc<StdRwLock<HashMap<String, VecDeque<SkillLogEntry>>>>,
-    skill_id: String,
-    stream: &'static str,
-    reader: R,
-) where
+fn spawn_log_pipe<R>(skill_id: String, stream: &'static str, reader: R)
+where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -2648,12 +2644,18 @@ fn spawn_log_pipe<R>(
             if line.trim().is_empty() {
                 continue;
             }
-            if stream == "stderr" {
-                warn!(skill = %skill_id, "{line}");
-            } else {
-                info!(skill = %skill_id, "{line}");
+            let level = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|v| v.get("level")?.as_str()?.parse::<tracing::Level>().ok())
+                .unwrap_or(tracing::Level::INFO);
+            macro_rules! emit { ($lvl:expr) => {tracing::event!($lvl, event_name="skill.output", %skill_id, %stream, skill_line=%line)} }
+            match level {
+                tracing::Level::ERROR => emit!(tracing::Level::ERROR),
+                tracing::Level::WARN => emit!(tracing::Level::WARN),
+                tracing::Level::INFO => emit!(tracing::Level::INFO),
+                tracing::Level::DEBUG => emit!(tracing::Level::DEBUG),
+                tracing::Level::TRACE => emit!(tracing::Level::TRACE),
             }
-            append_log_entry(&logs, &skill_id, stream, line);
         }
     });
 }
@@ -2728,10 +2730,10 @@ async fn run_skill_setup_then_start(
         }
     };
     if let Some(stdout) = child.stdout.take() {
-        spawn_log_pipe(mgr.logs.clone(), skill_id.clone(), "stdout", stdout);
+        spawn_log_pipe(skill_id.clone(), "stdout", stdout);
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_log_pipe(mgr.logs.clone(), skill_id.clone(), "stderr", stderr);
+        spawn_log_pipe(skill_id.clone(), "stderr", stderr);
     }
 
     let timeout_fut = tokio::time::sleep(SETUP_TIMEOUT);
@@ -2763,7 +2765,6 @@ async fn run_skill_setup_then_start(
             if let Err(err) = std::fs::write(&stamp_path, format!("{stamp}\n")) {
                 warn!(%skill_id, error = %err, "failed to write skill .setup_stamp");
             }
-            info!(%skill_id, "skill setup completed successfully; launching entrypoint");
             mgr.append_log(
                 &skill_id,
                 "system",

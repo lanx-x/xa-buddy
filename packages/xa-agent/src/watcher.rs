@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -212,7 +212,11 @@ impl InstructionLogPoller {
         }
 
         let mut chunk = Vec::new();
-        match file.by_ref().take(MAX_READ_PER_POLL as u64).read_to_end(&mut chunk) {
+        match file
+            .by_ref()
+            .take(MAX_READ_PER_POLL as u64)
+            .read_to_end(&mut chunk)
+        {
             Ok(0) => return Vec::new(),
             Ok(n) => {
                 if self.offset == 0 && !chunk.is_empty() {
@@ -463,14 +467,13 @@ pub fn spawn_instruction_watcher(
                                 let local_match = matcher.matches(&v.text);
                                 tracing::info!(
                                     dialog_id = %v.dialog_id,
-                                    text = %v.text,
-                                    voiceprint = %v.voiceprint_name,
                                     local_preempt = local_match,
                                     "detected final voice command (instruction.log)"
                                 );
                                 if local_match {
                                     suppressor.begin(&v.dialog_id).await;
                                     let _ = event_tx.send(AgentMessage::PreemptEvent {
+                                        counts: None,
                                         stage: "fallback_mute".to_string(),
                                         dialog_id: v.dialog_id.clone(),
                                         namespace: "SpeechRecognizer".to_string(),
@@ -493,6 +496,7 @@ pub fn spawn_instruction_watcher(
                             } => {
                                 if suppressor.is_suppressed(&dialog_id).await {
                                     let _ = event_tx.send(AgentMessage::PreemptEvent {
+                                        counts: None,
                                         stage: "fallback_stop".to_string(),
                                         dialog_id: dialog_id.clone(),
                                         namespace: namespace.clone(),

@@ -270,7 +270,7 @@ impl AgentRuntime {
                 sha256,
                 version,
             } => {
-                info!(%url, version = ?version, "starting remote xa-agent self-update");
+                info!(version = ?version, "starting remote xa-agent self-update");
                 match self.platform.self_update(&url, sha256.as_deref()).await {
                     Ok((staged_tmp, exe_path)) => {
                         let restart_res =
@@ -827,7 +827,7 @@ pub fn spawn_connector(target: ServerConfig, runtime: AgentRuntime) -> tokio::ta
                 break;
             }
 
-            info!(url = %target.url, "connecting to remote xa-server");
+            info!("connecting to remote xa-server");
             let mut connected = false;
             match run_reverse_session(&target, &runtime, &mut connected).await {
                 Ok(()) => {

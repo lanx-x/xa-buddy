@@ -424,6 +424,11 @@ impl SpeakerExecutor {
     }
 
     pub async fn speak(&self, text: &str) -> Result<()> {
+        // Capture the playback generation before starting TTS. Soft interrupts and new media
+        // requests bump it so an interrupted TTS wait returns promptly instead of holding the
+        // command worker until the full text has finished.
+        let start_generation = self.playback_generation();
+
         // Subscribe to `play_status_broadcast_event` BEFORE invoking `text_to_speech` so we
         // can wait for the exact event-driven TTS completion (`status: 1` -> `status: 0/2`)
         // instead of guessing duration from character count.
@@ -449,7 +454,12 @@ impl SpeakerExecutor {
 
         if let Some(ref mut child) = listener {
             if let Some(stdout) = child.stdout.take() {
-                wait_for_tts_playback_finish(stdout).await;
+                wait_for_tts_playback_finish(
+                    stdout,
+                    start_generation,
+                    self.playback_gen.clone(),
+                )
+                .await;
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -1233,8 +1243,13 @@ fn parse_ubus_broadcast_play_status(line: &str) -> Option<i64> {
 }
 
 /// Waits on `ubus listen play_status_broadcast_event` until native TTS finishes playing
-/// (`status: 1` -> `status != 1`). Bounded by safe start/playback timeouts so it never hangs.
-async fn wait_for_tts_playback_finish(stdout: tokio::process::ChildStdout) {
+/// (`status: 1` -> `status != 1`) or the playback generation changes (interrupt/new media).
+/// Bounded by safe start/playback timeouts so it never hangs.
+async fn wait_for_tts_playback_finish(
+    stdout: tokio::process::ChildStdout,
+    start_generation: u64,
+    playback_gen: Arc<AtomicU64>,
+) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(stdout).lines();
     let mut seen_playing = false;
@@ -1242,12 +1257,17 @@ async fn wait_for_tts_playback_finish(stdout: tokio::process::ChildStdout) {
     let max_deadline = tokio::time::Instant::now() + Duration::from_secs(55);
 
     loop {
+        if playback_gen.load(Ordering::Acquire) != start_generation {
+            debug!("native TTS interrupted (playback generation changed)");
+            return;
+        }
         let deadline = if seen_playing {
             max_deadline
         } else {
             start_deadline
         };
-        match tokio::time::timeout_at(deadline, lines.next_line()).await {
+        let wait_until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(100));
+        match tokio::time::timeout_at(wait_until, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
                 if let Some(status) = parse_ubus_broadcast_play_status(&line) {
                     debug!(
@@ -1262,9 +1282,15 @@ async fn wait_for_tts_playback_finish(stdout: tokio::process::ChildStdout) {
                     }
                 }
             }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            Ok(Ok(None)) | Ok(Err(_)) => {
                 debug!(seen_playing, "exiting TTS ubus wait loop");
                 return;
+            }
+            Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    debug!(seen_playing, "TTS wait deadline reached");
+                    return;
+                }
             }
         }
     }

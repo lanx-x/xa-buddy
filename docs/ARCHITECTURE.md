@@ -49,6 +49,14 @@
 
 Webhook 将 JSON 单动作和组合动作统一转换为技能响应的 `actions`。服务端逐项提交给对应音箱，每段 `audio` 单独登记播放编号和中转地址，收到匹配的播放结束事件后才继续。普通 URL 由服务端拉取，带鉴权头的 URL 由技能取流后交给服务端转发。音箱可达的地址统一由 `XA_AUDIO_BASE_URL` 配置。
 
+## 日志与对话追踪
+
+`sdk/rust/xa-log` 统一处理 tracing 字段与 JSON 输出。事件通过 `category` 显式选择分类，未指定时使用模块默认值。控制台不解析消息文案。服务端通过 `log_hub.rs` 保存同一份有界记录，技能输出和生命周期事件使用 `skill_id` 区分。实时事件仍通过独立的 SSE 通道推送。
+
+新语音指令获得 `session_id`，只有路由到现有会话的追问才复用它。每轮使用音箱的 `dialog_id`。队列任务复制本轮字段，音频中转在登记时保存上下文，以便后续 HTTP 请求、播放结束和地址回收关联到同一个 `playback_id`。媒体所有权使用独立的 `media_session_id`。切换技能、用户停止、音箱离线、超时和正常结束会产生相应的结束事件。
+
+`RUST_LOG` 控制进程输出。服务端内存日志默认记录 xa-server、xa-backend 的 DEBUG 及以上级别，可用 `XA_LOG_FILTER` 调整，例如 `warn,xa_server=trace,xa_backend=debug`。调高控制台筛选范围无法恢复采集时已过滤的事件。日志查询见[协议](PROTOCOL.md#34-运行日志)。
+
 ## 扩展接入方式
 
 `packages/xa-speaker-types` 定义输入、输出和播放状态。`packages/xa-backend` 提供 `SpeakerBackend` 与 `BackendEvent`。`packages/xa-agent-protocol` 负责助手通信；音箱端的 `SpeakerPlatform` 只处理本机硬件和系统差异。

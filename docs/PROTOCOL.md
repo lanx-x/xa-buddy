@@ -30,6 +30,7 @@
 ```
 
 #### Agent → Server 事件
+- **`preempt_event`** 按 `dialog_id` 上报语音拦截状态。接管时发送一次 `suppressed`，原厂对话结束时发送 `dialog_finish`，其中 `counts` 包含语音指令数 `speech`、展示指令数 `display` 和其他指令数 `other`。逐条 `dropped` 仅在音箱助手本地以 TRACE 记录。服务端以 INFO 记录就绪和接管，以 DEBUG 记录汇总和备用拦截，以 WARN 记录异常。汇总和备用拦截不转发至实时事件页。原厂对话结束与技能音频播完是两个独立事件。
 - **`hello`**：建连首包，上报设备型号、主机名、Agent 版本及能力列表。
 - **`voice_command`**：`instruction.log` 出现 `is_final: true` 时上报：
 ```json
@@ -113,7 +114,7 @@ expr = "0 0 4 * * *"
 除 `/health` 外均携带 `Authorization: Bearer $XA_SKILL_SECRET`：
 - `GET /health`：存活探测，返回 `{"status":"ok","skill_id":"...","dynamic_triggers":{"keywords":[...],"regex":[...]}?}`
 - `POST /invoke/voice`：
-  - Request：`{"device_id":"...","dialog_id":"...","text":"...","voiceprint_name":"...","in_session":false}`
+  - Request：`{"device_id":"...","backend":"agent","session_id":"...","dialog_id":"...","text":"...","voiceprint_name":"...","in_session":false}`
   - Response：`{"handled":true,"reply":"...","continue_session":false,"session_timeout_secs":60}`（除 `handled` 外均为可选；`continue_session: true` 声明开启多轮连续对话，由底座自动托管会话路由、边缘全量拦截以及播报完毕后的自动开麦）
 - `POST /invoke/media`：**媒体焦点定向回调**（仅发送给当前持有或刚失去该设备媒体焦点的 Skill，返回 `{"ok":true}`）：
   - `{"device_id":"...","session_id":"ms-1","event":"track_finished"}` — 曲目自然播完（或 `duration_sec + 2s` 底座看门狗触发）
@@ -154,7 +155,12 @@ expr = "0 0 4 * * *"
 
 ## 三、Web 壳子 ↔ `xa-server` API 契约
 
-所有管理接口挂载在同源 `/api/v1/*`，默认支持可选管理员 Cookie 鉴权：
+所有管理接口挂载在同源 `/api/v1/*`。默认不启用管理鉴权；若 `xa-server` 的 TOML 配置文件（启动参数 `--config <path>`）顶层设置了非空 `admin_token`，则受保护的管理接口需携带以下任一凭据，否则返回 `401`：
+
+- 请求头：`Authorization: Bearer <admin_token>`
+- Cookie：`xa_admin_token=<admin_token>`
+
+`admin_token` 需手动写入配置文件（例如 `admin_token = "..."`），不会自动生成，也没有查询接口。启用 `admin_token` 后，反向连接的 `xa-agent` 还需在服务端配置 `agent_reverse_secret`（否则连接被拒绝 `403`，详见 [1.1 单服务器连接](#11-单服务器连接)）。
 
 ### 3.1 REST 接口概览
 - **设备管理**
@@ -221,10 +227,47 @@ expr = "0 0 4 * * *"
 
 ### 3.2 SSE 实时事件流（`GET /api/v1/events`）
 推送事件类型（`event:` 字段）：
-- `device_status`：音箱在线状态或播放状态变更
-- `voice_activity`：收到语音识别结果、路由命中的 Skill、执行耗时与结果
+- `device_status` 的 `change` 指明事件来源。连接变化为 `connection`，播放变化为 `playback`，仅刷新设备信息为 `refresh`。首次收到播放状态不能推断设备刚上线。
+- `voice_received` 在收到指令并确定会话后发送，包含 `session_id`、`dialog_id`、`device_id` 和识别原文 `text`。
+- `mic_opened` 表示音箱已确认重新开麦，携带同一组会话、对话和设备标识。
+- `voice_activity` 在本轮处理结束时发送。`elapsed_ms` 为本轮总耗时，包含等待回复播放和重新开麦的时间。技能调用耗时见日志 `skill.responded`。`failed` 表示处理过程中发生错误。事件还包含 `session_id`、`dialog_id`、技能命中结果与耗时。`text` 直接返回识别原文，未命中时也保留。`voiceprint_name` 和 `reply` 保留原值，`audio_dispatch` 返回实际调度详情。
 - `skill_status`：Skill 启停、重载或异常状态变更
 
 ### 3.3 Skill `iframe` 轻量 `postMessage` 桥接（可选）
 - 主壳子 → `iframe`：`{ type: "xa:context", theme: "light" | "dark", devices: [...] }`
 - `iframe` → 主壳子：`{ type: "xa:toast", level: "info" | "success" | "error", message: "..." }`
+
+### 3.4 运行日志
+
+接口使用与管理页面相同的鉴权。所有查询先筛选再取最近 `tail` 条，按记录编号从小到大返回。内存总容量 2,000 条，编号在本次服务启动期间递增。
+
+| 接口 | 行为 |
+| --- | --- |
+| `GET /api/v1/logs` | 返回 `{logs: [...]}`。默认 300 条，`dialog.started` 和 `dialog.stopped` 在 `fields.text` 中记录识别原文。 |
+| `GET /api/v1/skills/{id}/logs` | 返回 `{skill_id, logs: [...]}`。接受 `tail`，默认 200 条。 |
+| `DELETE /api/v1/logs` | 清空整个内存缓冲区，包含技能日志与对话记录。 |
+| `DELETE /api/v1/skills/{id}/logs` | 从共享缓冲区删除该技能的记录。 |
+
+`skill.responded` 的 `elapsed_ms` 是技能调用耗时。`fields.response` 保存服务端解析后的返回值，包括文字、音频、动作和续聊设置。`handled: true` 只表示技能接管了指令。技能还可以在返回前独立请求播放媒体。
+
+| 媒体事件 | 含义 |
+| --- | --- |
+| `media.requested` | 请求播放，记录标题、时长、地址和起播位置 |
+| `media.ack` | 播放命令已获确认，此时可能仍在缓冲 |
+| `media.started` | 收到音箱正在播放的状态，重复上报不重复记录 |
+| `media.early_finish` | 启动阶段收到结束信号，暂不切歌。若恢复播放会再次记录 `media.started` |
+| `media.rejected`、`media.failed` | 请求被拒绝或执行失败 |
+
+系统查询可组合以下参数。
+
+- `category` 可选 `connection`、`conversation`、`playback`、`audio`、`skill`、`system`。连接方式单独使用 `backend=agent` 或 `backend=cloud`。
+- `device_id`、`skill_id`、`event`、`session_id`、`dialog_id`、`playback_id`、`media_session_id` 精确匹配。`conversations=true` 只选有语音会话及轮次编号的记录。
+- `level` 为最低级别，从低到高依次为 TRACE、DEBUG、INFO、WARN、ERROR。`q` 对整条记录做不区分大小写的子串匹配。`tail` 范围为 1 至 2,000。
+
+例如 `GET /api/v1/logs?backend=agent&session_id=chat-1&level=INFO` 可返回以下单条记录。
+
+```json
+{"id":42,"ts_ms":1797470441943,"level":"INFO","category":"conversation","event":"mic.opened","target":"xa_server","device_id":"speaker-01","backend":"agent","skill_id":"quiz","session_id":"chat-1","dialog_id":"turn-1","message":"已重新开麦","fields":{}}
+```
+
+`ts_ms` 为 Unix 毫秒，`elapsed_ms` 为操作耗时。上下文字段仅在可用时出现。`stream` 标记 stdout、stderr 或 system。子进程的结构化日志使用 `level` 指定级别，未指定或无效时使用 INFO。额外字段位于 `fields`。技能请求中的 `session_id` 按接口区分，语音接口对应日志的 `session_id`，媒体接口对应 `media_session_id`。

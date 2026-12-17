@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
-use xa_agent_protocol::AgentMessage;
+use xa_agent_protocol::{AgentMessage, PreemptCounts};
 
 #[cfg(target_os = "linux")]
 pub const HOOK_RUNTIME_DIR: &str = "/tmp/xa-agent";
@@ -35,6 +35,60 @@ const EMBEDDED_HOOK_SO: Option<&[u8]> =
 
 #[cfg(not(has_embedded_aivs_hook))]
 const EMBEDDED_HOOK_SO: Option<&[u8]> = None;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreemptReport {
+    Forward,
+    Summary(PreemptCounts),
+}
+
+// Bound memory even when the firmware never sends Dialog.Finish.
+#[derive(Default)]
+struct PreemptTracker(VecDeque<(String, PreemptCounts)>);
+
+impl PreemptTracker {
+    fn observe(
+        &mut self,
+        stage: &str,
+        id: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Option<PreemptReport> {
+        match stage {
+            "suppressed" => {
+                if self.0.iter().any(|(key, _)| key == id) {
+                    return None;
+                }
+                if self.0.len() == MAX_DEDUP_DIALOGS {
+                    self.0.pop_front();
+                    warn!("evicted unfinished interception summary");
+                }
+                self.0.push_back((id.to_owned(), PreemptCounts::default()));
+                info!(dialog_id = id, "已接管小爱对话");
+            }
+            "dropped" => {
+                tracing::trace!(dialog_id = id, namespace, name, "已拦截原厂指令");
+                if let Some((_, counts)) = self.0.iter_mut().find(|(key, _)| key == id) {
+                    match namespace {
+                        "SpeechSynthesizer" => counts.speech += 1,
+                        "Template" => counts.display += 1,
+                        _ => counts.other += 1,
+                    }
+                }
+                return None;
+            }
+            "dialog_finish" => {
+                let index = self.0.iter().position(|(key, _)| key == id)?;
+                let (_, counts) = self.0.remove(index)?;
+                debug!(dialog_id = id, ?counts, "小爱原厂对话结束");
+                return Some(PreemptReport::Summary(counts));
+            }
+            "hook_ready" => info!("语音拦截已就绪"),
+            _ => warn!(stage, dialog_id = id, "语音拦截异常"),
+        }
+        Some(PreemptReport::Forward)
+    }
+}
 
 /// Thread-safe bounded dialog_id deduplicator shared between `AivsHookBridge`
 /// and the fallback `InstructionLogPoller` so a voice command is never emitted twice.
@@ -203,6 +257,7 @@ impl AivsHookBridge {
                     );
                     let _ = event_tx.send(AgentMessage::PreemptEvent {
                         stage: "hook_ready".to_string(),
+                        counts: None,
                         dialog_id: String::new(),
                         namespace: "Hook".to_string(),
                         name: "Activated".to_string(),
@@ -276,6 +331,7 @@ impl AivsHookBridge {
                 }
                 info!(path = %sock_path, "aivs hook Unix datagram listener ready");
 
+                let mut preempt = PreemptTracker::default();
                 let mut buf = vec![0u8; 8192];
                 loop {
                     tokio::select! {
@@ -300,8 +356,6 @@ impl AivsHookBridge {
                                             if dedup.mark_if_new(&dialog_id) {
                                                 info!(
                                                     %dialog_id,
-                                                    %text,
-                                                    voiceprint = %voiceprint_name,
                                                     hook_suppressed,
                                                     %matched_rule,
                                                     "detected final voice command via aivs-hook"
@@ -323,15 +377,13 @@ impl AivsHookBridge {
                                             detail,
                                         }) => {
                                             active.store(true, Ordering::Relaxed);
-                                            info!(
-                                                %stage,
-                                                %dialog_id,
-                                                %namespace,
-                                                %name,
-                                                %detail,
-                                                "aivs-hook preempt event"
-                                            );
+                                            let counts = match preempt.observe(&stage, &dialog_id, &namespace, &name) {
+                                                None => continue,
+                                                Some(PreemptReport::Forward) => None,
+                                                Some(PreemptReport::Summary(counts)) => Some(counts),
+                                            };
                                             let _ = event_tx.send(AgentMessage::PreemptEvent {
+                                                counts,
                                                 stage,
                                                 dialog_id,
                                                 namespace,
@@ -497,13 +549,13 @@ fn write_triggers_file(
 
 #[cfg(target_os = "linux")]
 async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Result<u32> {
-    use anyhow::{Context, bail};
+    use anyhow::{bail, Context};
     use std::os::unix::fs::PermissionsExt;
     use tokio::process::Command;
 
     // 1. Verify /usr/bin/mico_aivs_lab is 32-bit little-endian ARM ELF (EM_ARM = 0x28)
-    let elf_hdr = std::fs::read(MICO_AIVS_BIN)
-        .with_context(|| format!("{MICO_AIVS_BIN} not found"))?;
+    let elf_hdr =
+        std::fs::read(MICO_AIVS_BIN).with_context(|| format!("{MICO_AIVS_BIN} not found"))?;
     if elf_hdr.len() < 20
         || &elf_hdr[..5] != b"\x7fELF\x01"
         || elf_hdr[18] != 0x28
@@ -513,8 +565,8 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
     }
 
     // 2. Verify libaivs_sdk.so exports Json::OurReader::parse
-    let sdk_bytes = std::fs::read(AIVS_SDK_LIB)
-        .with_context(|| format!("{AIVS_SDK_LIB} not found"))?;
+    let sdk_bytes =
+        std::fs::read(AIVS_SDK_LIB).with_context(|| format!("{AIVS_SDK_LIB} not found"))?;
     if !sdk_bytes
         .windows(OUR_READER_SYMBOL.len())
         .any(|w| w == OUR_READER_SYMBOL)
@@ -573,10 +625,7 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
         bail!("mount --bind exited with {mount_status}");
     }
 
-    let restart_status = Command::new(STOCK_INIT_PATH)
-        .arg("restart")
-        .status()
-        .await;
+    let restart_status = Command::new(STOCK_INIT_PATH).arg("restart").status().await;
     if !matches!(restart_status, Ok(s) if s.success()) {
         rollback_bind_mount().await;
         bail!("mico_aivs_lab restart failed; rolled back bind mount");
@@ -637,12 +686,56 @@ pub fn inject_ld_preload_init(stock_init: &str, so_path: &str) -> Option<String>
             inserted = true;
         }
     }
-    if inserted { Some(out) } else { None }
+    if inserted {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_stay_local_and_summaries_are_per_dialog() {
+        let mut tracker = PreemptTracker::default();
+        for id in ["a", "b"] {
+            assert_eq!(
+                tracker.observe("suppressed", id, "", ""),
+                Some(PreemptReport::Forward)
+            );
+        }
+        for _ in 0..50 {
+            assert_eq!(
+                tracker.observe("dropped", "a", "SpeechSynthesizer", "SpeakStream"),
+                None
+            );
+            assert_eq!(
+                tracker.observe("dropped", "a", "Template", "ToastStream"),
+                None
+            );
+        }
+        assert_eq!(tracker.observe("suppressed", "a", "", ""), None);
+        assert_eq!(tracker.observe("dropped", "b", "Nlp", "StartAnswer"), None);
+        assert_eq!(
+            tracker.observe("dialog_finish", "b", "", ""),
+            Some(PreemptReport::Summary(PreemptCounts {
+                speech: 0,
+                display: 0,
+                other: 1
+            }))
+        );
+        assert_eq!(
+            tracker.observe("dialog_finish", "a", "", ""),
+            Some(PreemptReport::Summary(PreemptCounts {
+                speech: 50,
+                display: 50,
+                other: 0
+            }))
+        );
+        assert_eq!(tracker.observe("dialog_finish", "a", "", ""), None);
+    }
 
     #[test]
     fn converts_rust_regex_to_posix_ere() {

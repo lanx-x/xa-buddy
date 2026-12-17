@@ -600,6 +600,15 @@ pub struct XiaomiCloudBackend {
     shutdown_tx: watch::Sender<bool>,
 }
 
+fn reported_status(info: &serde_json::Value) -> Option<PlaybackStatus> {
+    match info["status"].as_i64()? {
+        1 => Some(PlaybackStatus::Playing),
+        2 => Some(PlaybackStatus::Paused),
+        0 => Some(PlaybackStatus::Idle),
+        _ => None,
+    }
+}
+
 impl XiaomiCloudBackend {
     pub fn spawn(
         device_id: String,
@@ -656,6 +665,7 @@ impl XiaomiCloudBackend {
                 let _ = monitor_drv.playback_ctrl(PlaybackAction::GetStatus).await;
                 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_secs(3);
                 const STARTUP_GRACE: Duration = Duration::from_secs(5);
+                let mut confirmed_playback = None;
                 loop {
                     tokio::select! {
                         _ = monitor_shutdown.changed() => {
@@ -681,24 +691,28 @@ impl XiaomiCloudBackend {
                         continue;
                     }
 
-                    let playback_id = monitor_drv.playback_id.read().unwrap().clone();
-                    if let Err(err) = monitor_drv.playback_ctrl(PlaybackAction::GetStatus).await {
-                        debug!(
-                            device_id = %monitor_drv.device_id,
-                            error = %err,
-                            "cloud playback status poll failed"
-                        );
-                        continue;
-                    }
-                    let cur = monitor_drv.playback_status();
-                    if cur != PlaybackStatus::Playing {
+                    let (playback_id, cur) = match monitor_drv.poll_playback().await {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            debug!(category="playback",device_id = %monitor_drv.device_id,
+                                error = %err, "cloud playback status poll failed");
+                            continue;
+                        }
+                    };
+                    if cur != PlaybackStatus::Playing || confirmed_playback != playback_id {
+                        confirmed_playback = if cur == PlaybackStatus::Playing {
+                            playback_id.clone()
+                        } else {
+                            None
+                        };
                         let event = if cur == PlaybackStatus::Idle {
                             PlaybackEvent::Finished
                         } else {
                             PlaybackEvent::StateChanged
                         };
                         info!(
-                            device_id = %monitor_drv.device_id,
+                            category="playback",device_id = %monitor_drv.device_id,
                             status = ?cur,
                             event = ?event,
                             "cloud playback status transition detected"
@@ -757,24 +771,13 @@ impl XiaomiCloudBackend {
                         let elapsed_ms = poll_started.elapsed().as_millis() as u64;
                         let rec_count = records.len();
                         let latest_ts = records.last().map(|(ts, _)| *ts).unwrap_or(0);
-                        let records_preview = if records.is_empty() {
-                            "[]".to_string()
-                        } else {
-                            let parts: Vec<String> = records
-                                .iter()
-                                .map(|(ts, q)| {
-                                    format!("{ts}:\"{}\"", q.chars().take(40).collect::<String>())
-                                })
-                                .collect();
-                            format!("[{}]", parts.join(", "))
-                        };
                         consecutive_errors = 0;
                         let mut new_count = 0usize;
                         for (ts, query) in records {
                             if ts > last_ts_ms {
                                 last_ts_ms = ts;
                                 new_count += 1;
-                                info!(%device_id, hardware = %cloud_dev.hardware, ts, %query, "xiaomi cloud conversation captured");
+                                info!(category="conversation",event_name="cloud.transcript",%device_id, hardware = %cloud_dev.hardware, ts, %query, "xiaomi cloud conversation captured");
                                 let _ = event_tx.send(BackendEvent::VoiceCommand {
                                     device_id: device_id.clone(),
                                     dialog_id: format!("cloud-{ts}"),
@@ -786,14 +789,13 @@ impl XiaomiCloudBackend {
                             }
                         }
                         if new_count == 0 && (poll_ticks == 1 || poll_ticks % 5 == 0) {
-                            debug!(
+                            tracing::trace!(
                                 %device_id,
                                 hardware = %cloud_dev.hardware,
                                 records = rec_count,
                                 cursor_ts = last_ts_ms,
                                 latest_ts,
                                 elapsed_ms,
-                                content = %records_preview,
                                 "xiaomi cloud poll heartbeat (no new utterance)"
                             );
                         }
@@ -849,6 +851,39 @@ impl XiaomiCloudBackend {
             firmware_version: self.cloud_dev.rom_version.clone(),
             mic_muted: None,
         }
+    }
+
+    // play_url updates the local cache optimistically. Only a fresh poll can confirm playback.
+    async fn poll_playback(&self) -> BackendResult<Option<(Option<String>, PlaybackStatus)>> {
+        let id = self.playback_id.read().unwrap().clone();
+        let response = self
+            .ubus_with_refresh(
+                "mediaplayer",
+                "player_get_play_status",
+                serde_json::json!({}),
+            )
+            .await?;
+        let current = self.playback_id.read().unwrap();
+        if id != *current {
+            return Ok(None);
+        }
+        let Some(info) = response["data"]["info"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        else {
+            return Ok(None);
+        };
+        if let Some(vol) = info["volume"].as_u64() {
+            *self.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol.min(100) as u8);
+        }
+        let Some(status) = reported_status(&info) else {
+            return Ok(None);
+        };
+        *self
+            .playback_status
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = status;
+        Ok(Some((id, status)))
     }
 
     async fn ubus_with_refresh(
@@ -913,7 +948,7 @@ impl SpeakerBackend for XiaomiCloudBackend {
 
     async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()> {
         let preview: String = cmd.text.chars().take(80).collect();
-        info!(
+        info!(category="playback",
             device_id = %self.device_id,
             hardware = %self.cloud_dev.hardware,
             interrupt_first = cmd.interrupt_first,
@@ -941,7 +976,7 @@ impl SpeakerBackend for XiaomiCloudBackend {
             )
             .await?;
         let resp_data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
-        info!(
+        info!(category="playback",
             device_id = %self.device_id,
             hardware = %self.cloud_dev.hardware,
             mina_data = %resp_data,
@@ -953,7 +988,7 @@ impl SpeakerBackend for XiaomiCloudBackend {
     async fn play_url(&self, cmd: PlayUrlCmd) -> BackendResult<()> {
         *self.playback_id.write().unwrap() = cmd.meta.playback_id.clone();
         if let Some(seek_ms) = cmd.seek_ms.filter(|&ms| ms > 0) {
-            debug!(
+            debug!(category="playback",
                 device_id = %self.device_id,
                 seek_ms,
                 "cloud backend does not support remote seek_position; playing from start"
@@ -965,7 +1000,6 @@ impl SpeakerBackend for XiaomiCloudBackend {
         ];
         let hw = self.cloud_dev.hardware.to_ascii_uppercase();
         let use_music_api = USE_PLAY_MUSIC_API.contains(&hw.as_str());
-        let safe_url = redact_cloud_url(&cmd.url);
 
         let resp = if use_music_api {
             let audio_id = "1582971365183456177";
@@ -995,11 +1029,10 @@ impl SpeakerBackend for XiaomiCloudBackend {
             });
             let music_str = serde_json::to_string(&music)
                 .map_err(|e| BackendError::CommandFailed(e.to_string()))?;
-            info!(
+            info!(category="playback",
                 device_id = %self.device_id,
                 hardware = %hw,
                 method = "player_play_music",
-                url = %safe_url,
                 "cloud backend sending play_url via MiNA"
             );
             self.ubus_with_refresh(
@@ -1012,11 +1045,10 @@ impl SpeakerBackend for XiaomiCloudBackend {
             )
             .await?
         } else {
-            info!(
+            info!(category="playback",
                 device_id = %self.device_id,
                 hardware = %hw,
                 method = "player_play_url",
-                url = %safe_url,
                 "cloud backend sending play_url via MiNA"
             );
             self.ubus_with_refresh(
@@ -1032,7 +1064,7 @@ impl SpeakerBackend for XiaomiCloudBackend {
         };
 
         let resp_data = resp.get("data").cloned().unwrap_or(serde_json::Value::Null);
-        info!(
+        info!(category="playback",
             device_id = %self.device_id,
             hardware = %hw,
             mina_data = %resp_data,
@@ -1098,37 +1130,7 @@ impl SpeakerBackend for XiaomiCloudBackend {
                     .unwrap_or_else(|e| e.into_inner()) = PlaybackStatus::Paused;
             }
             PlaybackAction::GetStatus => {
-                let res = self
-                    .ubus_with_refresh(
-                        "mediaplayer",
-                        "player_get_play_status",
-                        serde_json::json!({}),
-                    )
-                    .await?;
-                if let Some(info_str) = res
-                    .get("data")
-                    .and_then(|d| d.get("info"))
-                    .and_then(|v| v.as_str())
-                {
-                    if let Ok(info) = serde_json::from_str::<serde_json::Value>(info_str) {
-                        let st = match info.get("status").and_then(|v| v.as_i64()).unwrap_or(0) {
-                            1 => PlaybackStatus::Playing,
-                            2 => PlaybackStatus::Paused,
-                            _ => PlaybackStatus::Idle,
-                        };
-                        *self
-                            .playback_status
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = st;
-                        if let Some(vol) = info
-                            .get("volume")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v.min(100) as u8)
-                        {
-                            *self.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol);
-                        }
-                    }
-                }
+                self.poll_playback().await?;
             }
             PlaybackAction::SetVolume { volume } => {
                 let vol = volume.min(100);
@@ -1139,7 +1141,7 @@ impl SpeakerBackend for XiaomiCloudBackend {
                 )
                 .await?;
                 *self.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol);
-                info!(device_id = %self.device_id, volume = vol, "cloud backend set speaker volume");
+                info!(category="playback",device_id = %self.device_id, volume = vol, "cloud backend set speaker volume");
             }
         }
         Ok(())
@@ -1193,31 +1195,6 @@ fn extract_cookie_value(set_cookie_header: &str, name: &str) -> Option<String> {
     let prefix = format!("{name}=");
     let first = set_cookie_header.split(';').next()?.trim();
     first.strip_prefix(&prefix).map(|v| v.to_string())
-}
-
-fn redact_cloud_url(url: &str) -> String {
-    if url.contains("/audio/reply/") {
-        return "[audio relay]".into();
-    }
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    let masked: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=') {
-                let kl = k.to_ascii_lowercase();
-                if matches!(
-                    kl.as_str(),
-                    "api_key" | "x-plex-token" | "p" | "token" | "t"
-                ) {
-                    return format!("{k}=***");
-                }
-            }
-            pair.to_string()
-        })
-        .collect();
-    format!("{base}?{}", masked.join("&"))
 }
 
 fn random_request_id() -> String {
@@ -1340,6 +1317,24 @@ fn base64_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_cloud_status_confirms_playback() {
+        use serde_json::json;
+        assert_eq!(
+            reported_status(&json!({"status":1})),
+            Some(PlaybackStatus::Playing)
+        );
+        assert_eq!(
+            reported_status(&json!({"status":0})),
+            Some(PlaybackStatus::Idle)
+        );
+        assert_eq!(
+            reported_status(&json!({"status":2})),
+            Some(PlaybackStatus::Paused)
+        );
+        assert_eq!(reported_status(&json!({"volume":20})), None);
+    }
 
     #[test]
     fn computes_rfc3174_sha1_and_client_sign() {

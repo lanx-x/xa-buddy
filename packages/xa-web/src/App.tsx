@@ -1,3 +1,4 @@
+import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
 import Modal from './Modal'
 import NavIcon, { hasArtwork } from './PanelIcon'
@@ -18,7 +19,6 @@ import type {
   RemoteCatalogSkill,
   RemoteSourceCatalog,
   ServerLogEntry,
-  SkillLogEntry,
   SkillPathsMeta,
   SkillSummary,
   VoiceEngineSettings,
@@ -77,12 +77,27 @@ const THEMES: { id: ThemeMode; label: string; icon: string }[] = [
 ]
 
 const EVENT_STYLES: Record<string, { border: string; badge: string; label: string }> = {
-  voice_activity: {
+  voice_received: {
     border: 'border-l-violet-500',
     badge: 'bg-violet-100 text-violet-700',
     label: '语音指令',
   },
-  device_status: {
+  voice_activity: {
+    border: 'border-l-indigo-500',
+    badge: 'bg-indigo-100 text-indigo-700',
+    label: '本轮结果',
+  },
+  mic_opened: {
+    border: 'border-l-teal-500',
+    badge: 'bg-teal-100 text-teal-700',
+    label: '重新开麦',
+  },
+  playback_status: {
+    border: 'border-l-sky-500',
+    badge: 'bg-sky-100 text-sky-700',
+    label: '播放状态',
+  },
+  device_online: {
     border: 'border-l-emerald-500',
     badge: 'bg-emerald-100 text-emerald-700',
     label: '设备状态',
@@ -277,7 +292,6 @@ export default function App() {
   const [switchingVoiceDeviceId, setSwitchingVoiceDeviceId] = useState<string | null>(null)
   const [switchingModeDeviceId, setSwitchingModeDeviceId] = useState<string | null>(null)
   const [showHiddenDevices, setShowHiddenDevices] = useState(false)
-  const prevDeviceStateRef = useRef<Record<string, { online: boolean; playback_status: string }>>({})
   const [xiaomiCloud, setXiaomiCloud] = useState<XiaomiCloudStatus | null>(null)
   const [qrSession, setQrSession] = useState<QrStartResponse | null>(null)
   const [qrStatusText, setQrStatusText] = useState<string>('')
@@ -307,20 +321,13 @@ export default function App() {
   const [rescanningSkills, setRescanningSkills] = useState(false)
   const [restartingSkillId, setRestartingSkillId] = useState<string | null>(null)
   const [logModalSkill, setLogModalSkill] = useState<SkillSummary | null>(null)
-  const [skillLogs, setSkillLogs] = useState<SkillLogEntry[]>([])
+  const [skillLogs, setSkillLogs] = useState<ServerLogEntry[]>([])
   const [skillLogsAutoRefresh, setSkillLogsAutoRefresh] = useState(true)
   const [loadingSkillLogs, setLoadingSkillLogs] = useState(false)
   const [skillLogStream, setSkillLogStream] = useState<'all' | 'stdout' | 'stderr' | 'system'>('all')
   const [skillLogQuery, setSkillLogQuery] = useState('')
 
-  // Server logs viewer state (in /activity tab)
-  const [activityView, setActivityView] = useState<'server_logs' | 'events'>('server_logs')
-  const [serverLogs, setServerLogs] = useState<ServerLogEntry[]>([])
-  const [serverLogCategory, setServerLogCategory] = useState<string>('all')
-  const [serverLogLevel, setServerLogLevel] = useState<string>('DEBUG')
-  const [serverLogQuery, setServerLogQuery] = useState('')
-  const [serverLogsAutoRefresh, setServerLogsAutoRefresh] = useState(true)
-  const [loadingServerLogs, setLoadingServerLogs] = useState(false)
+  const [activityView, setActivityView] = useState<'dialogs' | 'server_logs' | 'events'>('dialogs')
 
   // Official skill registry catalog
   const [remoteSources, setRemoteSources] = useState<RemoteSourceCatalog[]>([])
@@ -485,9 +492,10 @@ export default function App() {
       ])
     }
 
+    const playback = new Map<string, string>()
+    es.addEventListener('open', () => playback.clear())
     es.addEventListener('device_status', (e) => {
       const data = JSON.parse((e as MessageEvent).data)
-      const prev = prevDeviceStateRef.current[data.device_id]
       const nextOnline = Boolean(data.online)
       const nextPlay = String(data.playback_status ?? 'idle')
       const playText: Record<string, string> = {
@@ -496,34 +504,39 @@ export default function App() {
         idle: '播放空闲',
       }
 
-      if (!prev || prev.online !== nextOnline) {
+      if (data.change === 'connection') {
         push(
           'device_online',
           `${data.device_id} · ${nextOnline ? '设备已上线' : '设备已离线'}`,
           data,
         )
       }
-      if (prev && prev.playback_status !== nextPlay) {
+      if (data.change === 'playback' && playback.get(data.device_id) !== nextPlay) {
         push(
           'playback_status',
           `${data.device_id} · ${playText[nextPlay] ?? nextPlay}`,
           data,
         )
       }
-      prevDeviceStateRef.current[data.device_id] = {
-        online: nextOnline,
-        playback_status: nextPlay,
-      }
+      if (data.change !== 'refresh') playback.set(data.device_id, nextPlay)
       loadDevices()
+    })
+
+    es.addEventListener('voice_received', (e) => {
+      const data = JSON.parse((e as MessageEvent).data)
+      push('voice_received', `[${data.device_id}] 「${data.text}」`, data)
+    })
+
+    es.addEventListener('mic_opened', (e) => {
+      const data = JSON.parse((e as MessageEvent).data)
+      push('mic_opened', `[${data.device_id}] 等待你继续说话`, data)
     })
 
     es.addEventListener('voice_activity', (e) => {
       const data = JSON.parse((e as MessageEvent).data)
-      push(
-        'voice_activity',
-        `[${data.device_id}] 「${data.text}」 → ${data.matched_skill ?? '未命中技能'} (${data.elapsed_ms}ms)`,
-        data,
-      )
+      const skill = data.matched_skill === 'core:quiet' ? '停止播放' : data.matched_skill
+      const result = data.failed ? '处理失败' : !skill ? '未命中技能' : data.handled ? '已处理' : '未接管'
+      push('voice_activity', `[${data.device_id}] ${skill ? skill + ' · ' : ''}${result} · 本轮用时 ${(data.elapsed_ms / 1000).toFixed(2)} 秒`, data)
     })
 
     es.addEventListener('skill_status', (e) => {
@@ -534,13 +547,12 @@ export default function App() {
 
     es.addEventListener('preempt_event', (e) => {
       const data = JSON.parse((e as MessageEvent).data)
-      const target = [data.namespace, data.name].filter(Boolean).join('.')
-      const detail = data.detail ? ` (${data.detail})` : ''
-      push(
-        'preempt_event',
-        `[${data.device_id}] ${data.stage}${target ? ` · ${target}` : ''}${detail}`,
-        data,
-      )
+      const label = data.stage === 'suppressed' ? '已接管小爱对话'
+        : data.stage === 'hook_ready' ? '语音拦截已就绪'
+        : data.stage === 'wake_detected' ? '检测到唤醒词'
+        : '语音拦截异常'
+      const detail = data.stage === 'wake_detected' && data.detail ? `（${data.detail}）` : ''
+      push('preempt_event', `[${data.device_id}] ${label}${detail}`, data)
     })
 
     es.addEventListener('input_provider_status', (e) => {
@@ -941,45 +953,6 @@ export default function App() {
       showToast('info', '已清空技能日志')
     }
   }
-
-  const fetchServerLogs = useCallback(async () => {
-    setLoadingServerLogs(true)
-    try {
-      const params = new URLSearchParams({ tail: '400' })
-      if (serverLogCategory && serverLogCategory !== 'all') {
-        params.set('category', serverLogCategory)
-      }
-      if (serverLogLevel && serverLogLevel !== 'ALL') {
-        params.set('level', serverLogLevel)
-      }
-      if (serverLogQuery.trim()) {
-        params.set('q', serverLogQuery.trim())
-      }
-      const res = await fetch(`/api/v1/logs?${params.toString()}`)
-      if (res.ok) {
-        const data = await res.json()
-        setServerLogs(data.logs ?? [])
-      }
-    } finally {
-      setLoadingServerLogs(false)
-    }
-  }, [serverLogCategory, serverLogLevel, serverLogQuery])
-
-  const clearServerLogs = async () => {
-    const res = await fetch('/api/v1/logs', { method: 'DELETE' })
-    if (res.ok) {
-      setServerLogs([])
-      showToast('info', '已清空服务端日志')
-    }
-  }
-
-  useEffect(() => {
-    if (tab !== 'activity' || activityView !== 'server_logs') return
-    fetchServerLogs()
-    if (!serverLogsAutoRefresh) return
-    const timer = window.setInterval(fetchServerLogs, 2000)
-    return () => window.clearInterval(timer)
-  }, [tab, activityView, serverLogsAutoRefresh, fetchServerLogs])
 
   useEffect(() => {
     if (!logModalSkill) return
@@ -1393,7 +1366,7 @@ export default function App() {
             { key: 'devices' as const, label: '音箱管理', badge: `${onlineCount}/${devices.length}` },
             { key: 'skills' as const, label: '技能中心', badge: `${runningSkillsCount}` },
             { key: 'system' as const, label: '全局策略', badge: dnd.enabled ? '勿扰已启用' : undefined },
-            { key: 'activity' as const, label: '实时事件流', badge: activities.length > 0 ? `${activities.length}` : undefined },
+            { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
             const active = tab === item.key
             return (
@@ -1495,7 +1468,7 @@ export default function App() {
             className={`xa-workspace flex-1 min-w-0 min-h-0 flex flex-col transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${drawerSkill
               ? '-translate-x-1/3 opacity-75 md:translate-x-0 md:opacity-100'
               : 'translate-x-0 opacity-100'
-              } ${tab === 'activity' && activityView === 'server_logs'
+              } ${tab === 'activity' && activityView !== 'events'
                 ? 'overflow-y-auto md:overflow-hidden'
                 : 'overflow-y-auto'
               }`}
@@ -1504,7 +1477,7 @@ export default function App() {
               <div className="xa-toolbar">
                 <h2 className="xa-toolbar-title">
                   <NavIcon name={tab} />
-                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '日志与实时事件'}</span>
+                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '全局策略' : '运行日志'}</span>
                 </h2>
                 <span className="xa-toolbar-status">在线音箱 {onlineCount} / {devices.length}</span>
               </div>
@@ -1569,7 +1542,7 @@ export default function App() {
               </div>
             ) : (
               <div
-                className={`xa-content px-4 pt-3 w-full ${tab === 'activity' && activityView === 'server_logs'
+                className={`xa-content px-4 pt-3 w-full ${tab === 'activity' && activityView !== 'events'
                   ? 'pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:px-4 md:pb-4 md:flex-1 md:min-h-0 flex flex-col'
                   : 'pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:px-5 md:pb-5 space-y-4'
                   }`}
@@ -3181,147 +3154,18 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Activity & Server Logs Tab */}
                 {tab === 'activity' && (
-                  <div
-                    className={
-                      activityView === 'server_logs'
-                        ? 'flex-1 min-h-0 flex flex-col gap-3'
-                        : 'space-y-4'
-                    }
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
-                      <div>
-                        <p className="text-sm text-slate-500 mt-1">
-                          按模块与级别筛选服务端日志（含云端轮询、播报与播放、技能子进程），或查看实时 SSE 事件流
-                        </p>
-                      </div>
+                  <div className={activityView === 'events' ? 'space-y-3' : 'flex-1 min-h-0 flex flex-col gap-3'}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="inline-flex rounded-md bg-slate-100 p-1">
-                        <button
-                          onClick={() => setActivityView('server_logs')}
-                          aria-pressed={activityView === 'server_logs'}
-                          className="xa-option"
-                        >
-                          服务端日志
-                        </button>
-                        <button
-                          onClick={() => setActivityView('events')}
-                          aria-pressed={activityView === 'events'}
-                          className="xa-option"
-                        >
-                          实时事件流 ({activities.length})
-                        </button>
+                        {([['dialogs','对话记录'],['server_logs','系统日志'],['events','实时事件']] as const).map(([key,label]) =>
+                          <button key={key} onClick={() => setActivityView(key)} aria-pressed={activityView === key} className="xa-option">{label}</button>
+                        )}
                       </div>
+                      <span className="text-xs text-slate-500">{activityView === 'dialogs' ? '展开对话可查看每一轮回复和播放过程' : activityView === 'server_logs' ? '保留最近 2,000 条记录，重启后清空' : '显示此页面打开后收到的事件'}</span>
                     </div>
-
-                    {activityView === 'server_logs' ? (
-                      <div className="flex-1 min-h-0 flex flex-col gap-2.5">
-                        {/* Filter bar */}
-                        <div className="xa-card shrink-0 rounded-lg bg-white border border-slate-200/70 p-3 space-y-2.5 shadow-sm">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {[
-                              { id: 'all', label: '全部' },
-                              { id: 'cloud', label: '云端轮询' },
-                              { id: 'playback', label: '播报与播放' },
-                              { id: 'skill', label: '技能' },
-                              { id: 'voice', label: '语音识别' },
-                              { id: 'device', label: '设备连接' },
-                              { id: 'system', label: '系统' },
-                            ].map((cat) => (
-                              <button
-                                key={cat.id}
-                                onClick={() => setServerLogCategory(cat.id)}
-                                aria-pressed={serverLogCategory === cat.id}
-                                className="xa-option xa-filter"
-                              >
-                                {cat.label}
-                              </button>
-                            ))}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <input
-                              type="text"
-                              value={serverLogQuery}
-                              onChange={(e) => setServerLogQuery(e.target.value)}
-                              placeholder="关键词筛选（设备 ID、技能名、URL...）"
-                              className="w-full sm:w-auto sm:flex-1 sm:min-w-[180px]"
-                            />
-                            <select
-                              value={serverLogLevel}
-                              onChange={(e) => setServerLogLevel(e.target.value)}
-                              className="w-full sm:w-auto min-w-0"
-                            >
-                              <option value="DEBUG">DEBUG 及以上（含云端轮询）</option>
-                              <option value="INFO">INFO 及以上</option>
-                              <option value="WARN">WARN 及以上</option>
-                              <option value="ERROR">仅 ERROR</option>
-                            </select>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                onClick={() => setServerLogsAutoRefresh((v) => !v)}
-                                aria-pressed={serverLogsAutoRefresh}
-                                className="xa-action secondary xa-toggle"
-                              >
-                                {serverLogsAutoRefresh ? '● 自动刷新' : '○ 已暂停'}
-                              </button>
-                              <button
-                                onClick={fetchServerLogs}
-                                disabled={loadingServerLogs}
-                                className="xa-action secondary"
-                              >
-                                ↻ 刷新
-                              </button>
-                              <button
-                                onClick={clearServerLogs}
-                                className="xa-action danger"
-                              >
-                                清空
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Log console */}
-                        <div className="h-[52dvh] min-h-[280px] md:h-auto md:flex-1 md:min-h-0 rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed space-y-1 overflow-y-auto">
-                          {serverLogs.length === 0 ? (
-                            <div className="text-slate-500 text-center py-12">
-                              当前筛选条件下暂无服务端日志（可尝试切换分类为「全部」或级别为「DEBUG 及以上」）。
-                            </div>
-                          ) : (
-                            serverLogs.map((entry) => {
-                              const ts = new Date(entry.ts_ms).toLocaleTimeString('zh-CN', {
-                                hour12: false,
-                              })
-                              const lvlColor =
-                                entry.level === 'ERROR'
-                                  ? 'text-rose-400 bg-rose-950/70'
-                                  : entry.level === 'WARN'
-                                    ? 'text-amber-300 bg-amber-950/70'
-                                    : entry.level === 'DEBUG'
-                                      ? 'text-slate-400 bg-slate-900'
-                                      : 'text-emerald-300 bg-emerald-950/60'
-                              return (
-                                <div key={entry.id} className="flex items-start gap-2 break-all">
-                                  <span className="text-slate-500 shrink-0 select-none">{ts}</span>
-                                  <span
-                                    className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded font-semibold select-none ${lvlColor}`}
-                                  >
-                                    {entry.level}
-                                  </span>
-                                  <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-accent-300 select-none">
-                                    {entry.category}
-                                  </span>
-                                  <span className="text-slate-400 shrink-0 hidden sm:inline">
-                                    {entry.target}:
-                                  </span>
-                                  <span className="text-slate-200">{entry.message}</span>
-                                </div>
-                              )
-                            })
-                          )}
-                        </div>
-                      </div>
+                    {activityView !== 'events' ? (
+                      <RuntimeLogs key={activityView} dialogs={activityView === 'dialogs'} devices={devices} skills={skills} />
                     ) : (
                       <div className="space-y-3">
                         <div className="flex justify-end">
@@ -3354,7 +3198,7 @@ export default function App() {
                                   >
                                     {style.label}
                                   </span>
-                                  <span className="text-sm font-medium text-slate-800 flex-1 min-w-0 break-words sm:truncate">
+                                  <span className="text-sm font-medium text-slate-800 flex-1 min-w-0 break-all">
                                     {a.summary}
                                   </span>
                                   <span className="text-xs font-mono text-slate-400 shrink-0 ml-auto">{a.ts}</span>
@@ -3443,7 +3287,7 @@ export default function App() {
             { key: 'devices' as const, label: '设备' },
             { key: 'skills' as const, label: '技能' },
             { key: 'system' as const, label: '策略' },
-            { key: 'activity' as const, label: '事件流' },
+            { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
             const active = tab === item.key
             return (
@@ -4134,12 +3978,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
               <button
                 onClick={() =>
                   copyCommand(
-                    skillLogs
-                      .map(
-                        (e) =>
-                          `[${new Date(e.ts_ms).toLocaleTimeString('zh-CN', { hour12: false })}] [${e.stream}] ${e.line}`,
-                      )
-                      .join('\n'),
+                    skillLogs.map((e) => JSON.stringify(e)).join('\n'),
                     '技能日志',
                   )
                 }
@@ -4163,7 +4002,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                   aria-pressed={skillLogStream === st}
                   className="xa-option xa-filter"
                 >
-                  {st === 'all' ? '全部' : st}
+                  {{all:'全部',stdout:'标准输出',stderr:'标准错误',system:'服务端'}[st]}
                 </button>
               ))}
               <input
@@ -4179,8 +4018,8 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
               {(() => {
                 const q = skillLogQuery.trim().toLowerCase()
                 const filtered = skillLogs.filter((e) => {
-                  if (skillLogStream !== 'all' && e.stream !== skillLogStream) return false
-                  if (q && !e.line.toLowerCase().includes(q)) return false
+                  if (skillLogStream !== 'all' && (e.stream ?? 'system') !== skillLogStream) return false
+                  if (q && !JSON.stringify(e).toLowerCase().includes(q)) return false
                   return true
                 })
                 if (filtered.length === 0) {
@@ -4195,7 +4034,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                 return filtered.map((entry, idx) => {
                   const ts = new Date(entry.ts_ms).toLocaleTimeString('zh-CN', { hour12: false })
                   const color =
-                    entry.stream === 'stderr'
+                    entry.level === 'ERROR' || entry.level === 'WARN'
                       ? 'text-rose-400'
                       : entry.stream === 'system'
                         ? 'text-sky-400'
@@ -4206,9 +4045,9 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                       <span
                         className={`shrink-0 uppercase text-[10px] px-1.5 py-0.5 rounded bg-slate-900 select-none ${color}`}
                       >
-                        {entry.stream}
+                        {entry.level}
                       </span>
-                      <span className={color}>{entry.line}</span>
+                      <span className={color}>{entry.message} {Object.keys(entry.fields).length > 0 && JSON.stringify(entry.fields)}</span>
                     </div>
                   )
                 })

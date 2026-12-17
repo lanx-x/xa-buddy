@@ -22,8 +22,13 @@ const TTL: Duration = Duration::from_secs(310);
 pub struct AudioProxy {
     client: Client,
     base: Option<String>,
-    routes: Arc<Mutex<HashMap<String, (Url, Instant)>>>,
+    routes: Arc<Mutex<HashMap<String, Route>>>,
     permits: Arc<tokio::sync::Semaphore>,
+}
+struct Route {
+    url: Url,
+    expires: Instant,
+    context: xa_log::Fields,
 }
 pub struct Lease {
     proxy: AudioProxy,
@@ -31,7 +36,12 @@ pub struct Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.proxy.routes.lock().unwrap().remove(&self.token);
+        let removed = self.proxy.routes.lock().unwrap().remove(&self.token);
+        if let Some(route) = removed {
+            xa_log::with_fields(route.context, || {
+                tracing::info!(event_name = "audio.revoked", "已回收音频中转地址")
+            });
+        }
     }
 }
 pub(crate) fn validate(raw: &str) -> Result<Url> {
@@ -95,9 +105,18 @@ impl AudioProxy {
             .trim_end_matches('/');
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut routes = self.routes.lock().unwrap();
-        routes.retain(|_, (_, end)| *end > Instant::now());
+        routes.retain(|_, r| r.expires > Instant::now());
         ensure!(routes.len() < 256, "audio relay full");
-        routes.insert(token.clone(), (url, Instant::now() + TTL));
+        routes.insert(
+            token.clone(),
+            Route {
+                url,
+                expires: Instant::now() + TTL,
+                context: xa_log::current(),
+            },
+        );
+        drop(routes);
+        tracing::info!(event_name = "audio.registered", "已创建音频中转地址");
         Ok((
             format!("{base}/audio/reply/{token}"),
             Some(Lease {
@@ -113,14 +132,48 @@ impl AudioProxy {
         method: Method,
         headers: HeaderMap,
     ) -> Result<Response, StatusCode> {
-        let url = self
+        let (url, context) = self
             .routes
             .lock()
             .unwrap()
             .get(token)
-            .filter(|(_, end)| *end > Instant::now())
-            .map(|(url, _)| url.clone())
+            .filter(|r| r.expires > Instant::now())
+            .map(|r| (r.url.clone(), r.context.clone()))
             .ok_or(StatusCode::NOT_FOUND)?;
+        xa_log::scope(context, async move {
+            let started = Instant::now();
+            tracing::debug!(
+                event_name = "audio.request",
+                %method,
+                range = headers.contains_key(header::RANGE),
+                "收到音频读取请求"
+            );
+            let result = self.fetch(url, method, headers).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Ok(resp) => tracing::info!(
+                    event_name = "audio.response",
+                    status = resp.status().as_u16(),
+                    elapsed_ms,
+                    "音频源已响应"
+                ),
+                Err(status) => tracing::warn!(
+                    event_name = "audio.failed",
+                    status = status.as_u16(),
+                    elapsed_ms,
+                    "音频中转失败"
+                ),
+            }
+            result
+        }).await
+    }
+
+    async fn fetch(
+        &self,
+        url: Url,
+        method: Method,
+        headers: HeaderMap,
+    ) -> Result<Response, StatusCode> {
         let permit = self
             .permits
             .clone()
@@ -135,6 +188,11 @@ impl AudioProxy {
             upstream.status(),
             StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
         ) {
+            tracing::warn!(
+                event_name = "audio.upstream_failed",
+                status = upstream.status().as_u16(),
+                "音频源返回异常状态"
+            );
             return Err(StatusCode::BAD_GATEWAY);
         }
         let mut resp = Response::builder()
@@ -158,8 +216,14 @@ impl AudioProxy {
             .unwrap_or("application/octet-stream");
         resp = resp.header(header::CONTENT_TYPE, mime);
         use futures_util::StreamExt;
+        let context = xa_log::current();
         let body = upstream.bytes_stream().map(move |chunk| {
             let _keep = &permit;
+            if chunk.is_err() {
+                xa_log::with_fields(context.clone(), || {
+                    tracing::warn!(event_name = "audio.interrupted", "音频传输中断")
+                });
+            }
             chunk
         });
         resp.body(Body::from_stream(body))

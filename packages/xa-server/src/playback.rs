@@ -111,7 +111,42 @@ enum ForegroundState {
     },
 }
 
+// Keep the originating turn with the track, including events arriving after the HTTP response.
+struct MediaLog {
+    fields: xa_log::Fields,
+    requested: Instant,
+    reported_playing: bool,
+    early_finish: bool,
+}
+
+impl MediaLog {
+    fn observe(&mut self, status: PlaybackStatus, event: PlaybackEvent, startup: bool) {
+        let elapsed_ms = self.requested.elapsed().as_millis() as u64;
+        if event == PlaybackEvent::Finished && startup && !self.early_finish {
+            self.early_finish = true;
+            xa_log::with_fields(self.fields.clone(), || {
+                warn!(
+                    event_name = "media.early_finish",
+                    elapsed_ms,
+                    reported_playing = self.reported_playing,
+                    "启动阶段收到播放结束信号，暂不切歌"
+                );
+            });
+        } else if event != PlaybackEvent::Finished
+            && status == PlaybackStatus::Playing
+            && (!self.reported_playing || self.early_finish)
+        {
+            self.reported_playing = true;
+            self.early_finish = false;
+            xa_log::with_fields(self.fields.clone(), || {
+                info!(event_name = "media.started", elapsed_ms, "音箱上报正在播放");
+            });
+        }
+    }
+}
+
 struct DevicePlaybackState {
+    media_log: Option<MediaLog>,
     owner: MediaOwner,
     media_state: MediaState,
     foreground: ForegroundState,
@@ -129,6 +164,7 @@ struct DevicePlaybackState {
 impl DevicePlaybackState {
     fn new() -> Self {
         Self {
+            media_log: None,
             owner: MediaOwner::None,
             media_state: MediaState::Idle,
             foreground: ForegroundState::None,
@@ -304,6 +340,16 @@ impl PlaybackCoordinator {
         })
     }
 
+    /// True when any foreground audio owner is present, including a dialog in
+    /// its post-finish grace/estimate window whose TTS tail may still be playing.
+    pub fn foreground_active(&self, _id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|d| !matches!(d.foreground, ForegroundState::None))
+    }
+
     pub fn start_clip(&self, id: String, lease: Option<crate::audio_proxy::Lease>) {
         let mut state = self.state.lock().unwrap();
         let dev = state.get_or_insert_with(DevicePlaybackState::new);
@@ -345,7 +391,7 @@ impl PlaybackCoordinator {
                 .saturating_add(WATCHDOG_EXTRA)
         });
 
-        let (session_id, revoked_event, watchdog_gen) = {
+        let (session_id, revoked_event, watchdog_gen, log_fields) = {
             let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let dev = map.get_or_insert_with(DevicePlaybackState::new);
 
@@ -360,12 +406,8 @@ impl PlaybackCoordinator {
                     } if cur_skill == skill_id && cur_sid == req_sid
                 );
                 if !matches {
-                    debug!(
-                        %device_id,
-                        %skill_id,
-                        requested_session = %req_sid,
-                        "rejecting stale media/play session"
-                    );
+                    info!(event_name="media.rejected",%device_id,%skill_id,media_session_id=%req_sid,
+                        title=%req.title,reason="stale_session","媒体会话已失效，未播放");
                     return Ok(CoreMediaPlayOutcome {
                         accepted: false,
                         session_id: Some(req_sid.to_string()),
@@ -414,12 +456,31 @@ impl PlaybackCoordinator {
                 playing_since: Some(Instant::now()),
                 watchdog_remaining,
             };
+            let mut fields = xa_log::current();
+            for (key, value) in [
+                ("device_id", device_id.as_str()),
+                ("skill_id", skill_id),
+                ("backend", backend.mode().as_str()),
+                ("playback_id", playback_id.as_str()),
+                ("media_session_id", sid.as_str()),
+                ("title", req.title.as_str()),
+            ] {
+                fields.insert(key.into(), value.into());
+            }
+            fields.insert("duration_sec".into(), req.duration_sec.into());
+            fields.insert("seek_ms".into(), req.seek_ms.into());
+            dev.media_log = Some(MediaLog {
+                fields: fields.clone(),
+                requested: Instant::now(),
+                reported_playing: false,
+                early_finish: false,
+            });
             dev.media_state = MediaState::Starting;
             dev.clip_lease = None;
             dev.playback_id = Some(playback_id.clone());
             let gen = dev.next_gen();
 
-            (sid, revoked, gen)
+            (sid, revoked, gen, fields)
         };
 
         if let Some((old_skill, ev)) = revoked_event {
@@ -435,6 +496,9 @@ impl PlaybackCoordinator {
         if !self.accepts_event(&device_id, Some(&playback_id)) {
             return Err("superseded playback".into());
         }
+        xa_log::with_fields(log_fields.clone(), || {
+            info!(event_name="media.requested",url=%req.url,resumable=req.resumable,"请求播放媒体");
+        });
         // Dispatch actual audio URL to the speaker backend.
         if let Err(err) = backend
             .play_url(PlayUrlCmd {
@@ -449,7 +513,10 @@ impl PlaybackCoordinator {
             })
             .await
         {
-            warn!(%device_id, %skill_id, error = %err, "backend play_url failed during media/play");
+            xa_log::with_fields(
+                log_fields.clone(),
+                || warn!(event_name="media.command_failed",error=%err,"音箱播放指令执行失败"),
+            );
             let mut map = self.state.lock().unwrap();
             if let Some(d) = map
                 .as_mut()
@@ -479,15 +546,9 @@ impl PlaybackCoordinator {
             self.arm_watchdog(&device_id, &session_id, skill_id, watchdog_gen, wait_dur);
         }
 
-        info!(
-            %device_id,
-            %skill_id,
-            %session_id,
-            duration_sec = ?req.duration_sec,
-            seek_ms = ?req.seek_ms,
-            resumable = req.resumable,
-            "media/play started"
-        );
+        xa_log::with_fields(log_fields, || {
+            info!(event_name = "media.ack", "音箱已接受播放请求")
+        });
 
         Ok(CoreMediaPlayOutcome {
             accepted: true,
@@ -918,9 +979,13 @@ impl PlaybackCoordinator {
 
         if let Some((old_skill, ev)) = revoked {
             info!(
+                category = "playback",
+                event_name = "media.focus_lost",
                 %device_id,
                 %dialog_id,
-                old_skill = %old_skill,
+                skill_id = %old_skill,
+                media_session_id = %ev.session_id,
+                reason = "replaced_by_factory",
                 "factory media started; revoking skill media focus"
             );
             self.sink.send_media_event(&old_skill, ev).await;
@@ -1143,6 +1208,20 @@ impl PlaybackCoordinator {
                 return;
             };
 
+            if matches!(dev.media_state, MediaState::Starting | MediaState::Playing) {
+                if let Some(log) = dev.media_log.as_mut().filter(|log| {
+                    log.fields.get("playback_id").and_then(|v| v.as_str())
+                        == dev.playback_id.as_deref()
+                }) {
+                    log.observe(
+                        status,
+                        event,
+                        dev.media_state == MediaState::Starting
+                            || dev.track_started.elapsed() < STARTUP_EOF_GRACE,
+                    );
+                }
+            }
+
             if event == PlaybackEvent::Finished {
                 dev.clip_lease = None;
                 if let ForegroundState::Dialog { audio_reply, .. } = &mut dev.foreground {
@@ -1184,12 +1263,6 @@ impl PlaybackCoordinator {
                             / 1000;
 
                         if dev.track_started.elapsed() < STARTUP_EOF_GRACE {
-                            debug!(
-                                %device_id,
-                                %skill_id,
-                                elapsed_ms = elapsed_since_start.as_millis() as u64,
-                                "ignoring startup buffer-transition PlaybackEvent::Finished glitch"
-                            );
                             Action::None
                         } else if let Some(dur) = *duration_sec {
                             let tolerance = (dur / 10).clamp(10, 20);
@@ -1277,7 +1350,7 @@ impl PlaybackCoordinator {
                 self.dispatch_resume(device_id, backend).await;
             }
             Action::EmitTrackFinished(skill_id, req) => {
-                info!(%device_id, %skill_id, session_id = %req.session_id, "natural EOF -> track_finished");
+                info!(event_name="media.finished",%device_id, %skill_id, media_session_id = %req.session_id, "媒体自然播放结束，通知技能");
                 self.sink.send_media_event(&skill_id, req).await;
             }
             Action::SchedulePrematureFallback(gen) => {
@@ -1343,7 +1416,15 @@ impl PlaybackCoordinator {
         }
 
         if let Some((skill_id, ev)) = revoked {
-            info!(%device_id, %skill_id, "global stop -> focus_lost(stopped_by_user)");
+            info!(
+                category = "playback",
+                event_name = "media.focus_lost",
+                %device_id,
+                %skill_id,
+                media_session_id = %ev.session_id,
+                reason = "stopped_by_user",
+                "global stop -> focus_lost(stopped_by_user)"
+            );
             self.sink.send_media_event(&skill_id, ev).await;
         }
     }
@@ -1431,7 +1512,7 @@ impl PlaybackCoordinator {
             };
 
             if should_emit {
-                info!(device_id = %dev_id, skill_id = %sk, session_id = %sid, "EOF watchdog fired -> track_finished");
+                info!(device_id = %dev_id, skill_id = %sk, media_session_id = %sid, "EOF watchdog fired -> track_finished");
                 coord
                     .sink
                     .send_media_event(
@@ -1501,10 +1582,12 @@ impl PlaybackCoordinator {
             ResumeAction::None => {}
             ResumeAction::NotifySkill(skill_id, req) => {
                 info!(
+                    category = "playback",
+                    event_name = "media.resume.requested",
                     %device_id,
                     %skill_id,
-                    session_id = %req.session_id,
-                    event = ?req.kind,
+                    media_session_id = %req.session_id,
+                    kind = ?req.kind,
                     "dispatching resume_requested to media owner"
                 );
                 self.sink.send_media_event(&skill_id, req).await;
@@ -1696,6 +1779,7 @@ mod tests {
                 .begin_foreground_dialog(id, "d".into(), false, None)
                 .await;
             let action = crate::speaker::AudioAction::DialogAudio {
+                relay: None,
                 url: "http://example.local/a.mp3".into(),
                 dialog_id: "d".into(),
             };
@@ -2339,7 +2423,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 600ms startup buffer glitch -> completely ignored
+        // Warn about a startup finish without advancing the queue.
         advance_and_settle(Duration::from_millis(600)).await;
         coord
             .on_playback_state(

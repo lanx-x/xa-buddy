@@ -521,11 +521,16 @@ impl AudioOutput for XiaomiAudioOutput {
     }
 
     async fn speak_native(&self, text: &str) -> Result<()> {
-        // Retry briefly in case mibrain was just restarted by a hard interrupt
+        let start_generation = self.executor.playback_generation();
+        // Retry briefly in case mibrain was just restarted by a hard interrupt,
+        // unless a newer playback/interrupt superseded this utterance.
         for attempt in 1..=3 {
             match self.executor.speak(text).await {
                 Ok(()) => return Ok(()),
-                Err(err) if attempt < 3 => {
+                Err(err)
+                    if attempt < 3
+                        && self.executor.playback_generation() == start_generation =>
+                {
                     debug!(attempt, error = %err, "mibrain TTS failed transiently; retrying");
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }

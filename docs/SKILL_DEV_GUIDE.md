@@ -135,7 +135,9 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | 请求字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `device_id` | string | 触发语音的音箱 ID（如 `lx06-a9zh56770`） |
-| `dialog_id` | string | 本次对话唯一 ID，可用于后续回传给 Core 的播报/播放接口关联同一轮对话 |
+| `session_id` | string | 语音会话编号，同一次连续对话中的多轮请求共享此值。 |
+| `backend` | string 或 null | 当前连接方式，取值 `agent` 或 `cloud`。 |
+| `dialog_id` | string | 本轮语音指令的编号，可用于后续回传给 Core 的播报/播放接口关联同一轮对话 |
 | `text` | string | 语音识别最终文本 |
 | `voiceprint_name` | string | 声纹识别昵称（未识别或不支持时为空字符串） |
 | `in_session` | bool | 是否为多轮会话中的追问（`true` 表示由底座活跃会话直接路由，无需重新命中关键词/正则） |
@@ -151,7 +153,7 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 
 ```json
 // Request
-{"device_id": "lx06-a9zh56770", "dialog_id": "dlg-1", "text": "这瓜保熟吗", "voiceprint_name": "", "in_session": false}
+{"device_id": "lx06-a9zh56770", "backend": "agent", "session_id": "chat-1", "dialog_id": "dlg-1", "text": "这瓜保熟吗", "voiceprint_name": "", "in_session": false}
 
 // Response (200 OK，单轮回复)
 {"handled": true, "reply": "我开水果摊的，能卖给你生瓜蛋子"}
@@ -686,7 +688,25 @@ cd gua-skill && zip -r ../gua-skill.zip .
 
 ### 方式 D：通过 HTTP 接口查询平台并直接部署（适合脚本 / CI / AI Agent）
 
-服务端提供部署接口（单次上传上限 **64 MiB**，自动校验 ELF / Mach-O / PE 格式与 CPU 架构）。若服务端启用了 `--admin-token`，所有请求均需附加 `Authorization: Bearer <token>`。
+服务端提供部署接口（单次上传上限 **64 MiB**，自动校验 ELF / Mach-O / PE 格式与 CPU 架构）。
+
+**鉴权说明**：默认未启用管理鉴权，可直接调用。若在 `xa-server` 的 TOML 配置文件（启动参数 `--config <path>`）顶层设置了非空 `admin_token`，则本文涉及的部署接口（`GET /api/v1/skills/deploy/info`、`POST /api/v1/skills/deploy`、`POST /api/v1/skills/install`、`PUT /api/v1/skills/{id}/binary`、`POST /api/v1/skills/rescan` 等）均需附加请求头 `Authorization: Bearer <token>`（或 Cookie `xa_admin_token=<token>`），否则返回 `401`。`admin_token` 需手动写入配置文件，不会自动生成，也无法通过接口查看：
+
+```toml
+# server.toml（顶层字段，不是 [server] 段）
+admin_token = "replace-with-a-strong-token"
+agent_reverse_secret = "replace-with-agent-secret"
+```
+
+> 同时启用 `admin_token` 时，反向连接的 `xa-agent` 必须配置 `agent_reverse_secret` 并在连接时携带该 Bearer Token，否则 `/api/v1/agent/ws` 会返回 `403`。
+
+启用鉴权后，下面各请求示例追加 `-H "Authorization: Bearer <token>"` 即可。例如：
+
+```bash
+ADMIN_TOKEN=your-token
+curl -s -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+  http://<server>:37890/api/v1/skills/deploy/info
+```
 
 #### 1) 查询服务端平台信息：`GET /api/v1/skills/deploy/info`
 
@@ -729,9 +749,36 @@ curl -X PUT http://<server>:37890/api/v1/skills/gua-skill/binary \
 
 ## 8. 调试与日志查看
 
-- **Web 实时日志**：在「技能中心」点击任意技能卡片的 **「日志」** 按钮，即可查看该技能子进程的 `stdout` / `stderr` 以及安装、启动、健康检查、崩溃退出等系统事件（每 2 秒自动刷新，保留最近 500 行）。
-- **热重载代码**：重新编译替换二进制后，直接点击卡片上的 **「重启」** 按钮即可重新读取 `skill.toml` 并重启子进程，无需重启 `xa-server`。
-- **服务端 / Docker 日志**：所有子进程日志同时透传到服务端标准输出，可直接 `docker logs -f xa-server`。
+在「运行日志 → 对话记录」展开一次对话，按轮查看技能调用、音频读取、播放完成和重新开麦。系统日志可以按音箱、连接方式、技能、分类、级别和关键词过滤。点击记录可查看字段，导出会保存符合当前条件的 JSON。对话记录导出包含匹配会话的完整可用上下文。
+
+「技能中心 → 日志」从同一份记录读取当前技能的输出和生命周期事件。清空该技能日志也会移除系统日志里带有该技能编号的记录。服务端在内存中保留最近 2,000 条，重启清空。开发时使用 `make dev-logs`，部署后使用 `docker logs -f xa-server`。控制台清空操作不影响 Docker 日志。
+
+### 技能如何写日志
+
+Rust SDK 在 `on_voice` 中自动附加音箱、连接方式、语音会话和本轮编号。在 `on_media_event` 中自动附加音箱与媒体会话编号。使用固定的事件名称、简短说明和独立的数值字段。
+
+```rust
+xa_skill_sdk::tracing::info!(event_name = "catalog.matched", count = 3, "已找到候选项");
+```
+
+使用 `tokio::spawn` 时，可用 `xa_skill_sdk::with_log_context(async move { ... })` 包住要提交的任务，继承当前调用的日志字段。跨请求常驻任务请自行决定是否需要继承。
+
+其他语言可向 stdout 或 stderr 每行输出一个 JSON 对象，及时刷新缓冲区。普通文本按 INFO 记录，来源保留在 `stream`。例如 Python 在处理语音请求时可写入以下记录。
+
+```python
+print(json.dumps({
+    "level": "INFO", "event": "clip.selected", "message": "已选择回复片段",
+    "device_id": req["device_id"], "backend": req.get("backend"),
+    "session_id": req["session_id"], "dialog_id": req["dialog_id"],
+    "fields": {"segment": 2}
+}, ensure_ascii=False), flush=True)
+```
+
+服务端按启动的子进程确定 `skill_id`。普通附加字段使用字符串、布尔值或数值。媒体协议里的 `session_id` 写日志时使用 `media_session_id`，避免与连续对话混淆。字段详见[日志查询协议](PROTOCOL.md#34-运行日志)。
+
+排查“技能已处理但没声音”时，展开“技能已处理”查看 `fields.response`。如果技能调用了 `media_play`，请传入当前请求的 `dialog_id`，确保请求与音箱状态归入同一轮。核对 `media.requested` 的曲目，再检查 `media.ack` 后是否收到 `media.started`。若出现 `media.early_finish`，可按 `playback_id` 查看后续是否恢复。仅凭结束信号无法区分缓冲、网络和解码问题。
+
+对话记录和实时事件默认显示语音识别原文。排查未命中时，先搜索识别结果，再核对触发词和标点。日志导出和 Docker 输出也会包含识别原文。服务端和 SDK 不对日志内容做脱敏。日志可能包含声纹昵称、回复、完整链接和技能自行输出的凭据，请避免在技能中记录密钥，分享前检查导出内容。
 
 ## 9. 自定义技能 UI 面板规范（可选）
 

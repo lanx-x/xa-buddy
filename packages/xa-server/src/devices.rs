@@ -428,9 +428,9 @@ impl SpeakerRegistry {
             warn!(%device_id, "reverse backend was replaced before WebSocket upgrade completed; closing");
             return;
         }
-        info!(%device_id, "remote xa-agent connected via reverse WebSocket");
+        info!(%device_id,backend="agent", "remote xa-agent connected via reverse WebSocket");
         authorized_backend.run_reverse_socket(socket).await;
-        info!(%device_id, "remote xa-agent reverse WebSocket closed");
+        info!(%device_id,backend="agent", "remote xa-agent reverse WebSocket closed");
     }
 
     pub fn sync_cloud_devices(
@@ -582,9 +582,11 @@ impl SpeakerRegistry {
         {
             bail!("接入方式已变更，请重试")
         }
+        let mode = target_mode.as_str();
         updated_record.mode = target_mode;
         self.insert_and_start(updated_record);
         self.persist()?;
+        info!(event_name="speaker.switched",%device_id,backend=mode,"已切换音箱连接方式");
         self.get_summary(device_id)
             .ok_or_else(|| anyhow::anyhow!("device `{device_id}` disappeared after mode switch"))
     }

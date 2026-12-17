@@ -31,6 +31,7 @@ pub enum AudioAction {
         interrupt_first: bool,
     },
     DialogAudio {
+        relay: Option<crate::audio_proxy::AudioProxy>,
         url: String,
         dialog_id: String,
     },
@@ -90,9 +91,20 @@ async fn execute_audio_item(
     let is_proactive_foreground = item.source == TriggerSource::Proactive;
     let wait_for_eof = matches!(item.action, AudioAction::PlayUrl { .. });
 
+    xa_log::set("device_id", device_id);
+    xa_log::set("backend", item.backend.mode().as_str());
+    let playback_id = format!("reply-{}", uuid::Uuid::new_v4());
+    if !matches!(item.action, AudioAction::Speak { .. }) {
+        xa_log::set("playback_id", playback_id.clone());
+    }
     // Register only once the item leaves the queue. The speaker fetches it after ACK.
     let relayed = match &item.action {
-        AudioAction::PlayUrl {
+        AudioAction::DialogAudio {
+            relay: Some(proxy),
+            url,
+            ..
+        }
+        | AudioAction::PlayUrl {
             relay: Some(proxy),
             url,
             ..
@@ -122,7 +134,9 @@ async fn execute_audio_item(
             dialog_id,
             interrupt_first,
         } => {
-            item.backend
+            info!(event_name="tts.requested",%device_id,"请求文字播报");
+            let result = item
+                .backend
                 .speak(SpeakCmd {
                     text: text.clone(),
                     meta: RoutingMeta {
@@ -132,15 +146,21 @@ async fn execute_audio_item(
                     },
                     interrupt_first: *interrupt_first,
                 })
-                .await
+                .await;
+            if result.is_ok() {
+                info!(event_name = "tts.ack", "音箱已确认播报命令");
+            }
+            result
         }
-        AudioAction::DialogAudio { url, dialog_id } => {
-            let id = format!("reply-{}", uuid::Uuid::new_v4());
+        AudioAction::DialogAudio { url, dialog_id, .. } => {
+            let (url, _lease) = relayed.unwrap_or_else(|| (url.clone(), None));
+            let id = playback_id;
             let Some(finished) = playback
                 .and_then(|coord| coord.watch_dialog_audio(device_id, dialog_id, id.clone()))
             else {
                 bail!("audio reply dialog no longer active");
             };
+            info!(event_name="playback.requested",%device_id,"请求播放回复音频");
             item.backend
                 .play_url(PlayUrlCmd {
                     url: url.clone(),
@@ -153,15 +173,17 @@ async fn execute_audio_item(
                     seek_ms: None,
                 })
                 .await?;
+            tracing::debug!(event_name = "playback.ack", "音箱已确认播放命令");
             // PlayUrl ACK only confirms dispatch. Keep the queue leased through EOF.
             match tokio::time::timeout(Duration::from_secs(300), finished).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => info!(event_name="playback.finished",%device_id,"回复音频播放完成"),
                 Ok(Err(_)) => bail!("audio reply dialog interrupted"),
                 Err(_) => {
                     let _ = item
                         .backend
                         .playback_ctrl(xa_agent_protocol::PlaybackAction::GetStatus)
                         .await;
+                    warn!(event_name="playback.timeout",%device_id,"等待播放结束超时");
                     bail!("unconfirmed playback completion");
                 }
             }
@@ -173,11 +195,12 @@ async fn execute_audio_item(
             interrupt_first,
             ..
         } => {
-            let id = format!("reply-{}", uuid::Uuid::new_v4());
+            let id = playback_id;
             let (url, lease) = relayed.unwrap_or_else(|| (url.clone(), None));
             if let Some(coord) = playback {
                 coord.start_clip(id.clone(), lease);
             }
+            info!(event_name="playback.requested",%device_id,"请求播放短音频");
             let res = item
                 .backend
                 .play_url(PlayUrlCmd {
@@ -298,6 +321,8 @@ impl SpeakerRuntime {
             }
         }
         info!(
+            category = "system",
+            event_name = "dnd.updated",
             enabled = policy.enabled,
             days_enabled = policy.schedule.values().filter(|s| s.enabled).count(),
             "updated global DND policy"
@@ -357,7 +382,9 @@ impl SpeakerRuntime {
         for (id, h) in speakers {
             if h.conversation.active_skill(&id).as_deref() == Some(skill) {
                 h.reset().await;
-                h.conversation.clear(&id, devices.get_backend(&id)).await;
+                h.conversation
+                    .end(&id, devices.get_backend(&id), "skill_stopped")
+                    .await;
                 if let Some(p) = &h.focus {
                     p.end_foreground_dialog(&id, "", devices.get_backend(&id));
                 }
@@ -368,7 +395,7 @@ impl SpeakerRuntime {
         let handle = self.queues.lock().unwrap().remove(id);
         if let Some(h) = handle {
             h.reset().await;
-            h.conversation.clear(id, None).await;
+            h.conversation.end(id, None, "offline").await;
             if let Some(p) = &h.focus {
                 p.on_device_offline(id).await
             }
@@ -455,6 +482,21 @@ impl SpeakerRuntime {
         let id = backend.device_id();
         let total = actions.len();
         for (index, step) in actions.into_iter().enumerate() {
+            let action = match &step {
+                Step::Speak { .. } => "speak",
+                Step::Audio { .. } => "audio",
+                Step::SetVolume { .. } => "set_volume",
+                Step::Pause {} => "pause",
+                Step::Resume {} => "resume",
+                Step::Stop {} => "stop",
+            };
+            info!(
+                event_name = "action.started",
+                action,
+                step = index + 1,
+                total,
+                "执行技能动作"
+            );
             match step {
                 Step::Speak { text } => {
                     let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
@@ -477,11 +519,10 @@ impl SpeakerRuntime {
                     }
                 }
                 Step::Audio { url } => {
-                    let (url, _lease) = proxy
-                        .register(xa_skill_protocol::VoiceReplyAudio { url, direct: false })?;
                     self.submit(
                         backend.clone(),
                         AudioAction::DialogAudio {
+                            relay: Some(proxy.clone()),
                             url,
                             dialog_id: dialog_id.into(),
                         },

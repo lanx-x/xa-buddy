@@ -714,7 +714,7 @@ async fn api_deploy_skill_binary(
     }
     match state.skills.deploy_skill_binary(&id, &body).await {
         Ok(summary) => {
-            info!(skill_id = %id, bytes = body.len(), "deployed custom skill binary via HTTP API");
+            info!(category="skill",skill_id = %id, bytes = body.len(), "deployed custom skill binary via HTTP API");
             Json(serde_json::json!({
                 "ok": true,
                 "skill": summary,
@@ -755,7 +755,11 @@ async fn api_get_skill_logs(
         return resp;
     }
     let tail = q.tail.unwrap_or(200);
-    let logs = state.skills.get_logs(&id, tail);
+    let logs = state.log_hub.query(&crate::log_hub::LogQuery {
+        skill_id: Some(id.clone()),
+        tail: Some(tail),
+        ..Default::default()
+    });
     Json(serde_json::json!({
         "skill_id": id,
         "logs": logs,
@@ -771,7 +775,7 @@ async fn api_clear_skill_logs(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    state.skills.clear_logs(&id);
+    state.log_hub.clear(Some(&id));
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1051,7 +1055,7 @@ async fn api_http_push(
         } else {
             priority::REMINDER
         });
-        info!(device_id = %resolved_device_id, force = req.force, prio, "http api speak request");
+        info!(category="playback",device_id = %resolved_device_id, force = req.force, prio, "http api speak request");
         return match state
             .speaker_runtime
             .submit(
@@ -1085,7 +1089,7 @@ async fn api_http_push(
         } else {
             priority::MUSIC
         });
-        info!(device_id = %resolved_device_id, force = req.force, prio, "http api play_url request");
+        info!(category="playback",device_id = %resolved_device_id, force = req.force, prio, "http api play_url request");
         return match state
             .speaker_runtime
             .submit(
@@ -1279,7 +1283,7 @@ async fn internal_update_triggers(
         Ok(()) => {
             info!(
                 %skill_id,
-                keywords = kw_count,
+                category="skill",keywords = kw_count,
                 regex = re_count,
                 "synced dynamic skill triggers to core"
             );
@@ -1339,11 +1343,14 @@ async fn internal_speak(
     let dev_id = backend.device_id().to_string();
     let mode = backend.mode();
     let text_preview: String = req.text.chars().take(120).collect();
-    info!(%skill_id, device_id = %dev_id, ?mode, force = req.force, prio, text = %text_preview, "internal speak request");
+    info!(category="playback",%skill_id, device_id = %dev_id, backend=mode.as_str(), force = req.force, prio, text = %text_preview, "internal speak request");
 
-    match state
-        .speaker_runtime
-        .submit(
+    let ids = state
+        .skills
+        .callback_log_fields(&dev_id, &skill_id, req.dialog_id.as_deref());
+    match xa_log::scope(
+        ids,
+        state.speaker_runtime.submit(
             backend,
             AudioAction::Speak {
                 text: req.text,
@@ -1353,11 +1360,12 @@ async fn internal_speak(
             prio,
             source,
             req.force,
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(outcome) => {
-            info!(%skill_id, device_id = %dev_id, ?mode, accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "internal speak completed");
+            info!(category="playback",%skill_id, device_id = %dev_id, backend=mode.as_str(), accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "internal speak completed");
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
                 device_id: dev_id,
@@ -1369,7 +1377,7 @@ async fn internal_speak(
             Json(outcome).into_response()
         }
         Err(err) => {
-            warn!(%skill_id, device_id = %dev_id, ?mode, error = %err, "internal speak failed");
+            warn!(category="playback",%skill_id, device_id = %dev_id, backend=mode.as_str(), error = %err, "internal speak failed");
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
                 device_id: dev_id,
@@ -1383,33 +1391,15 @@ async fn internal_speak(
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct ServerLogsQuery {
-    #[serde(default)]
-    tail: Option<usize>,
-    #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
-    level: Option<String>,
-    #[serde(default)]
-    q: Option<String>,
-}
-
 async fn api_get_server_logs(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<ServerLogsQuery>,
+    Query(query): Query<crate::log_hub::LogQuery>,
 ) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let tail = query.tail.unwrap_or(300);
-    let logs = state.log_hub.query(
-        tail,
-        query.category.as_deref(),
-        query.level.as_deref(),
-        query.q.as_deref(),
-    );
+    let logs = state.log_hub.query(&query);
     Json(serde_json::json!({ "logs": logs })).into_response()
 }
 
@@ -1417,7 +1407,7 @@ async fn api_clear_server_logs(State(state): State<AppState>, headers: HeaderMap
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    state.log_hub.clear();
+    state.log_hub.clear(None);
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1446,18 +1436,17 @@ async fn internal_play_url(
         priority::MUSIC
     });
 
-    let safe_url = if req.direct {
-        redact_url_for_log(&req.url)
-    } else {
-        "[relay]".into()
-    };
+    let url = req.url.clone();
     let dev_id = backend.device_id().to_string();
     let mode = backend.mode();
-    info!(%skill_id, device_id = %dev_id, ?mode, force = req.force, prio, url = %safe_url, "internal play_url request");
+    info!(category="playback",%skill_id, device_id = %dev_id, backend=mode.as_str(), force = req.force, prio, direct = req.direct, "internal play_url request");
 
-    match state
-        .speaker_runtime
-        .submit(
+    let ids = state
+        .skills
+        .callback_log_fields(&dev_id, &skill_id, req.dialog_id.as_deref());
+    match xa_log::scope(
+        ids,
+        state.speaker_runtime.submit(
             backend,
             AudioAction::PlayUrl {
                 relay: (!req.direct).then(|| state.audio_proxy.clone()),
@@ -1468,56 +1457,35 @@ async fn internal_play_url(
             prio,
             source,
             req.force,
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(outcome) => {
-            info!(%skill_id, device_id = %dev_id, ?mode, accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "internal play_url completed");
+            info!(category="playback",%skill_id, device_id = %dev_id, backend=mode.as_str(), accepted = outcome.accepted, skipped = ?outcome.skipped_reason, "internal play_url completed");
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
                 device_id: dev_id,
                 action: "play_url".to_string(),
-                detail: safe_url,
+                detail: url,
                 accepted: outcome.accepted,
                 skipped_reason: outcome.skipped_reason.clone(),
             });
             Json(outcome).into_response()
         }
         Err(err) => {
-            warn!(%skill_id, device_id = %dev_id, ?mode, error = %err, "internal play_url failed");
+            warn!(category="playback",%skill_id, device_id = %dev_id, backend=mode.as_str(), error = %err, "internal play_url failed");
             let _ = state.sse_tx.send(SseEvent::AudioDispatch {
                 skill_id: skill_id.clone(),
                 device_id: dev_id,
                 action: "play_url".to_string(),
-                detail: safe_url,
+                detail: url,
                 accepted: false,
                 skipped_reason: Some(err.to_string()),
             });
             json_error(StatusCode::BAD_GATEWAY, err.to_string())
         }
     }
-}
-
-fn redact_url_for_log(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    let masked: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=') {
-                let kl = k.to_ascii_lowercase();
-                if matches!(
-                    kl.as_str(),
-                    "api_key" | "x-plex-token" | "p" | "token" | "t"
-                ) {
-                    return format!("{k}=***");
-                }
-            }
-            pair.to_string()
-        })
-        .collect();
-    format!("{base}?{}", masked.join("&"))
 }
 
 async fn internal_media_play(
@@ -1534,50 +1502,57 @@ async fn internal_media_play(
         Err(resp) => return resp,
     };
     let dev_id = backend.device_id().to_string();
-    let safe_url = redact_url_for_log(&req.url);
-    let coord = state.speaker_runtime.focus(&dev_id);
-    let owner = skill_id.clone();
-    let source = if req.dialog_id.is_some() {
-        TriggerSource::Voice
-    } else {
-        TriggerSource::Proactive
-    };
-    if source == TriggerSource::Proactive
-        && !req.force
-        && state.speaker_runtime.queue_snapshot().dnd_active_now
-    {
-        return Json(xa_skill_protocol::CoreMediaPlayOutcome {
-            accepted: false,
-            session_id: req.session_id,
-            skipped_reason: Some("dnd_active".into()),
-        })
-        .into_response();
-    }
-    match state
-        .speaker_runtime
-        .run(&dev_id, source, priority::MUSIC, async move {
-            coord.play_media(&owner, backend, req).await
-        })
-        .await
-        .map_err(|err| err.to_string())
-        .and_then(|r| r)
-    {
-        Ok(outcome) => {
-            let _ = state.sse_tx.send(SseEvent::AudioDispatch {
-                skill_id: skill_id.clone(),
-                device_id: dev_id,
-                action: "media_play".to_string(),
-                detail: safe_url,
-                accepted: outcome.accepted,
-                skipped_reason: outcome.skipped_reason.clone(),
-            });
-            Json(outcome).into_response()
+    let mut fields = state
+        .skills
+        .callback_log_fields(&dev_id, &skill_id, req.dialog_id.as_deref());
+    fields.insert("backend".into(), backend.mode().as_str().into());
+    xa_log::scope(fields, async move {
+        let url = req.url.clone();
+        let coord = state.speaker_runtime.focus(&dev_id);
+        let owner = skill_id.clone();
+        let source = if req.dialog_id.is_some() {
+            TriggerSource::Voice
+        } else {
+            TriggerSource::Proactive
+        };
+        if source == TriggerSource::Proactive
+            && !req.force
+            && state.speaker_runtime.queue_snapshot().dnd_active_now
+        {
+            info!(category="playback",event_name="media.rejected",reason="dnd_active",title=%req.title,"勿扰时段，未播放媒体");
+            return Json(xa_skill_protocol::CoreMediaPlayOutcome {
+                accepted: false,
+                session_id: req.session_id,
+                skipped_reason: Some("dnd_active".into()),
+            })
+            .into_response();
         }
-        Err(err) => {
-            warn!(%skill_id, device_id = %dev_id, error = %err, "internal media/play failed");
-            json_error(StatusCode::BAD_GATEWAY, err)
+        match state
+            .speaker_runtime
+            .run(&dev_id, source, priority::MUSIC, async move {
+                coord.play_media(&owner, backend, req).await
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|r| r)
+        {
+            Ok(outcome) => {
+                let _ = state.sse_tx.send(SseEvent::AudioDispatch {
+                    skill_id: skill_id.clone(),
+                    device_id: dev_id,
+                    action: "media_play".to_string(),
+                    detail: url,
+                    accepted: outcome.accepted,
+                    skipped_reason: outcome.skipped_reason.clone(),
+                });
+                Json(outcome).into_response()
+            }
+            Err(err) => {
+                warn!(category="playback",event_name="media.failed",error=%err,"媒体播放请求失败");
+                json_error(StatusCode::BAD_GATEWAY, err)
+            }
         }
-    }
+    }).await
 }
 
 async fn internal_media_stop(

@@ -2299,6 +2299,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xa-log"
+version = "0.1.5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "xa-server"
 version = "0.1.5"
 dependencies = [
@@ -2323,6 +2334,7 @@ dependencies = [
  "uuid",
  "xa-agent-protocol",
  "xa-backend",
+ "xa-log",
  "xa-skill-protocol",
  "zip",
 ]
@@ -2383,6 +2395,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "xa-log",
  "xa-skill-protocol",
 ]
 

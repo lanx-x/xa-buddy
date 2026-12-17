@@ -51,7 +51,8 @@ impl SpeakerHandle {
             conversation,
         })
     }
-    pub(super) async fn request(&self, work: Work) -> Result<()> {
+    pub(super) async fn request(&self, mut work: Work) -> Result<()> {
+        work.run = Box::pin(xa_log::inherit(work.run));
         self.tx
             .try_send(Message::Request(work))
             .map_err(|_| anyhow::anyhow!("speaker queue unavailable"))

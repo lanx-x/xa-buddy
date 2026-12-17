@@ -2,6 +2,7 @@ use std::{sync::Arc, time::Duration};
 use tracing::{info, warn};
 #[derive(Debug, Clone)]
 struct ActiveVoiceSession {
+    context: xa_log::Fields,
     skill_id: String,
     generation: u64,
     expires_at: tokio::time::Instant,
@@ -38,6 +39,17 @@ impl Conversation {
             .map(|s| s.skill_id.clone())
     }
 
+    pub fn session_id(&self) -> Option<String> {
+        self.sessions
+            .read()
+            .ok()?
+            .as_ref()?
+            .context
+            .get("session_id")?
+            .as_str()
+            .map(String::from)
+    }
+
     /// Checks whether `generation` is still the current unexpired session on `device_id`.
     pub fn is_generation_current(&self, _device_id: &str, generation: u64) -> bool {
         let now = tokio::time::Instant::now();
@@ -64,6 +76,7 @@ impl Conversation {
         {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             *guard = Some(ActiveVoiceSession {
+                context: xa_log::current(),
                 skill_id: skill_id.clone(),
                 generation,
                 expires_at,
@@ -72,8 +85,7 @@ impl Conversation {
         info!(
             %device_id,
             %skill_id,
-            timeout_secs = timeout.as_secs(),
-            "activated multi-turn voice session"
+            event_name="session.started", "已开启连续对话"
         );
         if let Some(ref drv) = backend {
             if let Err(err) = drv.set_voice_capture(true).await {
@@ -105,6 +117,11 @@ impl Conversation {
             }
             session.expires_at = deadline;
         }
+        info!(
+            event_name = "session.waiting",
+            timeout_secs = timeout.as_secs(),
+            "等待用户回答"
+        );
         self.schedule_expiry(device_id.to_owned(), generation, deadline, Some(backend));
     }
 
@@ -125,14 +142,16 @@ impl Conversation {
                     .map(|s| s.generation == generation && s.expires_at == deadline)
                     .unwrap_or(false)
                 {
-                    guard.take();
-                    true
+                    guard.take()
                 } else {
-                    false
+                    None
                 }
             };
-            if expired {
-                info!(%device_id, "multi-turn voice session timed out");
+            if let Some(prev) = expired {
+                xa_log::with_fields(
+                    prev.context,
+                    || info!(event_name="session.timeout",%device_id,"等待回答超时，会话结束"),
+                );
                 if let Some(ref drv) = backend {
                     let _ = drv.set_voice_capture(false).await;
                 }
@@ -141,20 +160,34 @@ impl Conversation {
     }
 
     /// Clears any active voice session on `device_id` and disables edge voice capture.
+    #[cfg(test)]
     pub async fn clear(
         &self,
         device_id: &str,
         backend: Option<Arc<dyn xa_backend::SpeakerBackend>>,
+    ) {
+        self.end(device_id, backend, "reset").await
+    }
+    pub async fn end(
+        &self,
+        device_id: &str,
+        backend: Option<Arc<dyn xa_backend::SpeakerBackend>>,
+        reason: &str,
     ) {
         let removed = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             guard.take()
         };
         if let Some(prev) = removed {
-            info!(
-                %device_id,
-                skill_id = %prev.skill_id,
-                "cleared multi-turn voice session"
+            let current = xa_log::current();
+            let context = if current.get("session_id") == prev.context.get("session_id") {
+                current
+            } else {
+                prev.context
+            };
+            xa_log::with_fields(
+                context,
+                || info!(event_name="session.ended",%device_id,skill_id=%prev.skill_id,%reason,"已结束连续对话"),
             );
             if let Some(ref drv) = backend {
                 let _ = drv.set_voice_capture(false).await;

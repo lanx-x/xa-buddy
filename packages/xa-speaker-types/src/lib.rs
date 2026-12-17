@@ -76,6 +76,15 @@ pub enum BackendKind {
     Cloud,
 }
 
+impl BackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
 /// One datagram sent from the speaker's local network.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -32,6 +32,14 @@ pub enum ProtocolError {
 }
 
 pub use xa_speaker_types::*;
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreemptCounts {
+    pub speech: u32,
+    pub display: u32,
+    pub other: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub device_id: String,
@@ -118,6 +126,8 @@ pub enum AgentMessage {
     },
     /// Observability event for edge voice interception / input provider diagnostics.
     PreemptEvent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counts: Option<PreemptCounts>,
         stage: String,
         #[serde(default)]
         dialog_id: String,

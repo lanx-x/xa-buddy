@@ -56,6 +56,9 @@ pub struct SkillCron {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VoiceInvokeRequest {
+    pub backend: Option<BackendKind>,
+    /// Correlates all turns of this conversation.
+    pub session_id: String,
     pub device_id: String,
     pub dialog_id: String,
     pub text: String,
@@ -364,6 +367,8 @@ mod tests {
     #[test]
     fn voice_invoke_roundtrip() {
         let req = VoiceInvokeRequest {
+            backend: Some(BackendKind::Agent),
+            session_id: "session".into(),
             device_id: "lx06-1".into(),
             dialog_id: "dlg-1".into(),
             text: "唤醒台式机".into(),

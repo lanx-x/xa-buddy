@@ -70,6 +70,7 @@ pub enum BackendEvent {
         dialog_id: String,
     },
     PreemptEvent {
+        counts: Option<xa_agent_protocol::PreemptCounts>,
         device_id: String,
         stage: String,
         dialog_id: String,

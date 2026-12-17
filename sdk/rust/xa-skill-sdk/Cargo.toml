@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+xa-log.workspace = true
 xa-skill-protocol.workspace = true
 
 anyhow.workspace = true

@@ -16,7 +16,7 @@ import websockets
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL = '''#!/usr/bin/env python3
-import json, os
+import json, os, sys, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Paths must still refer to the server data tree after changing into the skill directory.
@@ -35,6 +35,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert req['session_id']
+        print('diagnostic on stderr',file=sys.stderr,flush=True)
+        print(json.dumps(dict(level="WARN", event="fixture.notice",message="test notice",
+             skill_id="wrong", fields={"authorization":"Bearer SECRET_VALUE","text":req["text"]})), flush=True)
+        if req['text']=='quiz music':
+            body = dict(device_id=req['device_id'],dialog_id=req['dialog_id'],
+                        title='Test song',duration_sec=218,url='https://example.local/music.mp3')
+            call = urllib.request.Request(os.environ['XA_CORE_API_URL']+'/media/play',
+                data=json.dumps(body).encode(),headers={'Content-Type':'application/json',
+                'Authorization':'Bearer '+os.environ['XA_SKILL_SECRET']})
+            with urllib.request.urlopen(call,timeout=3) as response:
+                assert json.load(response)['accepted']
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"handled":true}')
+            return
         name = 'two' if req.get('in_session') else 'one'
         self.send_response(200)
         self.send_header('Content-Type','application/json')
@@ -86,9 +102,36 @@ async def exercise(base):
                    speaker_caps=dict(inputs=[], outputs=['media_url'], reopen_mic=True,
                                      capture_all=True, send_udp=False))
         await expect('sync_voice_triggers')
+        # Subscribe after connection. The first playback change must not imply a new connection.
+        events = urllib.request.urlopen(base+'/api/v1/events', timeout=3)
+        def read_turn():
+            seen = []
+            for line in events:
+                if not line.startswith(b'data:'):
+                    continue
+                row = json.loads(line[5:])
+                kind = row['event_type']
+                if kind == 'device_status':
+                    assert row['change'] == 'playback', row
+                    seen.append(row['playback_status'])
+                elif kind in ('voice_received', 'mic_opened', 'voice_activity'):
+                    seen.append(kind)
+                    assert row['dialog_id'] == turn
+                    if kind == 'voice_received':
+                        assert row['text'] == phrase
+                    if kind == 'voice_activity':
+                        assert not row['failed'] and row['matched_skill'] == 'quiz'
+                        return seen
+            raise AssertionError('missing turn result')
+
         for turn, phrase in [('one', 'quiz'), ('two', '答案')]:
+            await send('preempt_event', stage='suppressed', dialog_id=turn)
             await send('voice_command', dialog_id=turn, text=phrase)
+            await send('preempt_event', stage='dialog_finish', dialog_id=turn,
+                       counts=dict(speech=50, display=50, other=1))
             play = await expect('play_url')
+            await send('playback_state', status='playing', event='state_changed',
+                       playback_id=play['playback_id'])
             url = play['url']
             assert url.startswith(base + '/audio/reply/'), url
             assert await asyncio.to_thread(fetch, url) == f'/{turn}.mp3'.encode()
@@ -99,12 +142,63 @@ async def exercise(base):
             if turn == 'one':
                 await expect('reopen_mic')
             await expect(None, .5)
+            expected = ['voice_received', 'playing', 'idle']
+            if turn == 'one':
+                expected.append('mic_opened')
+            seen = await asyncio.to_thread(read_turn)
+            assert seen == expected + ['voice_activity'], seen
             try:
                 await asyncio.to_thread(fetch, url)
                 raise AssertionError('expired audio still available')
             except HTTPError as exc:
                 assert exc.code == 404
 
+        events.close()
+
+        def logs(query=''):
+            return json.loads(fetch(base+'/api/v1/logs?tail=2000&'+query))['logs']
+
+        entries = await asyncio.to_thread(logs)
+        assert len([e for e in entries if e['event']=='preempt.suppressed' and e['level']=='INFO']) == 2
+        summaries = [e for e in entries if e['event']=='preempt.summary']
+        assert len(summaries)==2 and all(e['level']=='DEBUG' and e['fields']['total']==101 for e in summaries)
+        assert any(e['fields'].get('authorization')=='Bearer SECRET_VALUE' for e in entries)
+        assert [e['fields']['text'] for e in entries if e['event']=='dialog.started'] == ['quiz', '答案']
+        assert any(e['level']=='INFO' and e.get('stream')=='stderr' and e['message']=='diagnostic on stderr' for e in entries)
+        notices = await asyncio.to_thread(logs,'skill_id=quiz&level=WARN&event=fixture.notice')
+        assert len(notices)==2 and all(e['level']=='WARN' for e in notices)
+        conversations = await asyncio.to_thread(logs,'conversations=true&device_id=speaker-01&backend=agent')
+        starts = [e for e in conversations if e['event']=='dialog.started']
+        assert [e['dialog_id'] for e in starts]==['one','two'], starts
+        assert starts[0]['session_id']==starts[1]['session_id']
+        for turn in ('one','two'):
+            rows = [e for e in conversations if e['dialog_id']==turn]
+            events = [e['event'] for e in rows]
+            assert events.index('audio.registered') < events.index('audio.response') < events.index('playback.finished') < events.index('audio.revoked'), events
+            ids = {e['playback_id'] for e in rows if e['event'] in ('audio.registered','audio.response','playback.finished','audio.revoked')}
+            assert len(ids)==1, ids
+            if turn=='one':
+                assert events.index('mic.opened')>events.index('playback.finished')
+            else:
+                assert 'mic.opened' not in events
+        skill = json.loads(fetch(base+'/api/v1/skills/quiz/logs'))['logs']
+        assert set(e['id'] for e in skill)==set(e['id'] for e in entries if e.get('skill_id')=='quiz')
+        with urllib.request.urlopen(base+'/api/v1/events', timeout=3) as stream:
+            await send('voice_command', dialog_id='miss', text='没有触发的语句', voiceprint_name='测试用户')
+            await expect(None, .5)
+            def read_activity():
+                for line in stream:
+                    if line.startswith(b'data:'):
+                        data = json.loads(line[5:])
+                        if data.get('dialog_id') == 'miss' and 'matched_skill' in data:
+                            return data
+                raise AssertionError('missing voice activity')
+            activity = await asyncio.to_thread(read_activity)
+            assert activity['text']=='没有触发的语句' and activity['voiceprint_name']=='测试用户'
+            assert activity['matched_skill'] is None
+        missed = logs('conversations=true&dialog_id=miss')
+        assert any(e['event']=='dialog.started' and e['fields']['text']=='没有触发的语句' and e['fields']['voiceprint_name']=='测试用户' for e in missed), missed
+        assert any(e['event']=='dialog.finished' and not e['fields']['handled'] for e in missed), missed
         await send('voice_command', dialog_id='interrupted', text='quiz')
         pending = await expect('play_url')
         await send('voice_command', dialog_id='stop', text='停止')
@@ -117,6 +211,31 @@ async def exercise(base):
             raise AssertionError('cancelled relay still available')
         except HTTPError as exc:
             assert exc.code == 404
+        assert any(e['event']=='dialog.cancelled' for e in logs('dialog_id=interrupted'))
+        await send('voice_command', dialog_id='music', text='quiz music')
+        track = await expect('play_url')
+        await expect('dialog_finished')
+        def media_rows():
+            return logs('conversations=true&dialog_id=music&skill_id=quiz')
+        rows = media_rows()
+        assert [e['event'] for e in rows if e['event'].startswith('media.')] == ['media.requested','media.ack'], rows
+        response = next(e['fields']['response'] for e in rows if e['event']=='skill.responded')
+        assert response['handled'] and not response.get('reply') and not response.get('actions')
+        await send('playback_state', status='idle', event='finished', playback_id=track['playback_id'])
+        await expect(None,.2)
+        warning = next(e for e in media_rows() if e['event']=='media.early_finish')
+        assert warning['level']=='WARN' and warning['fields']['title']=='Test song'
+        assert warning['fields']['duration_sec']==218 and not warning['fields']['reported_playing']
+        for _ in range(2):
+            await send('playback_state', status='playing', event='state_changed', playback_id=track['playback_id'])
+        await expect(None,.2)
+        rows = media_rows()
+        assert len({e['session_id'] for e in rows}) == 1
+        assert [e['event'] for e in rows if e['event'].startswith('media.')] == [
+            'media.requested','media.ack','media.early_finish','media.started']
+        assert all(e['playback_id']==track['playback_id'] for e in rows if e['event'].startswith('media.'))
+        urllib.request.urlopen(urllib.request.Request(base+'/api/v1/skills/quiz/logs',method='DELETE')).close()
+        assert not logs('skill_id=quiz') and logs()
 
 
 async def main():
