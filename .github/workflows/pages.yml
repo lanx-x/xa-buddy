@@ -5,7 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "packages/xa-web/**"
-      - "packages/xa-server/xa-skill/*/ui/**"
+      - "docs/SKILL_DEV_GUIDE.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

@@ -47,9 +47,10 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install 'websockets>=14'
-      - run: cargo build -p xa-server -p xa-skill-webhook --locked
+      - run: python scripts/presets.py --check
+      - run: python -m unittest discover -s tests -p test_presets.py
+      - run: cargo build -p xa-server --locked
       - run: python tests/integration/dialog_audio.py
-      - run: python tests/integration/webhook_audio.py
       - run: python tests/integration/skill_callbacks.py
 
   xa-voice:

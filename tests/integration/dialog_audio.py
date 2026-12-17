@@ -45,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
         assert req['session_id']
         if req['text']=='quiz deny':
             call=urllib.request.Request(os.environ['XA_CORE_API_URL']+'/actions',
-                data=json.dumps(dict(device_id=req['device_id'],action=dict(type='speak',text='bad'))).encode(),
+                data=json.dumps(dict(device_id=req['device_id'],actions=[dict(type='speak',text='bad')])).encode(),
                 headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['XA_SKILL_SECRET'],
                          'x-xa-panel':'spoofed'})
             try: urllib.request.urlopen(call,timeout=3)
@@ -278,7 +278,7 @@ entrypoint="bin/dev-test"
         (quiz / 'bin').mkdir(parents=True)
         (quiz / 'skill.toml').write_text('''id="quiz"
 name="Quiz"
-permissions=["play_media","panel","media_control"]
+permissions=["play_media","media_control"]
 version="0.1.0"
 setup='test -d "$XA_DATA_DIR" && test "$XA_CONFIG_PATH" = "$XA_DATA_DIR/config.json" && test -f skill.toml'
 entrypoint="bin/quiz"
@@ -294,7 +294,7 @@ keywords=["quiz"]
             sock.bind(('127.0.0.1', 0))
             addr = '127.0.0.1:%d' % sock.getsockname()[1]
         base = 'http://' + addr
-        env = dict(XA_SKILL_GRANTS='{"quiz":["play_media","panel"]}',NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
+        env = dict(XA_SKILL_GRANTS='{"quiz":["play_media"]}',NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
         server = subprocess.Popen([ROOT / 'target/debug/xa-server', '--bind', addr,
                                    '--data-dir', 'data', '--skills-dir', 'skills'], cwd=tmp, env=env)
         try:

@@ -143,15 +143,7 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn default_skills_dir() -> PathBuf {
-    let local = PathBuf::from("skills");
-    if local.is_dir() {
-        return local;
-    }
-    let monorepo = PathBuf::from("packages/xa-server/xa-skill");
-    if monorepo.is_dir() {
-        return monorepo;
-    }
-    local
+    PathBuf::from("skills")
 }
 
 fn default_voice_interrupt_mode() -> InterruptMode {

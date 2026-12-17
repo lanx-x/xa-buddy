@@ -32,7 +32,6 @@ pub enum TriggerSource {
 pub enum Invocation<'a> {
     Voice(&'a str),
     Media(&'a str, u64),
-    Panel,
     Proactive,
 }
 
@@ -488,7 +487,7 @@ impl SpeakerRuntime {
             _ => Step::validate_non_voice(&actions),
         }
         .map_err(anyhow::Error::msg)?;
-        let source = if matches!(invoke, Invocation::Proactive | Invocation::Panel) {
+        let source = if matches!(invoke, Invocation::Proactive) {
             TriggerSource::Proactive
         } else {
             TriggerSource::Voice
@@ -535,131 +534,146 @@ impl SpeakerRuntime {
         let id = backend.device_id();
         let total = prepared.len();
         for (index, (step, audio, udp_target)) in prepared.into_iter().enumerate() {
-            if source == TriggerSource::Proactive {
-                anyhow::ensure!(
-                    !is_in_dnd_window(&self.get_dnd(), Local::now().time()),
-                    "dnd_active"
-                );
-            }
-            let name = serde_json::to_value(&step)?["type"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            info!(event_name="action.started",action=%name,step=index+1,total,"执行技能动作");
-            match step {
-                Step::Speak { text, .. } => {
-                    let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
-                    let duration = estimate_tts_duration(&text);
-                    let outcome = self
-                        .submit(
-                            backend.clone(),
-                            AudioAction::Speak {
-                                text,
-                                dialog_id: dialog.clone(),
-                                interrupt_first: cloud && dialog.is_some(),
-                            },
-                            priority,
-                            source,
-                            false,
-                        )
-                        .await?;
-                    anyhow::ensure!(outcome.accepted, "播报被跳过 {:?}", outcome.skipped_reason);
-                    if cloud && index + 1 < total {
-                        tokio::time::sleep(duration).await;
-                    }
-                }
-                Step::Audio { .. } => {
-                    let clip = Clip::Skill(proxy.clone(), audio.unwrap());
-                    let action = if let Some(dialog_id) = dialog.clone() {
-                        AudioAction::DialogAudio { clip, dialog_id }
-                    } else {
-                        AudioAction::PlayUrl {
-                            clip,
-                            dialog_id: None,
-                            interrupt_first: false,
-                        }
-                    };
-                    let outcome = self
-                        .submit(backend.clone(), action, priority, source, false)
-                        .await?;
-                    anyhow::ensure!(outcome.accepted, "播放被跳过 {:?}", outcome.skipped_reason);
-                }
-                Step::PlayMedia {
-                    title,
-                    duration_sec,
-                    seek_ms,
-                    resumable,
-                    ..
-                } => {
-                    let (session_id, ticket) = match invoke {
-                        Invocation::Media(s, t) => (Some(s.to_owned()), Some(t)),
-                        _ => (None, None),
-                    };
-                    let focus = self.focus(id);
-                    let owner = access.id.clone();
-                    let reserved = access.media_id.clone();
-                    let target = backend.clone();
-                    let proxy = proxy.clone();
-                    let dialog_id = dialog.clone();
-                    let outcome = self
-                        .run(id, source, priority::MUSIC, async move {
-                            let (url, lease) = proxy.register(audio.unwrap(), true)?;
-                            let req = CoreMediaPlayRequest {
-                                session_id,
-                                url,
-                                title,
-                                duration_sec,
-                                seek_ms,
-                                resumable,
-                                dialog_id,
-                            };
-                            focus
-                                .play_bound(&owner, target, req, reserved, ticket, lease)
-                                .await
-                                .map_err(anyhow::Error::msg)
-                        })
-                        .await??;
+            async {
+                if source == TriggerSource::Proactive {
                     anyhow::ensure!(
-                        outcome.accepted,
-                        "媒体请求被拒绝 {:?}",
-                        outcome.skipped_reason
+                        !is_in_dnd_window(&self.get_dnd(), Local::now().time()),
+                        "dnd_active"
                     );
                 }
-                Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
-                other => {
-                    let focus = self.focus(id);
-                    let target = backend.clone();
-                    self.run(id, source, priority, async move {
-                        let id = target.device_id();
-                        match other {
-                            Step::SendUdp { packet, via } => {
-                                if via.as_deref() == Some("server") {
-                                    server_udp(&packet).await?
-                                } else {
-                                    udp_target.send_udp(packet).await?
-                                }
-                            }
-                            Step::SetVolume { value } => {
-                                target
-                                    .playback_ctrl(PlaybackAction::SetVolume { volume: value })
-                                    .await?
-                            }
-                            Step::Pause {} => {
-                                target.playback_ctrl(PlaybackAction::Pause).await?;
-                                focus.user_pause(id);
-                            }
-                            Step::Resume {} => {
-                                target.playback_ctrl(PlaybackAction::Play).await?;
-                                focus.user_resume(id);
-                            }
-                            Step::Stop {} => focus.on_global_stop(id, Some(target.clone())).await,
-                            _ => unreachable!(),
+                let name = serde_json::to_value(&step)?["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                info!(event_name="action.started",action=%name,step=index+1,total,"执行技能动作");
+                match step {
+                    Step::Speak { text, .. } => {
+                        let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
+                        let duration = estimate_tts_duration(&text);
+                        let outcome = self
+                            .submit(
+                                backend.clone(),
+                                AudioAction::Speak {
+                                    text,
+                                    dialog_id: dialog.clone(),
+                                    interrupt_first: cloud && dialog.is_some(),
+                                },
+                                priority,
+                                source,
+                                false,
+                            )
+                            .await?;
+                        anyhow::ensure!(
+                            outcome.accepted,
+                            "播报被跳过 {:?}",
+                            outcome.skipped_reason
+                        );
+                        if cloud && index + 1 < total {
+                            tokio::time::sleep(duration).await;
                         }
-                        Ok::<_, anyhow::Error>(())
-                    })
-                    .await??;
+                    }
+                    Step::Audio { .. } => {
+                        let clip = Clip::Skill(proxy.clone(), audio.unwrap());
+                        let action = if let Some(dialog_id) = dialog.clone() {
+                            AudioAction::DialogAudio { clip, dialog_id }
+                        } else {
+                            AudioAction::PlayUrl {
+                                clip,
+                                dialog_id: None,
+                                interrupt_first: false,
+                            }
+                        };
+                        let outcome = self
+                            .submit(backend.clone(), action, priority, source, false)
+                            .await?;
+                        anyhow::ensure!(
+                            outcome.accepted,
+                            "播放被跳过 {:?}",
+                            outcome.skipped_reason
+                        );
+                    }
+                    Step::PlayMedia {
+                        title,
+                        duration_sec,
+                        seek_ms,
+                        resumable,
+                        ..
+                    } => {
+                        let (session_id, ticket) = match invoke {
+                            Invocation::Media(s, t) => (Some(s.to_owned()), Some(t)),
+                            _ => (None, None),
+                        };
+                        let focus = self.focus(id);
+                        let owner = access.id.clone();
+                        let reserved = access.media_id.clone();
+                        let target = backend.clone();
+                        let proxy = proxy.clone();
+                        let dialog_id = dialog.clone();
+                        let outcome = self
+                            .run(id, source, priority::MUSIC, async move {
+                                let (url, lease) = proxy.register(audio.unwrap(), true)?;
+                                let req = CoreMediaPlayRequest {
+                                    session_id,
+                                    url,
+                                    title,
+                                    duration_sec,
+                                    seek_ms,
+                                    resumable,
+                                    dialog_id,
+                                };
+                                focus
+                                    .play_bound(&owner, target, req, reserved, ticket, lease)
+                                    .await
+                                    .map_err(anyhow::Error::msg)
+                            })
+                            .await??;
+                        anyhow::ensure!(
+                            outcome.accepted,
+                            "媒体请求被拒绝 {:?}",
+                            outcome.skipped_reason
+                        );
+                    }
+                    Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
+                    other => {
+                        let focus = self.focus(id);
+                        let target = backend.clone();
+                        self.run(id, source, priority, async move {
+                            let id = target.device_id();
+                            match other {
+                                Step::SendUdp { packet, via } => {
+                                    if via.as_deref() == Some("server") {
+                                        server_udp(&packet).await?
+                                    } else {
+                                        udp_target.send_udp(packet).await?
+                                    }
+                                }
+                                Step::SetVolume { value } => {
+                                    target
+                                        .playback_ctrl(PlaybackAction::SetVolume { volume: value })
+                                        .await?
+                                }
+                                Step::Pause {} => {
+                                    target.playback_ctrl(PlaybackAction::Pause).await?;
+                                    focus.user_pause(id);
+                                }
+                                Step::Resume {} => {
+                                    target.playback_ctrl(PlaybackAction::Play).await?;
+                                    focus.user_resume(id);
+                                }
+                                Step::Stop {} => {
+                                    focus.on_global_stop(id, Some(target.clone())).await
+                                }
+                                _ => unreachable!(),
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await??;
+                    }
                 }
+                Ok::<_, anyhow::Error>(())
             }
+            .await
+            .map_err(|e| anyhow::anyhow!("action {}: {e:#}", index + 1))?;
         }
         Ok(())
     }

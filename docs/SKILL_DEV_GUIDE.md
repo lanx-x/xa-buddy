@@ -2,9 +2,9 @@
 
 基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用镜像内置的 Python 3 + `uv` 编写脚本技能。
 
-## 开发前提示：大部分场景可直接使用内置 Webhook 完成
+## 开发前提示：大部分场景可直接使用 Webhook 完成
 
-> **无需写代码也能接入**：绝大多数语音控制、查询播报、智能家居联动（Home Assistant / n8n / 自动化脚本）或外部音频流播放需求，直接启用控制台内置的 **「出站 Webhook」** 技能即可满足，无需编写和编译独立技能。仅当你需要**常驻后台定时任务、复杂状态机或独立 Web 管理面板**时，再按本文开发自定义技能。
+> **无需写代码也能接入**：绝大多数语音控制、查询播报、智能家居联动（Home Assistant / n8n / 自动化脚本）或外部音频流播放需求，在技能中心安装并启用 **「出站 Webhook」** 技能即可满足，无需编写和编译独立技能。仅当你需要**常驻后台定时任务、复杂状态机或独立 Web 管理面板**时，再按本文开发自定义技能。
 
 ### Webhook 快速使用说明
 
@@ -193,7 +193,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 - `{"type":"url","url":"https://example.local/news.mp3"}` 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 `"direct":true` 直连。Webhook 的远端响应仅允许中转的 URL 来源。
 - `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
-- `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `SkillHandler::audio_router` 注册 `/{id}`，SDK 负责鉴权。
+- `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `#[audio("/{id}")]` 注册取流方法，或注入 `AudioStore` 托管临时音频，SDK 负责鉴权。
 
 中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。容器部署可设置 `XA_AUDIO_BASE_URL` 为音箱可访问的服务器地址。
 
@@ -283,7 +283,7 @@ def on_cron(req, config):
 
 只记录状态时返回 `{"actions":[]}`。需要操作时可返回 `{"actions":[{"type":"set_volume","value":35}]}`，目标固定为事件音箱，不能再传 `device_id`。非空响应需要 `proactive` 和相应动作权限，此例还需要 `set_volume`。不要在每次状态变化时无条件发出会再次触发该事件的动作。歌单切换使用 `/invoke/media`，避免重复续播。
 
-这两类回调都不使用语音接管、追问字段。当前 Rust SDK 保持 `on_cron` 和 `on_event` 的 `Result<()>` 签名。在回调内调用 `ctx.action(...).await?` 会把动作写入本次响应。Cron 的首次调用确定目标，Event 使用请求中的设备 ID。不调用则返回空数组。无需再请求 `POST /actions`。如果任务只更新缓存，勿扰期间仍会收到回调。
+事件和定时任务不接受语音接管或追问字段。Rust 用 `#[on_event]` 返回动作数组，用 `#[on_cron("id")]` 返回目标与动作。只更新缓存时定时方法可以返回 `()`，无需主动执行权限。
 
 ### 4.6 其他可选回调端点
 
@@ -323,20 +323,20 @@ def on_cron(req, config):
 
 ### 5.2 权限与主动操作
 
-本节描述当前实现。拟收敛的权限和 HTTP 范围见[通信协议](PROTOCOL.md#26-稳定范围与实施差异)。[SDK 重构计划](SKILL_SDK_PLAN.md)中的 Rust 示例尚未实施。
+Rust 回调和能力注入见 [SDK 设计与迁移](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
-把 `permissions = ["panel", "play_media", "media_control"]` 写在 `skill.toml` 顶层、首个表之前。外部技能默认只有基础语音回复，其他操作须由部署者额外授权。服务端取声明与授权的交集。内置目录里的技能默认使用清单声明，显式配置同名授权时也会取交集。只把可信技能放入内置目录。权限控制覆盖服务端接口，子进程仍能使用所在系统开放的文件与网络资源。
+把 `permissions = ["proactive", "play_media", "media_control"]` 写在 `skill.toml` 顶层、首个表之前。外部技能默认只有基础语音回复，其他操作须由部署者额外授权。服务端取声明与授权的交集。内置目录里的技能默认使用清单声明，显式配置同名授权时也会取交集。只把可信技能放入内置目录。权限控制覆盖服务端接口，子进程仍能使用所在系统开放的文件与网络资源。
 
-在 Compose 的 `.env` 中按需设置并重建容器。原生运行时导出同名环境变量。下例授权官方扩展，买瓜技能无需额外权限。
+在 Compose 的 `.env` 中按需设置并重建容器。原生运行时导出同名环境变量。下例演示已迁移的自定义技能如何申请主动权限。该权限也允许后台发起操作，仅授予可信且确实需要的技能。
 
 ```dotenv
-XA_SKILL_GRANTS='{"music":["panel","media_control","play_media"],"radio":["panel","media_control","play_media"],"llm":["panel"],"wol":["panel","send_udp"]}'
+XA_SKILL_GRANTS='{"my-player":["proactive","media_control","play_media"]}'
 ```
 
-- 语音、媒体、Cron 和 Event 回调中，直接返回动作。Rust 的 `ctx.action(device, action).await?` 在这些回调中把动作加入本次 HTTP 返回值，排在显式返回的动作前。播放媒体时返回预留的 `media_session_id`。处理失败则丢弃本次动作。
-- 面板操作需要 `panel`，使用服务端代理请求携带的临时 `X-XA-Panel`，只在当前请求内有效。SDK 自动传递。后台主动操作需要 `proactive`。两者都要具备动作本身的权限，并遵守勿扰设置。
-- 面板与回调之外的后台任务用 `POST /actions`，例如 `{"device_id":"default","action":{"type":"speak","text":"今日没有安排"}}`。成功响应含可选 `media_session_id`。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。
-- `PUT /triggers` 更新该技能的动态触发词，例如 `{"keywords":["听新闻"],"regex":[]}`。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 `ctx.core.update_dynamic_triggers`。
+- 语音、媒体、Cron 和 Event 回调直接返回动作，处理失败时丢弃整组。可用 `MediaSession` 读取预留的媒体编号。
+- 面板和后台主动操作均需要 `proactive` 以及各个动作的权限，并遵守勿扰。旧面板权限不会自动升级。
+- 面板和后台任务用 `POST /actions`，例如 `{"device_id":"default","actions":[{"type":"speak","text":"今日没有安排"}]}`。成功响应含可选 `media_session_id`。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。
+- `PUT /triggers` 更新该技能的动态触发词，例如 `{"keywords":["听新闻"],"regex":[]}`。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 `Triggers::update`。
 - 独立的实时 PCM 通道 `WS /speaker/{device_id}/stream` 需要 `proactive` 和 `pcm_stream`。普通语音、媒体回调和音频取流均使用 HTTP。
 
 ## 6. 最小可运行示例（Rust / Go / Python）
@@ -345,50 +345,39 @@ XA_SKILL_GRANTS='{"music":["panel","media_control","play_media"],"radio":["panel
 
 ### 6.1 Rust 示例
 
-使用 Rust SDK 时，`on_voice` 可以直接返回 `Ok(VoiceInvokeResponse::text("好的"))`。需要追问的文件回复使用 `VoiceInvokeResponse::sequence(vec![VoiceAction::Audio { source: AudioSource::file("seg1.mp3"), expect_reply: Some(ExpectReply::default()) }])` 构造。下例展示如何直接实现 HTTP 回调。
-
-依赖 `axum`、`tokio`、`serde`、`serde_json`（也可直接复用 `xa-skill-sdk`）：
+在技能项目中添加 `xa-skill-sdk` 依赖。在 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 工作区中使用 `xa-skill-sdk.workspace = true`。Rust 技能在 `src/main.rs` 中使用 `#[xa_skill]` 声明处理方法，SDK 自动生成程序入口。将编译出的独立可执行文件放到清单的 `entrypoint` 指定位置。以下代码来自 [可编译示例](https://github.com/lanx-x/xa-buddy-skills/blob/main/sdk/rust/xa-skill-sdk/examples/greeting.rs)。
 
 ```rust
-use axum::{extract::State, http::{header, HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
-use serde_json::{json, Value};
+use xa_skill_sdk::prelude::*;
 
+struct Greeting;
 
-
-async fn health() -> Json<Value> { Json(json!({ "status": "ok" })) }
-
-async fn invoke(
-    State(auth): State<String>,
-    headers: HeaderMap,
-    Json(_req): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(&auth) {
-        return Err(StatusCode::UNAUTHORIZED);
+#[xa_skill]
+impl Greeting {
+    #[on_voice]
+    async fn greet(&self, voice: Voice) -> Option<Vec<Action>> {
+        match voice.text.as_str() {
+            "你好" => Some(vec![Action::speak("要听音乐吗？").expect_reply()]),
+            "不用" if voice.in_session => Some(vec![]),
+            _ => None,
+        }
     }
-    Ok(Json(json!({"handled":true,"actions":[{"type":"speak","text":"我开水果摊的，能卖给你生瓜蛋子"}]})))
-}
 
-#[tokio::main]
-async fn main() {
-    let addr = std::env::var("XA_SKILL_LISTEN_ADDR").expect("missing listen addr");
-    let auth = format!("Bearer {}", std::env::var("XA_SKILL_SECRET").unwrap_or_default());
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/invoke/voice", post(invoke))
-        .with_state(auth);
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    #[post("/announce")]
+    async fn announce(
+        &self,
+        executor: Executor,
+        Json(device): Json<String>,
+    ) -> Result<Json<ExecutionResult>> {
+        let actions = vec![Action::set_volume(30), Action::speak("你好")];
+        Ok(Json(executor.execute(&device, actions).await?))
+    }
 }
 ```
 
-```bash
-# 本机编译
-cargo build --release && cp target/release/gua-skill gua-skill/bin/gua-skill
+在清单中注册“你好”触发词即可测试语音。第一轮播报后等待 10 秒。返回 `None` 允许继续路由，`Some(vec![])` 表示已静默处理。自定义 API 路径为 `POST /skills/<id>/api/announce`，请求体是 JSON 字符串 `"default"`。执行示例中的组合动作需在清单声明并授权 `proactive` 和 `set_volume`。
 
-# 面向 Alpine Docker 容器静态编译（x86_64 / aarch64）
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
-```
+有状态技能通过 `#[init]` 构造 `Self`，用 `#[on_config_change]` 接收配置。按需添加 `#[on_media]`、`#[on_event]` 或按任务 ID 注册多个 `#[on_cron("id")]`。详见 [SDK 设计与迁移](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
 ### 6.2 Go 示例
 
@@ -628,7 +617,7 @@ curl -X PUT http://<server>:37890/api/v1/skills/gua-skill/binary \
 
 ### 技能如何写日志
 
-Rust SDK 在 `on_voice` 中自动附加音箱、连接方式、语音会话和本轮编号。在 `on_media_event` 中自动附加音箱与媒体会话编号。使用固定的事件名称、简短说明和独立的数值字段。
+Rust SDK 在 `on_voice` 中自动附加音箱、连接方式、语音会话和本轮编号。在 `#[on_media]` 中自动附加音箱与媒体会话编号。使用固定的事件名称、简短说明和独立的数值字段。
 
 ```rust
 xa_skill_sdk::tracing::info!(event_name = "catalog.matched", count = 3, "已找到候选项");

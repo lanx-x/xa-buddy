@@ -1334,46 +1334,46 @@ async fn internal_action(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let panel = headers
-        .get("x-xa-panel")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|key| state.skills.valid_panel(key, &access.secret));
-    let invocation = if panel && access.allows("panel") {
-        crate::speaker::Invocation::Panel
-    } else if !headers.contains_key("x-xa-panel") && access.allows("proactive") {
-        crate::speaker::Invocation::Proactive
-    } else {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "panel or proactive permission required",
-        );
-    };
-    if let Err(e) = access.check(&req.action) {
-        return json_error(StatusCode::FORBIDDEN, e.to_string());
+    if !access.allows("proactive") {
+        return json_error(StatusCode::FORBIDDEN, "proactive permission required");
+    }
+    if req.device_id.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "device_id required");
+    }
+    if let Err(e) = VoiceAction::validate_non_voice(&req.actions) {
+        return json_error(StatusCode::BAD_REQUEST, e);
+    }
+    for action in &req.actions {
+        if let Err(e) = access.check(action) {
+            return json_error(StatusCode::FORBIDDEN, e.to_string());
+        }
     }
     if state.speaker_runtime.queue_snapshot().dnd_active_now {
         return json_error(StatusCode::CONFLICT, "dnd_active");
     }
-    if let VoiceAction::SendUdp {
-        packet,
-        via: Some(via),
-    } = &req.action
+    // Server-only datagrams do not require a connected speaker.
+    if req
+        .actions
+        .iter()
+        .all(|a| matches!(a, VoiceAction::SendUdp{via:Some(via),..} if via=="server"))
     {
-        if via == "server" {
-            return match crate::speaker::server_udp(packet).await {
-                Ok(()) => Json(ActionResult {
-                    media_session_id: None,
-                })
-                .into_response(),
-                Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
-            };
+        for (index, action) in req.actions.iter().enumerate() {
+            if let VoiceAction::SendUdp { packet, .. } = action {
+                if let Err(e) = crate::speaker::server_udp(packet).await {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        format!("action {}: {e}", index + 1),
+                    );
+                }
+            }
         }
+        return Json(ActionResult::default()).into_response();
     }
     let backend = match resolve_device_backend(&state.devices, &req.device_id) {
         Ok(d) => d,
         Err(e) => return e,
     };
-    let media = matches!(req.action, VoiceAction::PlayMedia { .. });
+    let media = matches!(req.actions.last(), Some(VoiceAction::PlayMedia { .. }));
     let mut ids = xa_log::Fields::new();
     ids.insert("skill_id".into(), id.into());
     ids.insert("device_id".into(), backend.device_id().into());
@@ -1383,8 +1383,8 @@ async fn internal_action(
         state.speaker_runtime.deliver_sequence(
             &state.devices,
             backend,
-            invocation,
-            vec![req.action],
+            crate::speaker::Invocation::Proactive,
+            req.actions,
             &state.audio_proxy,
             &access,
         ),

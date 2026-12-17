@@ -9,7 +9,7 @@ dev_compose() {
 publish_dev_binary() {
   local src="$1" dest="$DEV_APP/$2"
   mkdir -p "$DEV_APP"
-  if [[ ! -f "$dest" || "$src" -nt "$dest" ]] || ! cmp -s "$src" "$dest"; then
+  if [[ -L "$dest" || ! -f "$dest" || "$src" -nt "$dest" ]] || ! cmp -s "$src" "$dest"; then
     install -m 755 "$src" "$dest.new"
     mv -f "$dest.new" "$dest"
   fi
@@ -24,12 +24,12 @@ publish_dev_agent() {
 }
 
 prepare_dev_app() {
-  local target skill dir
+  local target arch staging
   local web_sources=("$WEB_DIR/src" "$WEB_DIR/public" "$WEB_DIR/scripts" "$WEB_DIR"/*.json
                      "$WEB_DIR/vite.config.ts" "$WEB_DIR/index.html" docs/SKILL_DEV_GUIDE.md)
   case "$(docker info --format '{{.Architecture}}')" in
-    arm64|aarch64) target=aarch64-unknown-linux-musl ;;
-    amd64|x86_64) target=x86_64-unknown-linux-musl ;;
+    arm64|aarch64) arch=arm64; target=aarch64-unknown-linux-musl ;;
+    amd64|x86_64) arch=amd64; target=x86_64-unknown-linux-musl ;;
     *) echo "Docker needs a running arm64 or amd64 Linux engine." >&2; return 1 ;;
   esac
   if [[ ! -f "$WEB_DIR/dist/index.html" || -e "$WEB_DIR/dist/404.html" ]] ||
@@ -37,16 +37,17 @@ prepare_dev_app() {
     do_build_web
   fi
   rustup target list --installed | grep -Fxq "$target" || rustup target add "$target"
-  CARGO_PROFILE_DEV_DEBUG=0 cargo zigbuild --locked --target "$target" -p xa-server -p xa-skills-builtin
+  CARGO_PROFILE_DEV_DEBUG=0 cargo zigbuild --locked --target "$target" -p xa-server
   mkdir -p "$DEV_APP/data" "$DEV_APP/web" data
   publish_dev_binary "target/$target/debug/xa-server" xa-server
-  publish_dev_binary "target/$target/debug/xa-skills-builtin" xa-skills-builtin
-  for skill in echo schedule webhook; do
-    dir="$DEV_APP/skills/xa-skill-$skill"
-    mkdir -p "$dir/bin" "$dir/ui"
-    cp "packages/xa-server/xa-skill/xa-skill-$skill/skill.toml" "$dir/skill.toml"
-    ln -sfn ../../../xa-skills-builtin "$dir/bin/xa-skill-$skill"
-  done
+  staging=$(mktemp -d "$DEV_APP/.presets.XXXXXX")
+  if ! python3 scripts/presets.py --arch "$arch" --output "$staging/skills"; then
+    rm -rf "$staging"
+    return 1
+  fi
+  if [[ -d "$DEV_APP/skills" ]]; then mv "$DEV_APP/skills" "$staging/old"; fi
+  mv "$staging/skills" "$DEV_APP/skills"
+  rm -rf "$staging"
   for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
     if [[ -x "target/$target/release/xa-agent" ]]; then
       publish_dev_agent "$target"

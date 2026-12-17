@@ -46,6 +46,3 @@ packages/xa-voice/models/
 *.onnx
 *.tar.bz2
 *.tar.gz
-
-# Packaged / Built Skill Binaries
-packages/xa-server/xa-skill/*/bin/

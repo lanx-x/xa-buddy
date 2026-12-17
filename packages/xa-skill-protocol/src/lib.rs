@@ -338,7 +338,7 @@ pub struct ActiveMediaSummary {
 #[serde(deny_unknown_fields)]
 pub struct ActionRequest {
     pub device_id: String,
-    pub action: VoiceAction,
+    pub actions: Vec<VoiceAction>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ActionResult {
@@ -522,7 +522,7 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_str::<ActionRequest>(
-            r#"{"device_id":"d","action":{"type":"pause"},"force":true}"#
+            r#"{"device_id":"d","actions":[{"type":"pause"}],"force":true}"#
         )
         .is_err());
     }

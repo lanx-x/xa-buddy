@@ -68,12 +68,12 @@
 
 ## 二、`xa-server` ↔ 本地 Skill 子进程协议
 
-技能协议面向自部署环境中的可信子进程。服务端管理设备、权限、播放和会话，技能负责业务判断。实现任意语言的技能只需要遵守本节。Rust 函数名、宏、提取器和业务面板路径不构成跨语言契约。后续开发安排见 [SDK 重构计划](SKILL_SDK_PLAN.md)。
+技能协议面向自部署环境中的可信子进程。服务端管理设备、权限、播放和会话，技能负责业务判断。实现任意语言的技能只需要遵守本节。Rust 函数名、宏、提取器和业务面板路径不构成跨语言契约。Rust 接口见 [SDK 设计与迁移](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
 最小语音技能只需清单、可执行入口、健康检查和语音回调。服务端启动技能时提供监听地址和实例密钥。业务报文使用 UTF-8 JSON，音频端点直接传输字节。没有额外握手、请求签名或常驻技能控制连接。
 
 ### 2.1 Skill 包标准目录结构
-内置技能位于 `skills/<skill_id>/`，用户自定义/挂载技能与 `.zip` 上传技能位于 `data/custom-skills/<skill_id>/`（可通过 `--custom-skills-dir` / `XA_CUSTOM_SKILLS_DIR` 覆盖，同 ID 优先于内置技能）：
+核心镜像默认不带技能。构建时选定的预置技能位于 `skills/<skill_id>/`，用户自定义/挂载技能与 `.zip` 上传技能位于 `data/custom-skills/<skill_id>/`（可通过 `--custom-skills-dir` / `XA_CUSTOM_SKILLS_DIR` 覆盖，同 ID 优先于内置技能）：
 ```text
 data/custom-skills/my-skill/
 ├── skill.toml          # 技能清单（必需）
@@ -85,7 +85,7 @@ data/custom-skills/my-skill/
 ### 2.2 `skill.toml` 清单示例
 ```toml
 id = "music"
-permissions = ["play_media", "media_control", "panel"]
+permissions = ["play_media", "media_control", "proactive"]
 name = "自定义音乐库"
 version = "0.1.0"
 description = "本地曲库检索、HTTP Range 推流与自动连播"
@@ -113,7 +113,7 @@ regex = ["^播放(.+)$"]
 
 ### 2.4 Server 调用技能
 
-除健康检查外，下表接口使用 `Authorization: Bearer $XA_SKILL_SECRET`。只实现技能使用的回调。业务面板的 `/api/*` 由主站 `/skills/<id>/api/*` 单独代理，方法、参数和返回值由技能自行设计。
+除健康检查外，下表接口使用 `Authorization: Bearer $XA_SKILL_SECRET`。只实现技能使用的回调。业务面板的 `/api/*` 由主站 `/skills/<id>/api/*` 单独代理。主站移除浏览器凭据，改用当前技能实例的 Bearer 密钥。SDK 验证并移除该请求头后调用业务方法。方法、参数和返回值由技能自行设计。
 
 | 接口 | 请求 | 成功响应 |
 | --- | --- | --- |
@@ -220,7 +220,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 - `{"type":"url","url":"https://example.local/news.mp3"}` 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 `"direct":true` 直连。Webhook 的远端响应仅允许中转的 URL 来源。
 - `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
-- `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `SkillHandler::audio_router` 注册 `/{id}`，SDK 负责鉴权。
+- `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `#[audio("/{id}")]` 注册取流方法，或注入 `AudioStore` 托管临时音频，SDK 负责鉴权。
 
 中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。容器部署可设置 `XA_AUDIO_BASE_URL` 为音箱可访问的服务器地址。
 
@@ -241,9 +241,9 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 | --- | --- | --- |
 | `GET /devices` | 无 | 音箱数组，见[设备字段示例](SKILL_DEV_GUIDE.md#51-get-devices获取音箱列表与实时焦点) |
 | `PUT /triggers` | `{"keywords":["听新闻"],"regex":[]}` | `{"ok":true}`，替换本技能的动态触发词，静态清单仍生效 |
-| `POST /actions` | `{"device_id":"default","action":{"type":"speak","text":"提醒"}}` | `{"media_session_id":null}`，启动持久媒体时返回字符串编号 |
+| `POST /actions` | `{"device_id":"default","actions":[{"type":"speak","text":"提醒"}]}` | `{"media_session_id":null}`，启动持久媒体时返回字符串编号 |
 
-一次主动请求指定一台音箱和一个 `action`，`default` 选择首台在线音箱。语音、媒体、Cron 和 Event 响应中的 `actions` 是有序数组。两条路径复用同一套动作字段。不要在返回动作的同时主动提交同一个操作。HTTP 成功不代表音频已经播完。
+一次主动请求指定一台音箱和 1 到 16 个有序动作 `actions`，`default` 选择首台在线音箱。语音、媒体、Cron 和 Event 响应中的 `actions` 是有序数组。两条路径复用同一套动作字段。不要在返回动作的同时主动提交同一个操作。执行前校验整组动作和权限。失败时跳过后续动作，执行阶段错误注明从 1 开始的动作序号，已完成的操作不会回滚。全部动作均为服务端直发 UDP 时无需在线音箱。HTTP 成功不代表媒体已经播完。
 
 技能不得提交 `force`、`priority`、`dialog_id` 或自选的媒体会话编号。缺失或无效凭据返回 401，未授权返回 403，主动操作遇到勿扰时返回 409。其他非 2xx 按请求失败处理。以 HTTP 状态判断结果，错误正文仅用于诊断。超时后不自动重发有副作用的操作。
 
@@ -253,8 +253,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 | 项目 | 约定与现状 |
 | --- | --- |
-| 技能权限 | 目标为技能级授权。语音使用基础回复或已授权动作，媒体回调受当前会话限制。面板与后台统一使用 `proactive` 加动作权限，遵守勿扰。主动授权意味着技能可自行发起操作。 |
-| 尚待迁移 | 当前面板仍可使用 `panel` 和临时 `X-XA-Panel`。移除前同步修改 server、技能清单、授权配置及测试。不能自动把仅有面板权限的技能升级为后台可执行。当前部署按[开发指南](SKILL_DEV_GUIDE.md#52-权限与主动操作)配置。 |
+| 技能权限 | 服务端按技能实例授权。语音使用基础回复或已授权动作，媒体回调受当前会话限制。面板与后台统一使用 `proactive` 加动作权限，遵守勿扰。主动授权意味着技能可自行发起操作。 |
 | 实时 PCM | 现有 `WS /speaker/{device_id}/stream` 是单独的实时输入扩展，需要 `proactive` 和 `pcm_stream`。普通音频回复不依赖它。 |
 | 部署边界 | 只安装可信技能。技能接口权限约束经 server 执行的动作，无法隔离同机进程、文件和网络。管理端与推送接口使用各自的访问设置。 |
 

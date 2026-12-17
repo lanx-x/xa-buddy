@@ -7,7 +7,6 @@ import tailwindcss from '@tailwindcss/vite'
 import { renderSkillGuideHtml } from './scripts/renderSkillGuide'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const BUILTIN_SKILL_UIS = ['schedule', 'webhook', 'echo']
 
 function skillGuideMarkdownPlugin(): Plugin {
   const mdPath = path.resolve(__dirname, '../../docs/SKILL_DEV_GUIDE.md')
@@ -35,27 +34,11 @@ function skillGuideMarkdownPlugin(): Plugin {
   }
 }
 
-function demoSkillsBundlePlugin(): Plugin {
-  const fetchBridgeTag =
-    '<script>if(window.parent&&window.parent.__xaDemoFetch){window.fetch=window.parent.__xaDemoFetch.bind(window.parent);}</script>'
-
+function demoFallbackPlugin(): Plugin {
   return {
-    name: 'xa-demo-skills-bundle',
+    name: 'xa-demo-fallback',
     closeBundle() {
       const distDir = path.resolve(__dirname, 'dist')
-      const skillsRoot = path.resolve(__dirname, '../xa-server/xa-skill')
-      for (const id of BUILTIN_SKILL_UIS) {
-        const src = path.join(skillsRoot, `xa-skill-${id}`, 'ui', 'index.html')
-        if (!fs.existsSync(src)) continue
-        let html = fs.readFileSync(src, 'utf8')
-        html = html
-          .replace(/href="\/controls\.css"/g, 'href="../../../controls.css"')
-          .replace(/src="\/panel-dialog\.js"/g, 'src="../../../panel-dialog.js"')
-          .replace(/<head>/i, `<head>\n  ${fetchBridgeTag}`)
-        const destDir = path.join(distDir, 'skills', id, 'ui')
-        fs.mkdirSync(destDir, { recursive: true })
-        fs.writeFileSync(path.join(destDir, 'index.html'), html, 'utf8')
-      }
       const indexHtml = path.join(distDir, 'index.html')
       if (fs.existsSync(indexHtml)) {
         fs.copyFileSync(indexHtml, path.join(distDir, '404.html'))
@@ -74,7 +57,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       skillGuideMarkdownPlugin(),
-      ...(isDemo ? [demoSkillsBundlePlugin()] : []),
+      ...(isDemo ? [demoFallbackPlugin()] : []),
     ],
     server: {
       port: 5173,

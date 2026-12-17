@@ -231,16 +231,9 @@ impl SkillAccess {
         Ok(())
     }
 }
-struct PanelCall<'a>(&'a std::sync::Mutex<HashMap<String, String>>, String);
-impl Drop for PanelCall<'_> {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().remove(&self.1);
-    }
-}
 pub struct SkillManager {
     pub app: std::sync::OnceLock<std::sync::Weak<crate::api::AppState>>,
     grants: HashMap<String, HashSet<String>>,
-    panels: std::sync::Mutex<HashMap<String, String>>,
     skills_dir: PathBuf,
     custom_skills_dir: PathBuf,
     core_api_url: String,
@@ -279,7 +272,6 @@ impl SkillManager {
         let saved = store.load_skills_state().unwrap_or_default();
 
         Ok(Arc::new(Self {
-            panels: Default::default(),
             app: Default::default(),
             grants: match std::env::var("XA_SKILL_GRANTS") {
                 Ok(value) if !value.trim().is_empty() => {
@@ -1240,14 +1232,6 @@ impl SkillManager {
         })
     }
 
-    pub fn valid_panel(&self, token: &str, secret: &str) -> bool {
-        self.panels
-            .lock()
-            .unwrap()
-            .get(token)
-            .is_some_and(|v| v == secret)
-    }
-
     /// Routes a `VoiceCommand` across enabled & running skills ordered by `triggers.priority DESC`.
     /// When `target_skill` is specified (e.g. via a dedicated custom wake word in `xa_voice` mode),
     /// dispatches directly to that skill without keyword/regex matching.
@@ -1498,7 +1482,13 @@ impl SkillManager {
             target_url.push_str(q);
         }
 
-        let mut req_builder = self.local_http.request(method, &target_url).body(body);
+        // Do not let a proxy path escape into the authenticated callback namespace.
+        let target = reqwest::Url::parse(&target_url)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid skill API path".into()))?;
+        if target.path() != "/api" && !target.path().starts_with("/api/") {
+            return Err((StatusCode::BAD_REQUEST, "invalid skill API path".into()));
+        }
+        let mut req_builder = self.local_http.request(method, target).body(body);
         for (name, value) in headers.iter() {
             let lower = name.as_str().to_ascii_lowercase();
             if matches!(
@@ -1518,12 +1508,7 @@ impl SkillManager {
             req_builder = req_builder.header(name, value);
         }
 
-        let _grant = {
-            let token = Uuid::new_v4().to_string();
-            self.panels.lock().unwrap().insert(token.clone(), secret);
-            req_builder = req_builder.header("x-xa-panel", &token);
-            PanelCall(&self.panels, token)
-        };
+        req_builder = req_builder.bearer_auth(secret);
         let resp = req_builder.send().await.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
@@ -2041,7 +2026,6 @@ impl SkillManager {
         config_path: &Path,
     ) -> Result<()> {
         // Resolve both package scripts and target/{debug,release} before changing cwd.
-        // Keep symlink names intact for the multi-call launcher.
         let bin_path = std::path::absolute(resolve_entrypoint(skill_dir, entrypoint)?)?;
         let port = allocate_loopback_port()?;
         let listen_addr = format!("127.0.0.1:{port}");

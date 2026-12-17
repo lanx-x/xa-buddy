@@ -11,9 +11,6 @@ services:
       - ./target/docker-dev:/app:ro
       - ./data:/app/data
       - ./packages/xa-web/dist:/app/web:ro
-      - ./packages/xa-server/xa-skill/xa-skill-echo/ui:/app/skills/xa-skill-echo/ui:ro
-      - ./packages/xa-server/xa-skill/xa-skill-schedule/ui:/app/skills/xa-skill-schedule/ui:ro
-      - ./packages/xa-server/xa-skill/xa-skill-webhook/ui:/app/skills/xa-skill-webhook/ui:ro
     environment:
       - XA_LOG_FILTER
       - XA_SKILL_GRANTS

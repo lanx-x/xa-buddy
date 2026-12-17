@@ -5,7 +5,7 @@
 xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后，你可以用语音播放私人音乐、查询日程、与 AI 对话或控制家中的设备。目前支持小米小爱音箱。
 
 > 🌐 在线体验（免服务器纯前端 Demo）：<a href="https://lanx-x.github.io/xa-buddy/" target="_blank" rel="noopener noreferrer">https://lanx-x.github.io/xa-buddy/</a>  
-> 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、内置技能面板、官方技能仓库、勿扰策略与明暗主题切换。
+> 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、官方技能仓库、勿扰策略与明暗主题切换。
 
 ## 核心特性
 
@@ -24,9 +24,13 @@ xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后�
 - 开箱即用的 Web 控制台
   - React + TypeScript + Tailwind CSS 构建并通过 `rust-embed` 内嵌进单个 `xa-server` 二进制，支持音箱音量滑块调节以及浅色 / 暗色 / 跟随系统主题。
 
-## 内置技能与官方技能仓库
+## 技能安装与镜像预置
 
-主镜像默认内置 3 个轻量基础技能：
+核心镜像默认不预置技能。首次使用时在「技能中心」从仓库安装或上传技能包。升级前请为原先使用的固定回复、日程管理和 Webhook 准备独立技能包，按原 ID 安装并按需授权。自定义技能和配置继续保存在 `./data`。
+
+维护者可在 [deploy/presets.toml](deploy/presets.toml) 指定需要预置的版本及 amd64、arm64 的 ZIP 下载地址与 SHA-256。仅添加可信来源，预置技能会获得清单声明的权限。运行 `python3 scripts/presets.py --check` 检查清单。Docker 发布和 `make dev` 共用清单，空清单不会请求技能仓库。
+
+以下技能在 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 独立开发和发布。
 
 - **日程管理（`schedule`）**：支持 `webcal://` / `.ics` 日历订阅（完整支持 `UNTIL` / `COUNT` / `EXDATE` / `RECURRENCE-ID` / `CANCELLED`）、按星期自定义早间播报时间与临近日程提前提醒。
 - **出站 Webhook（`webhook`）**：可视化配置语音关键词与正则捕获（`{{match.N}}`）转发外部 HTTP 服务，支持文本播报、服务端中转音频、按顺序执行的 [JSON 动作](docs/SKILL_DEV_GUIDE.md#远端响应格式按-content-type-自动分发)与「仅触发不解析响应」模式，动态规则自动同步至音箱劫持层。
@@ -85,9 +89,9 @@ make dev-stop     # 停止开发容器，保留数据
 
 开发与部署都使用 **37890** 和 **./data**。同一时间只运行一个服务实例。切换前先停止原有服务，避免两边同时写入配置。旧镜像若为 `/app/data/custom-skills` 创建过独立卷，请先检查卷里的技能，开发容器直接使用 `./data/custom-skills`，不会自动合并旧卷。
 
-首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端和内置技能，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
+首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端，使用 Python 3.11+ 准备预置目录，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
 
-- 修改内置技能面板后刷新页面即可。只改 React 前端时运行 `make dev-web`，无需重启容器。
+- 只改 React 前端时运行 `make dev-web`，无需重启容器。
 - 音箱助手按需构建。运行 `make dev-agent` 生成 aarch64 版本，或运行 `XA_AGENT_TARGET=armv7-unknown-linux-musleabihf make dev-agent` 生成 armv7 版本。已有产物在启动时自动挂载。
 - 音频中转默认尝试从宿主机路由推断地址。多网卡或 VPN 环境可在根目录 `.env` 设置 `XA_AUDIO_BASE_URL=http://192.168.1.100:37890`，换成音箱可访问的地址后重新运行 `make dev`。
 - 需要原生调试时，先运行 `make dev-stop`，再运行 `make dev-native`。使用 `make dev-native-stop` 停止原生服务。
@@ -102,9 +106,11 @@ make dev-stop     # 停止开发容器，保留数据
 
 ## 自定义技能开发
 
-技能通过 HTTP 返回动作，由服务端操作音箱。音频可以来自 URL、技能包内文件或技能私有流。外部技能的面板操作、媒体播放、音量和 UDP 等权限需要在清单中声明并由部署者授权。例如使用音乐库时，在 Compose 的 `.env` 中设置 `XA_SKILL_GRANTS='{"music":["panel","play_media","media_control"]}'` 并重新创建容器。完整示例见[权限与主动操作](docs/SKILL_DEV_GUIDE.md#52-权限与主动操作)。
+Rust 技能独立编译，在 `src/main.rs` 中为结构体的 `impl` 添加 `#[xa_skill]`，按需声明语音、媒体、事件、定时任务和业务 API。SDK 自动生成入口并管理 HTTP 通信。见[可编译示例](https://github.com/lanx-x/xa-buddy-skills/blob/main/sdk/rust/xa-skill-sdk/examples/greeting.rs)与[SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
-内置了 webhook 技能，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
+技能通过 HTTP 返回动作，由服务端操作音箱。音频可以来自 URL、技能包内文件或技能私有流。外部技能的主动操作、媒体播放、音量和 UDP 等权限需要在清单中声明并由部署者授权。例如自定义播放器需要主动播放时，在 Compose 的 `.env` 中设置 `XA_SKILL_GRANTS='{"my-player":["proactive","play_media","media_control"]}'` 并重新创建容器。完整示例见[权限与主动操作](docs/SKILL_DEV_GUIDE.md#52-权限与主动操作)。
+
+安装 Webhook 技能后，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
 自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用官方镜像内置的 **Python 3 + `uv`** 编写脚本技能：
 

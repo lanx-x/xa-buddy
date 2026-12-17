@@ -18,7 +18,8 @@ RUN rustup target add \
 FROM zigbuild-base AS agent-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY sdk sdk
+COPY packages/xa-log packages/xa-log
+COPY packages/xa-skill-protocol packages/xa-skill-protocol
 COPY packages/xa-speaker-types packages/xa-speaker-types
 COPY packages/xa-agent-protocol packages/xa-agent-protocol
 COPY packages/xa-backend packages/xa-backend
@@ -28,12 +29,13 @@ RUN cargo zigbuild --release --locked -p xa-agent \
       --target aarch64-unknown-linux-musl \
       --target armv7-unknown-linux-musleabihf
 
-# Stage 4: Cross-compile xa-server and xa-skills-builtin natively for TARGETARCH (musl static)
+# Stage 4: Cross-compile xa-server natively for TARGETARCH (musl static)
 FROM zigbuild-base AS rust-builder
 ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY sdk sdk
+COPY packages/xa-log packages/xa-log
+COPY packages/xa-skill-protocol packages/xa-skill-protocol
 COPY packages/xa-speaker-types packages/xa-speaker-types
 COPY packages/xa-agent-protocol packages/xa-agent-protocol
 COPY packages/xa-backend packages/xa-backend
@@ -46,13 +48,16 @@ RUN set -eux; \
       arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    cargo zigbuild --release --locked \
-      --target "${RUST_TARGET}" \
-      -p xa-server \
-      -p xa-skills-builtin; \
+    cargo zigbuild --release --locked --target "${RUST_TARGET}" -p xa-server; \
     mkdir -p /out; \
-    cp "/src/target/${RUST_TARGET}/release/xa-server" /out/xa-server; \
-    cp "/src/target/${RUST_TARGET}/release/xa-skills-builtin" /out/xa-skills-builtin
+    cp "/src/target/${RUST_TARGET}/release/xa-server" /out/xa-server
+
+FROM --platform=$BUILDPLATFORM ghcr.io/astral-sh/uv:python3.12-alpine AS presets
+ARG TARGETARCH
+WORKDIR /src
+COPY deploy/presets.toml deploy/
+COPY scripts/presets.py scripts/
+RUN python3 scripts/presets.py --arch "$TARGETARCH" --output /out/skills
 
 # Stage 5: Official uv Alpine runtime image (bundled with Python 3.12 + uv for script skills)
 FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime-base
@@ -74,24 +79,10 @@ CMD ["--bind", "0.0.0.0:37890"]
 # Production bundles the same files mounted by the development container.
 FROM runtime-base AS runtime
 
-COPY --from=rust-builder /out/xa-server /app/xa-server
+COPY --from=rust-builder /out/ /app/
+COPY --from=presets /out/skills/ /app/skills/
 
 # Bundle pre-compiled xa-agent binaries hosted by xa-server (/api/v1/agent/binary)
 COPY --from=agent-builder /src/target/aarch64-unknown-linux-musl/release/xa-agent /app/xa-agent-aarch64
 COPY --from=agent-builder /src/target/armv7-unknown-linux-musleabihf/release/xa-agent /app/xa-agent-armv7
 RUN ln -s /app/xa-agent-aarch64 /app/xa-agent
-
-# Single multicall binary shared by all built-in skills (each still runs as an isolated subprocess)
-COPY --from=rust-builder /out/xa-skills-builtin /app/xa-skills-builtin
-
-# Copy built-in skill manifests and UI assets, symlinking entrypoints to /app/xa-skills-builtin
-COPY packages/xa-server/xa-skill/xa-skill-echo/skill.toml /app/skills/xa-skill-echo/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-echo/ui /app/skills/xa-skill-echo/ui
-COPY packages/xa-server/xa-skill/xa-skill-schedule/skill.toml /app/skills/xa-skill-schedule/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-schedule/ui /app/skills/xa-skill-schedule/ui
-COPY packages/xa-server/xa-skill/xa-skill-webhook/skill.toml /app/skills/xa-skill-webhook/skill.toml
-COPY packages/xa-server/xa-skill/xa-skill-webhook/ui /app/skills/xa-skill-webhook/ui
-RUN for sk in echo schedule webhook; do \
-      mkdir -p "/app/skills/xa-skill-${sk}/bin"; \
-      ln -s /app/xa-skills-builtin "/app/skills/xa-skill-${sk}/bin/xa-skill-${sk}"; \
-    done

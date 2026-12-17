@@ -18,21 +18,16 @@ Guidance for AI coding agents working in the `xa-buddy` repository.
 │   ├── ARCHITECTURE.md                  # Speaker actors and connection methods
 │   ├── PROTOCOL.md                      # Agent WS + Skill HTTP protocol specs
 │   └── TODO.md                          # Roadmap / backlog
-├── sdk/rust/
-│   ├── xa-skill-protocol/               # Skill HTTP contract
-│   └── xa-skill-sdk/                    # Optional Rust SDK and protocol re-exports
+├── deploy/presets.toml                  # Optional pinned release ZIPs (empty by default)
 ├── packages/
+│   ├── xa-log/                          # Structured logging
+│   ├── xa-skill-protocol/               # Skill HTTP contract
 │   ├── xa-speaker-types/                # Shared capabilities, backend kind and playback types
 │   ├── xa-agent-protocol/               # Agent WebSocket control and PCM frames
 │   ├── xa-backend/                      # AgentBackend and XiaomiCloudBackend
 │   ├── xa-agent/                        # Speaker-side Rust daemon (aarch64/armv7 musl)
 │   ├── xa-server/                       # Core microkernel server (Axum + rust-embed)
-│   │   ├── src/                         # API, speaker actors, registry, skill supervisor
-│   │   └── xa-skill/                    # 3 built-in skills + multi-call launcher
-│   │       ├── xa-skill-echo/           # Fixed replies
-│   │       ├── xa-skill-schedule/       # ICS / webcal calendar & reminders
-│   │       ├── xa-skill-webhook/        # Outbound HTTP webhook (text / audio / JSON)
-│   │       └── xa-skills-builtin/       # Single-binary multi-entry dispatcher for Docker
+│   │   └── src/                         # API, speaker actors, registry, skill supervisor
 │   ├── xa-web/                          # React 19 + TypeScript + Tailwind v4 Web UI
 │   │   ├── public/controls.css          # Shared control sizing/styling tokens (used by iframes)
 │   │   ├── public/panel-dialog.js       # Shared modal/toast bridge for skill UIs
@@ -59,7 +54,7 @@ Runtime data (`data/`) is local state and must never be committed.
   - Dynamic triggers (e.g., `radio` favorites, `webhook` rules) are pushed via `core.update_dynamic_triggers` and synced to `xa-agent` for zero-leakage hook interception.
 - **Embedded Web UI (`xa-web`)**:
   - Built into `packages/xa-web/dist` and embedded directly into `xa-server` via `rust-embed`.
-  - Skill panels (`packages/xa-server/xa-skill/*/ui/index.html`) are rendered inside `<SkillFrame>` iframes and receive theme updates via `postMessage({ type: 'xa:context', theme })`.
+  - Skill panels (`../xa-buddy-skills/skills/*/ui/index.html`) are rendered inside `<SkillFrame>` iframes and receive theme updates via `postMessage({ type: 'xa:context', theme })`.
 
 ---
 
@@ -83,8 +78,8 @@ npm --prefix packages/xa-web run preview      # Local preview of packages/xa-web
 
 # Rust tests & builds
 cargo test --workspace --locked
-# External music skill (sibling checkout)
-cargo test --manifest-path ../xa-buddy-skills/Cargo.toml -p xa-skill-music
+# External SDK (sibling checkout)
+cargo test --manifest-path ../xa-buddy-skills/Cargo.toml -p xa-skill-sdk
 cargo build --workspace
 
 # Cross-compile static xa-agent for Xiaomi speakers (requires zig + cargo-zigbuild)
@@ -102,7 +97,7 @@ make build-docker
 1. **Keep Official Cloud Mode & Agent Mode in sync**:
    - Whenever adding or modifying speaker capabilities, controls, telemetry, playback/volume/TTS behavior, or status fields, keep both **Cloud mode** (`packages/xa-backend/src/cloud.rs`) and **Agent mode** (`packages/xa-backend/src/agent.rs` + `packages/xa-agent/`) in sync (or explicitly document/handle any platform limitation).
 2. **Support both Light and Dark themes in all UI changes**:
-   - Every visual or layout change in `packages/xa-web` and skill sub-panels (`packages/xa-server/xa-skill/*/ui/index.html`) must be verified for both **Light** and **Dark** themes.
+   - Every visual or layout change in `packages/xa-web` and skill sub-panels (`../xa-buddy-skills/skills/*/ui/index.html`) must be verified for both **Light** and **Dark** themes.
    - Prefer shared CSS tokens (`packages/xa-web/src/index.css`, `packages/xa-web/public/controls.css`), `dark:` / `[data-theme="dark"]` styles, and avoid hardcoded light-only backgrounds/text colors that lose contrast in Dark mode.
    - Ensure skill iframes handle `postMessage({ type: 'xa:context', theme })` cleanly.
 3. **Keep Demo Mock (`packages/xa-web/src/demoMock.ts`) in sync**:
@@ -110,9 +105,9 @@ make build-docker
    - Use strictly synthetic, privacy-safe placeholder data (`example.local`, `192.168.1.x`, `xxxx****0000`, `10000****`) — never real API keys, tokens, Xiaomi UIDs, LAN IPs, or personal `.ics` / media URLs.
 4. **Always restore normal `xa-web/dist` after Demo builds**:
    - `xa-server` embeds `packages/xa-web/dist` at compile time. After running `npm --prefix packages/xa-web run build:demo`, run `npm --prefix packages/xa-web run build` before rebuilding `xa-server` so Demo mode is not baked into the server binary.
-5. **Adding or modifying a built-in skill**:
-   - Register in workspace `Cargo.toml`, `packages/xa-server/xa-skill/xa-skills-builtin`, `Dockerfile`, and (if it has a UI) `BUILTIN_SKILL_UIS` in `packages/xa-web/vite.config.ts` and `packages/xa-web/src/demoMock.ts`.
-   - Keep skill UIs self-contained HTML referencing `/controls.css` and `/panel-dialog.js`; use `--control-h` (`32px`) / `--control-h-sm` (`28px`) so inputs, selects, and buttons align consistently.
+5. **SDK and skill releases**:
+   - SDK, macros and skills live in ../xa-buddy-skills. The skills workspace consumes xa-log, xa-skill-protocol and xa-speaker-types via Git. Refresh its Cargo.lock after publishing core changes.
+   - For trusted presets edit deploy/presets.toml, pin both release assets and run python3 scripts/presets.py --check.
 6. **Xiaomi MiNA Cloud quirks (`xa-backend/src/cloud.rs`)**:
    - Escape `&` as `\u0026` in MiNA `remote/ubus` JSON payloads so speaker `messagingagent` does not corrupt URL query strings.
    - On LX06, `player_play_url` keeps `player_get_play_status` stuck at `status: 1` for several minutes after EOF. The server combines completion events with a track duration watchdog and sends one `track_finished` callback. The music skill selects the next track in its response.

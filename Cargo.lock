@@ -2377,92 +2377,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "xa-skill-echo"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
- "xa-skill-sdk",
-]
-
-[[package]]
 name = "xa-skill-protocol"
 version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
  "xa-speaker-types",
-]
-
-[[package]]
-name = "xa-skill-schedule"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
- "xa-skill-sdk",
-]
-
-[[package]]
-name = "xa-skill-sdk"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "xa-log",
- "xa-skill-protocol",
-]
-
-[[package]]
-name = "xa-skill-webhook"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "futures-util",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
- "xa-skill-sdk",
-]
-
-[[package]]
-name = "xa-skills-builtin"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "tokio",
- "xa-skill-echo",
- "xa-skill-schedule",
- "xa-skill-webhook",
 ]
 
 [[package]]

@@ -14,15 +14,12 @@ def stage_skills(data, *skills):
     external = root.parent / 'xa-buddy-skills'
     for skill in skills:
         name = 'xa-skill-' + skill
-        src = root / 'packages/xa-server/xa-skill' / name
-        local = src.is_dir()
-        if not local:
-            src = external / 'skills' / skill
+        src = external / 'skills' / skill
         dest = data / 'skills' / skill
         (dest / 'bin').mkdir(parents=True)
         shutil.copy(src / 'skill.toml', dest)
         shutil.copytree(src / 'ui', dest / 'ui')
-        shutil.copy((root if local else external) / 'target/debug' / name, dest / 'bin')
+        shutil.copy(external / 'target/debug' / name, dest / 'bin')
 
 
 class MockAgentState:

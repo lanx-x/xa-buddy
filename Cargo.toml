@@ -1,18 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "sdk/rust/xa-log",
+    "packages/xa-log",
     "packages/xa-agent",
     "packages/xa-speaker-types",
-    "sdk/rust/xa-skill-protocol",
+    "packages/xa-skill-protocol",
     "packages/xa-server",
     "packages/xa-agent-protocol",
     "packages/xa-backend",
-    "sdk/rust/xa-skill-sdk",
-    "packages/xa-server/xa-skill/xa-skill-echo",
-    "packages/xa-server/xa-skill/xa-skill-webhook",
-    "packages/xa-server/xa-skill/xa-skill-schedule",
-    "packages/xa-server/xa-skill/xa-skills-builtin",
 ]
 
 [workspace.package]
@@ -22,12 +17,11 @@ license = "MIT"
 authors = ["xa-buddy contributors"]
 
 [workspace.dependencies]
-xa-log = { path = "sdk/rust/xa-log" }
-xa-skill-protocol = { path = "sdk/rust/xa-skill-protocol" }
+xa-log = { path = "packages/xa-log" }
+xa-skill-protocol = { path = "packages/xa-skill-protocol" }
 xa-speaker-types = { path = "packages/xa-speaker-types" }
 xa-agent-protocol = { path = "packages/xa-agent-protocol" }
 xa-backend = { path = "packages/xa-backend" }
-xa-skill-sdk = { path = "sdk/rust/xa-skill-sdk" }
 
 anyhow = "1.0"
 async-trait = "0.1"

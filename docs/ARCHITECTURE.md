@@ -51,7 +51,7 @@ Webhook 将 JSON 单动作和组合动作统一转换为技能响应的 `actions
 
 ## 日志与对话追踪
 
-`sdk/rust/xa-log` 统一处理 tracing 字段与 JSON 输出。事件通过 `category` 显式选择分类，未指定时使用模块默认值。控制台不解析消息文案。服务端通过 `log_hub.rs` 保存同一份有界记录，技能输出和生命周期事件使用 `skill_id` 区分。实时事件仍通过独立的 SSE 通道推送。
+`packages/xa-log` 统一处理 tracing 字段与 JSON 输出。事件通过 `category` 显式选择分类，未指定时使用模块默认值。控制台不解析消息文案。服务端通过 `log_hub.rs` 保存同一份有界记录，技能输出和生命周期事件使用 `skill_id` 区分。实时事件仍通过独立的 SSE 通道推送。
 
 新语音指令获得 `session_id`，只有路由到现有会话的追问才复用它。每轮使用音箱的 `dialog_id`。队列任务复制本轮字段，音频中转在登记时保存上下文，以便后续 HTTP 请求、播放结束和地址回收关联到同一个 `playback_id`。媒体所有权使用独立的 `media_session_id`。切换技能、用户停止、音箱离线、超时和正常结束会产生相应的结束事件。
 
@@ -65,7 +65,7 @@ Webhook 将 JSON 单动作和组合动作统一转换为技能响应的 `actions
 
 ## 技能和部署
 
-内置技能为固定回复、日程和出站 Webhook。音乐、电台等扩展独立发布。技能在子进程中通过 HTTP 通信。语音和媒体回调返回动作，服务端绑定调用身份、检查权限并执行。面板与定时任务使用单独授权的动作接口。Rust 技能可使用 `sdk/rust/xa-skill-sdk`，协议类型位于 `sdk/rust/xa-skill-protocol`，其他语言可直接实现 [技能协议](SKILL_DEV_GUIDE.md)。控制台由 `packages/xa-web` 构建后嵌入服务端。
+SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 独立维护。核心镜像按 `deploy/presets.toml` 打包已发布的技能，默认列表为空。技能在子进程中通过 HTTP 通信。语音和媒体回调返回动作，服务端绑定调用身份、检查权限并执行。事件和定时回调由服务端派发，技能按需返回动作。业务 API 和后台任务通过 `Executor` 提交动作数组，服务端检查 `proactive` 及每项动作权限。Rust 技能通过 `#[xa_skill]` 在结构体的固有 impl 上声明处理方法，由技能仓库的 `sdk/rust/xa-skill-sdk` 托管进程入口、鉴权和回调，协议类型位于 `packages/xa-skill-protocol`，其他语言可直接实现 [技能协议](SKILL_DEV_GUIDE.md)。控制台由 `packages/xa-web` 构建后嵌入服务端。
 
 本次配置不兼容旧版本。备份旧数据，使用新目录重新绑定账号和音箱，重新生成助手配置。助手只使用一个 [server] 配置段，详见 [通信协议](PROTOCOL.md)。
 

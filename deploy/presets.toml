@@ -1,0 +1,13 @@
+# Empty by default. To bundle trusted releases, replace skills = [] with
+# one [[skills]] per skill. Pin each platform's release ZIP and SHA-256.
+skills = []
+
+# [[skills]]
+# id = "echo"
+# version = "0.1.0"
+# [skills.amd64]
+# url = "https://github.com/lanx-x/xa-buddy-skills/releases/download/echo-v0.1.0/xa-skill-echo-linux-x86_64-musl.zip"
+# sha256 = "<64 hex digits>"
+# [skills.arm64]
+# url = "https://github.com/lanx-x/xa-buddy-skills/releases/download/echo-v0.1.0/xa-skill-echo-linux-aarch64-musl.zip"
+# sha256 = "<64 hex digits>"
