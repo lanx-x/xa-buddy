@@ -1,6 +1,6 @@
 # xa-buddy 自定义技能开发指南
 
-基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用镜像内置的 Python 3 + `uv` 编写脚本技能。
+基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 镜像内置的 Python 3 + `uv` 编写脚本技能。
 
 ## 开发前提示：大部分场景可直接使用 Webhook 完成
 
@@ -95,7 +95,7 @@ gua-skill/
     └── index.html
 ```
 
-> **关于构建与优先级**：官方 Docker 镜像基于 `ghcr.io/astral-sh/uv:python3.12-alpine`（不含 `glibc`，已内置 `python3` 与 `uv`）。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，同 ID 技能会覆盖内置版本。
+> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python 和 uv。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RT=py`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，同 ID 技能会覆盖内置版本。
 
 ## 2. `skill.toml` 规范
 
@@ -341,7 +341,7 @@ XA_SKILL_GRANTS='{"my-player":["proactive","media_control","play_media"]}'
 
 ## 6. 最小可运行示例（Rust / Go / Python）
 
-任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用官方镜像内置的 **Python 3 + `uv`** 编写跨平台脚本技能。
+任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用 `xa-buddy-py` 内置的 **Python 3 + `uv`** 编写跨平台脚本技能。
 
 ### 6.1 Rust 示例
 
@@ -440,7 +440,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.g
 
 ### 6.3 Python 3 + `uv` 示例
 
-官方 Docker 镜像基于 `ghcr.io/astral-sh/uv:python3.12-alpine`，已内置 `python3` 与 `uv`（缓存持久化于 `/app/data/.cache/uv`）。
+在部署目录的 `.env` 中设置 `XA_RT=py`，执行 `docker compose pull && docker compose up -d`。该镜像包含 Python 3.12 与 `uv`（缓存持久化于 `/app/data/.cache/uv`）。
 
 #### 方式 1：纯标准库脚本（零依赖，需 `chmod +x bin/gua-skill`）
 
@@ -535,10 +535,10 @@ docker run -d --name xa-server \
   -p 37890:37890 \
   -v ./data:/app/data \
   -v ./my-skills:/app/data/custom-skills \
-  ghcr.io/lanx-x/xa-buddy:latest
+  ghcr.io/lanx-x/xa-buddy-py:latest
 ```
 
-> **注意（Alpine 运行环境说明）**：官方 Docker 镜像基于 `Alpine Linux`（不含 `glibc`，已内置 `python3` 与 `uv`）。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
+> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-py` 内置 `python3` 与 `uv`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
 
 ### 方式 C：打包 `.zip` 上传热安装
 
@@ -613,7 +613,7 @@ curl -X PUT http://<server>:37890/api/v1/skills/gua-skill/binary \
 
 在「运行日志 → 对话记录」展开一次对话，按轮查看技能调用、音频读取、播放完成和重新开麦。系统日志可以按音箱、连接方式、技能、分类、级别和关键词过滤。点击记录可查看字段，导出会保存符合当前条件的 JSON。对话记录导出包含匹配会话的完整可用上下文。
 
-「技能中心 → 日志」从同一份记录读取当前技能的输出和生命周期事件。清空该技能日志也会移除系统日志里带有该技能编号的记录。服务端在内存中保留最近 2,000 条，重启清空。开发时使用 `make dev-logs`，部署后使用 `docker logs -f xa-server`。控制台清空操作不影响 Docker 日志。
+「技能中心 → 日志」从同一份记录读取当前技能的输出和生命周期事件。清空该技能日志也会移除系统日志里带有该技能编号的记录。服务端在内存中保留最近 2,000 条，重启清空。开发时使用 `make log`，部署后使用 `docker logs -f xa-server`。控制台清空操作不影响 Docker 日志。
 
 ### 技能如何写日志
 

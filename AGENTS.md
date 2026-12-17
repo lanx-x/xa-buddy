@@ -11,8 +11,9 @@ Guidance for AI coding agents working in the `xa-buddy` repository.
 ```text
 .
 ├── Cargo.toml                           # Rust workspace root
-├── Makefile                             # Entrypoint delegating to ./scripts/xa.sh
+├── Makefile                             # Entrypoint delegating to ./scripts/xa.py
 ├── Dockerfile                           # Multi-stage Alpine release image
+├── docker-compose.dev.yml               # Local development with optional xa-voice
 ├── deploy/docker-compose.yml            # End-user Docker Compose deployment
 ├── docs/
 │   ├── ARCHITECTURE.md                  # Speaker actors and connection methods
@@ -63,10 +64,12 @@ Runtime data (`data/`) is local state and must never be committed.
 ```bash
 # Local Docker development (Linux musl binaries, port 37890, shared ./data)
 make dev
+make dev-all       # Start xa-server and xa-voice on the same Compose network
+make dev-voice     # Start or refresh only xa-voice with mounted Python sources
 make dev-web       # Refresh mounted Web UI
 make dev-agent     # Refresh speaker binary separately
-make dev-logs
-make dev-stop
+make log      # Follow logs for both services
+make dev-stop      # Stop all development services
 # Alternative native development, after stopping Docker
 make dev-native
 make dev-native-stop

@@ -5,6 +5,8 @@ services:
     build:
       context: .
       target: runtime-base
+      args:
+        XA_RUNTIME: python
     ports:
       - "37890:37890"
     volumes:
@@ -18,7 +20,29 @@ services:
       - RUST_LOG=${RUST_LOG:-info,xa_server=debug}
       - XA_WEB_DIR=/app/web
       - XA_AUDIO_BASE_URL
-networks:
-  default:
-    name: ${XA_DEV_NETWORK:-xa-buddy-dev_default}
-    external: ${XA_DEV_EXTERNAL_NETWORK:-false}
+
+  xa-voice:
+    profiles: ["all"]
+    image: xa-buddy-voice:dev-runtime
+    build:
+      context: ./packages/xa-voice
+      target: voice-runtime
+    ports:
+      - "127.0.0.1:${XA_VOICE_PORT:-37900}:37900"
+    volumes:
+      - ./packages/xa-voice/xa_voice:/app/xa_voice:ro
+      - ./packages/xa-voice/download_models.py:/app/download_models.py:ro
+      - ./packages/xa-voice/models:/models
+    environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONUNBUFFERED=1
+      - XA_VOICE_TOKEN
+      - XA_VOICE_THREADS=${XA_VOICE_THREADS:-2}
+      - XA_VOICE_GAIN_DB
+      - XA_VOICE_KWS_SCORE
+      - XA_VOICE_KWS_THRESHOLD
+      - XA_VOICE_OWW_MODELS
+      - XA_VOICE_OWW_THRESHOLD
+      - XA_VOICE_ASR_LANGUAGE
+      - XA_VOICE_LOG_LEVEL
+      - TZ=Asia/Shanghai

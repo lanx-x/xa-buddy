@@ -1708,7 +1708,7 @@ export default function App() {
                                           title={
                                             agentInfo?.available
                                               ? `推送服务端托管的 xa-agent (v${agentInfo.version}) 并自动重启`
-                                              : '服务端尚未就绪 xa-agent 二进制（请先执行 ./scripts/xa.sh build agent）'
+                                              : '服务端尚未就绪 xa-agent 二进制（请先执行 ./scripts/xa.py build agent）'
                                           }
                                           className="xa-action secondary"
                                         >

@@ -1,3 +1,5 @@
+ARG XA_RUNTIME=basic
+
 # Stage 1: Build Web UI once natively on $BUILDPLATFORM (shared by amd64 & arm64)
 FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/packages/xa-web
@@ -59,15 +61,19 @@ COPY deploy/presets.toml deploy/
 COPY scripts/presets.py scripts/
 RUN python3 scripts/presets.py --arch "$TARGETARCH" --output /out/skills
 
-# Stage 5: Official uv Alpine runtime image (bundled with Python 3.12 + uv for script skills)
-FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime-base
+# Stage 5: Select the runtime independently of the shared build stages.
+FROM alpine:3.22 AS runtime-basic
+
+FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime-python
+ENV UV_CACHE_DIR=/app/data/.cache/uv
+
+FROM runtime-${XA_RUNTIME} AS runtime-base
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 
 ENV XA_DATA_DIR=/app/data \
     XA_SKILLS_DIR=/app/skills \
     XA_CUSTOM_SKILLS_DIR=/app/data/custom-skills \
-    UV_CACHE_DIR=/app/data/.cache/uv \
     RUST_LOG=info
 
 EXPOSE 37890

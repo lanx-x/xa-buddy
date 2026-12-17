@@ -72,14 +72,14 @@ BIN="target/${TARGET}/release/xa-agent"
 # 1. Cross-compile xa-agent for LX06
 if [[ "${SKIP_BUILD}" == "false" ]]; then
   echo "==> [1/5] Cross-compiling xa-agent (${TARGET})..."
-  ./scripts/xa.sh build agent --target "${TARGET}"
+  ./scripts/xa.py build agent --target "${TARGET}"
 else
   echo "==> [1/5] Skipping build (--skip-build)"
 fi
 
 if [[ ! -f "${BIN}" ]]; then
   echo "Error: xa-agent binary not found at ${BIN}" >&2
-  echo "Run without --skip-build or execute ./scripts/xa.sh build agent --target ${TARGET}" >&2
+  echo "Run without --skip-build or execute ./scripts/xa.py build agent --target ${TARGET}" >&2
   exit 1
 fi
 

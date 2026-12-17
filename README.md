@@ -48,7 +48,7 @@ xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后�
 
 ## 快速部署
 
-只需下载编排文件即可直接拉取 GitHub Container Registry（GHCR）预构建镜像运行：
+将 [deploy/docker-compose.yml](deploy/docker-compose.yml) 下载到独立的部署目录，在该目录中运行 Docker Compose 命令，拉取 GitHub Container Registry（GHCR）预构建镜像。
 
 ```bash
 mkdir -p xa-buddy && cd xa-buddy
@@ -61,14 +61,28 @@ docker compose up -d
 docker compose --profile all up -d
 ```
 
-升级到最新版本：
+### 选择服务端镜像
+
+| 部署目录中 `.env` 的设置 | 运行环境 |
+| --- | --- |
+| 不设置 `XA_RT` 或留空（默认） | Alpine 基础版，适合原生二进制技能 |
+| `XA_RT=py` | 包含 Python 3.12 和 uv，支持原生技能和 Python 脚本技能 |
+
+**升级前**，如果已安装「这瓜保熟吗」等 Python 技能，请先在 `docker-compose.yml` 同目录的 `.env` 中设置以下内容。
+
+```dotenv
+XA_RT=py
+XA_VERSION=latest
+```
+
+`XA_VERSION` 可改为具体版本标签，同时用于独立语音引擎。删除 `XA_RT=py` 即可切回基础版，两版沿用相同的 `./data` 和端口。切换或升级后执行以下命令。
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
 - 持久化数据目录：`./data`（挂载至容器 `/app/data`）
-- 可选语音模型目录：`./voice-models`（启用 `voice` profile 时挂载至 `/models`）
+- 可选语音模型目录：`./voice-models`（启用 `all` profile 时挂载至 `/models`）
 
 启动后浏览器访问 `http://<服务器IP>:37890`：
 1. 点击「音箱管理 → + 添加音箱」：
@@ -78,23 +92,36 @@ docker compose pull && docker compose up -d
 
 ## 本地开发
 
-安装 Docker Compose、Rust（rustup）、Zig、cargo-zigbuild、Node.js、npm 和 curl。在仓库根目录运行以下命令。
+开发命令使用 [docker-compose.dev.yml](docker-compose.dev.yml)。请安装 Docker Compose、Rust（rustup）、Zig、cargo-zigbuild、Python 3.11+、uv（可选，推荐）、Node.js、npm 和 curl，在仓库根目录运行。
 
 ```bash
-make dev          # 增量编译并启动，访问 http://127.0.0.1:37890
-make dev-logs     # 跟踪服务日志
-make dev-shell    # 进入容器
-make dev-stop     # 停止开发容器，保留数据
+make dev          # 只启动或更新 xa-server，访问 http://127.0.0.1:37890
+make dev-all      # 启动 xa-server 和 xa-voice 联调
+make dev-voice    # 只启动或更新 xa-voice，保留正在运行的 xa-server
+make log     # 跟踪开发服务日志
+make dev-shell    # 进入 xa-server 容器
+make dev-stop     # 停止两个开发服务，保留数据和模型
 ```
 
 开发与部署都使用 **37890** 和 **./data**。同一时间只运行一个服务实例。切换前先停止原有服务，避免两边同时写入配置。旧镜像若为 `/app/data/custom-skills` 创建过独立卷，请先检查卷里的技能，开发容器直接使用 `./data/custom-skills`，不会自动合并旧卷。
 
-首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端，使用 Python 3.11+ 准备预置目录，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
+`make dev` 使用带 Python 和 uv 的开发环境。首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端，使用 Python 3.11+ 准备预置目录，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
 
 - 只改 React 前端时运行 `make dev-web`，无需重启容器。
 - 音箱助手按需构建。运行 `make dev-agent` 生成 aarch64 版本，或运行 `XA_AGENT_TARGET=armv7-unknown-linux-musleabihf make dev-agent` 生成 armv7 版本。已有产物在启动时自动挂载。
 - 音频中转默认尝试从宿主机路由推断地址。多网卡或 VPN 环境可在根目录 `.env` 设置 `XA_AUDIO_BASE_URL=http://192.168.1.100:37890`，换成音箱可访问的地址后重新运行 `make dev`。
 - 需要原生调试时，先运行 `make dev-stop`，再运行 `make dev-native`。使用 `make dev-native-stop` 停止原生服务。
+
+### 联调独立语音引擎
+
+1. 运行 `make dev-all`。首次启动会构建 Python 运行环境（镜像内使用 `uv` 安装依赖），并下载缺少的模型到 `packages/xa-voice/models/`。控制台就绪时模型可能仍在下载，用 `make log` 查看进度。
+2. 在「全局策略」启用独立语音引擎，填写 `ws://xa-voice:37900/ws` 和全局唤醒词。两个容器通过同一个 Compose 网络通信。
+3. 在音箱管理中，将支持 PCM 上行的音箱切换到「独立语音引擎」，说出唤醒词和语音指令，观察两个服务的日志。
+
+修改 Rust 代码后运行 `make dev`，不会重启语音引擎。修改 `packages/xa-voice/xa_voice/` 或 `download_models.py` 后运行 `make dev-voice`，容器会重新加载挂载的源码。修改语音引擎的依赖或 Dockerfile 后，先运行 `docker compose -f docker-compose.dev.yml --profile all build xa-voice`，再运行 `make dev-voice`。`make build-voice` 在本机准备 `.venv` 时同样优先使用 `uv`，未安装时回退 `pip`。
+
+宿主机调试可连接 `ws://127.0.0.1:37900/ws`。根目录 `.env` 中的 `XA_VOICE_PORT` 只改变宿主机端口，容器之间仍使用 37900。切换到独立部署或原生运行前，请先停止使用同一端口和模型目录的实例。
+
 
 ---
 
@@ -112,9 +139,9 @@ Rust 技能独立编译，在 `src/main.rs` 中为结构体的 `impl` 添加 `#[
 
 安装 Webhook 技能后，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
-自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用官方镜像内置的 **Python 3 + `uv`** 编写脚本技能：
+自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 内置的 **Python 3 + `uv`** 编写脚本技能：
 
-- 官方 Docker 镜像基于 `ghcr.io/astral-sh/uv:python3.12-alpine`（不含 `glibc`，已内置 `python3` 与 `uv`）：原生二进制技能需编译为 Linux musl 静态二进制，Python 脚本技能可直接运行（通过 `skill.toml` 的 `setup` 字段如 `uv sync --frozen` 异步安装第三方依赖）。
+- 两版镜像都基于 Alpine。原生二进制技能需编译为 Linux musl 静态二进制。Python 脚本技能需选用 `xa-buddy-py`（通过 `skill.toml` 的 `setup` 字段如 `uv sync --frozen` 异步安装第三方依赖）。
 - 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
 - 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / Python 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide)（Markdown 源码见 [docs/SKILL_DEV_GUIDE.md](docs/SKILL_DEV_GUIDE.md)）。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
