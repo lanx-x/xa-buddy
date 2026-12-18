@@ -1,6 +1,6 @@
 # xa-buddy 自定义技能开发指南
 
-基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 镜像内置的 Python 3 + `uv` 编写脚本技能。
+基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 镜像内置的 Python 3 编写脚本技能。
 
 ## 使用语音规则
 
@@ -40,7 +40,7 @@
 选择「远端响应」，填写服务地址、请求方法和可选的请求头、请求体。默认 POST 会发送本轮语音、设备、会话、声纹和匹配结果。后续追问会送回该规则，无需重复关键词。
 
 - **模板变量**：URL 与 Body 模板均支持 `{{text}}`（完整语音文本）、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 以及正则捕获组 `{{match.1}}`、`{{match.2}}`…（URL 内自动编码，JSON Body 内自动转义）。
-- **兼容第三方接口**：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 **「仅触发」** 并填写「兜底回复」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。
+- **调用第三方接口**：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 **「仅触发」** 并填写「兜底回复」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。
 
 ### 远端响应格式（按 `Content-Type` 自动分发）
 
@@ -125,7 +125,7 @@ gua-skill/
     └── index.html
 ```
 
-> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python 和 uv。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RT=py`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，同 ID 技能会覆盖内置版本。
+> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RT=py`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，同 ID 技能会覆盖内置版本。
 
 ## 2. `skill.toml` 规范
 
@@ -136,7 +136,7 @@ version = "0.1.0"                     # 语义化版本号
 description = "测试自定义语音回复技能"
 permissions = []
 icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
-# runtime = "python-uv"               # Python 3 加 uv。只用 Python 3 时填 "python"，原生技能省略
+# runtime = "python"               # Python 技能必填，原生技能省略
 # setup = "uv sync --frozen"          # 可选：首次安装或版本升级时在技能目录异步执行的初始化命令（最长 300s）
 entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路径
 # ui_dir = "ui"                       # 可选：独立管理面板静态目录
@@ -144,7 +144,7 @@ entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路�
 [triggers]
 priority = 50                         # 匹配优先级（越大越先匹配）
 keywords = ["这瓜保熟吗"]               # 命中即触发并同步到音箱端边缘预抢占
-regex = []                            # 可选：POSIX-ERE 兼容正则（多字节汉字后接 ?/+/* 须加括号如 (换)?）
+regex = []                            # 可选：POSIX 扩展正则表达式（多字节汉字后接 ?/+/* 须加括号如 (换)?）
 wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词
 ```
 
@@ -354,25 +354,25 @@ def on_cron(req, config):
 
 ### 5.2 权限与主动操作
 
-Rust 回调和能力注入见 [SDK 设计与迁移](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
+Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
 把 `permissions = ["proactive", "play_media", "media_control"]` 写在 `skill.toml` 顶层、首个表之前。外部技能默认只有基础语音回复，其他操作须由部署者额外授权。服务端取声明与授权的交集。内置目录里的技能默认使用清单声明，显式配置同名授权时也会取交集。只把可信技能放入内置目录。权限控制覆盖服务端接口，子进程仍能使用所在系统开放的文件与网络资源。
 
-在 Compose 的 `.env` 中按需设置并重建容器。原生运行时导出同名环境变量。下例演示已迁移的自定义技能如何申请主动权限。该权限也允许后台发起操作，仅授予可信且确实需要的技能。
+在 Compose 的 `.env` 中按需设置并重建容器。原生运行时导出同名环境变量。下例演示自定义技能如何申请主动权限。该权限也允许后台发起操作，仅授予可信且确实需要的技能。
 
 ```dotenv
 XA_SKILL_GRANTS='{"my-player":["proactive","media_control","play_media"]}'
 ```
 
 - 语音、媒体、Cron 和 Event 回调直接返回动作，处理失败时丢弃整组。可用 `MediaSession` 读取预留的媒体编号。
-- 面板和后台主动操作均需要 `proactive` 以及各个动作的权限，并遵守勿扰。旧面板权限不会自动升级。
+- 面板和后台主动操作均需要 `proactive` 以及各个动作的权限，并遵守勿扰。
 - 面板和后台任务用 `POST /actions`，例如 `{"device_id":"default","actions":[{"type":"speak","text":"今日没有安排"}]}`。成功响应含可选 `media_session_id`。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。
 - `PUT /triggers` 更新该技能的动态触发词，例如 `{"keywords":["听新闻"],"regex":[]}`。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 `Triggers::update`。
 - 独立的实时 PCM 通道 `WS /speaker/{device_id}/stream` 需要 `proactive` 和 `pcm_stream`。普通语音、媒体回调和音频取流均使用 HTTP。
 
 ## 6. 最小可运行示例（Rust / Go / Python）
 
-任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用 `xa-buddy-py` 内置的 **Python 3 + `uv`** 编写跨平台脚本技能。
+任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用 `xa-buddy-py` 内置的 **Python 3** 编写跨平台脚本技能。
 
 ### 6.1 Rust 示例
 
@@ -408,7 +408,7 @@ impl Greeting {
 
 在清单中注册“你好”触发词即可测试语音。第一轮播报后等待 10 秒。返回 `None` 允许继续路由，`Some(vec![])` 表示已静默处理。自定义 API 路径为 `POST /skills/<id>/api/announce`，请求体是 JSON 字符串 `"default"`。执行示例中的组合动作需在清单声明并授权 `proactive` 和 `set_volume`。
 
-有状态技能通过 `#[init]` 构造 `Self`，用 `#[on_config_change]` 接收配置。按需添加 `#[on_media]`、`#[on_event]` 或按任务 ID 注册多个 `#[on_cron("id")]`。详见 [SDK 设计与迁移](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
+有状态技能通过 `#[init]` 构造 `Self`，用 `#[on_config_change]` 接收配置。按需添加 `#[on_media]`、`#[on_event]` 或按任务 ID 注册多个 `#[on_cron("id")]`。详见 [SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
 ### 6.2 Go 示例
 
@@ -469,11 +469,11 @@ CGO_ENABLED=0 go build -o gua-skill/bin/gua-skill main.go
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.go
 ```
 
-### 6.3 Python 3 + `uv` 示例
+### 6.3 Python 3 示例
 
-在部署目录的 `.env` 中设置 `XA_RT=py`，执行 `docker compose pull && docker compose up -d`。该镜像包含 Python 3.12 与 `uv`（缓存持久化于 `/app/data/.cache/uv`）。
+在部署目录的 `.env` 中设置 `XA_RT=py`，执行 `docker compose pull && docker compose up -d`。该镜像包含完整的 Python 3.12 运行环境。原生部署请将 `python3` 和 `uv` 加入服务端的 `PATH`。
 
-脚本技能在 `skill.toml` 顶层声明运行环境，纯 Python 3 脚本填写 `runtime = "python"`，使用 uv 的脚本填写 `runtime = "python-uv"`。发布到技能仓库时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
+Python 技能统一在 `skill.toml` 顶层声明 `runtime = "python"`。发布到技能仓库时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
 
 #### 方式 1：纯标准库脚本（零依赖，需 `chmod +x bin/gua-skill`）
 
@@ -532,7 +532,7 @@ if __name__ == "__main__":
 id = "gua-skill"
 name = "买瓜技能"
 version = "0.1.0"
-runtime = "python-uv"
+runtime = "python"
 setup = "uv sync --frozen"
 entrypoint = "bin/start.sh"
 ```
@@ -572,7 +572,7 @@ docker run -d --name xa-server \
   ghcr.io/lanx-x/xa-buddy-py:latest
 ```
 
-> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-py` 内置 `python3` 与 `uv`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
+> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-py` 内置 Python 运行环境。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
 
 ### 方式 C：打包 `.zip` 上传热安装
 
@@ -580,7 +580,7 @@ docker run -d --name xa-server \
 cd gua-skill && zip -r ../gua-skill.zip .
 ```
 
-然后在 Web 控制台「技能中心 → + 添加技能」拖拽或点击上传 `gua-skill.zip`，服务端自动解压至 `data/custom-skills/` 并热启动。
+然后在 Web 控制台「技能中心 → + 添加本地技能」拖拽或点击上传 `gua-skill.zip`，服务端自动解压至 `data/custom-skills/` 并热启动。
 
 ### 方式 D：通过 HTTP 接口查询平台并直接部署（适合脚本 / CI / AI Agent）
 
@@ -802,6 +802,7 @@ Fork 并克隆 [lanx-x/xa-buddy-registry](https://github.com/lanx-x/xa-buddy-reg
 ```json
 {
   "id": "gua-skill",
+  "runtime": "python",
   "name": "买瓜技能",
   "version": "0.1.0",
   "description": "测试自定义语音回复技能",

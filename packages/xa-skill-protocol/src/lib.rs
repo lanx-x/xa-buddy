@@ -16,7 +16,7 @@ pub struct SkillManifest {
     #[serde(default)]
     pub icon: Option<String>,
     pub entrypoint: String,
-    /// Omit for native packages. Script packages declare "python" or "python-uv".
+    /// Omit for native packages. Python scripts declare "python".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     /// Optional one-time setup command executed inside the skill directory before

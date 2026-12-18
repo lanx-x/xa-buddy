@@ -69,7 +69,7 @@ Webhook 将 JSON 单动作和组合动作统一转换为技能响应的 `actions
 
 SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 独立维护。核心镜像按 `deploy/presets.toml` 打包已发布的技能，默认列表为空。技能在子进程中通过 HTTP 通信。语音和媒体回调返回动作，服务端绑定调用身份、检查权限并执行。事件和定时回调由服务端派发，技能按需返回动作。业务 API 和后台任务通过 `Executor` 提交动作数组，服务端检查 `proactive` 及每项动作权限。Rust 技能通过 `#[xa_skill]` 在结构体的固有 impl 上声明处理方法，由技能仓库的 `sdk/rust/xa-skill-sdk` 托管进程入口、鉴权和回调，协议类型位于 `packages/xa-skill-protocol`，其他语言可直接实现 [技能协议](SKILL_DEV_GUIDE.md)。控制台由 `packages/xa-web` 构建后嵌入服务端。
 
-本次配置不兼容旧版本。备份旧数据，使用新目录重新绑定账号和音箱，重新生成助手配置。助手只使用一个 [server] 配置段，详见 [通信协议](PROTOCOL.md)。
+每个音箱助手通过一个 `[server]` 配置段指定连接的服务端，详见 [通信协议](PROTOCOL.md)。
 
 ## 本地验证
 

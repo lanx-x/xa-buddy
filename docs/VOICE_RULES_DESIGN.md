@@ -1,6 +1,6 @@
 # 语音规则设计
 
-「语音规则」(`rules`) 合并了固定回复和出站 Webhook。见[配置示例](SKILL_DEV_GUIDE.md#使用语音规则)。旧版 `echo`、`webhook` 的配置和授权不会自动迁移。
+「语音规则」(`rules`) 支持本地动作和远端 Webhook 响应。见[配置示例](SKILL_DEV_GUIDE.md#使用语音规则)。
 
 ## 用户如何选择
 

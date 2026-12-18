@@ -6,8 +6,11 @@ import type {
   QueueSnapshot,
   ServerLogEntry,
   SkillSummary,
+  RemoteSourceCatalog,
   VoiceEngineSnapshot,
 } from './types'
+
+declare const __DEMO_REGISTRY__: RemoteSourceCatalog
 
 declare global {
   interface Window {
@@ -436,10 +439,10 @@ export function installDemoMock() {
       return jsonResp({ deleted: true })
     }
     if (path === '/api/v1/skills/install' && method === 'POST') {
-      if (!skills.some((s) => s.id === 'gua-skill')) {
+      if (!skills.some((s) => s.id === 'local-demo')) {
         skills.push({
-          id: 'gua-skill',
-          name: '买瓜技能（示例）',
+          id: 'local-demo',
+          name: '本地技能（示例）',
           version: '0.1.0',
           description: '通过本地上传安装的演示技能',
           icon: '🍉',
@@ -447,17 +450,17 @@ export function installDemoMock() {
           enabled: true,
           status: 'running',
           ui_mount: null,
-          api_mount: '/skills/gua-skill/api',
+          api_mount: '/skills/local-demo/api',
           triggers: {
             priority: 50,
-            keywords: ['这瓜保熟吗'],
+            keywords: ['测试本地技能'],
             regex: [],
             events: [],
           },
         })
       }
-      pushLog('skill', 'xa_server::skills', 'installed custom skill zip gua-skill (Demo)')
-      return jsonResp({ ok: true, id: 'gua-skill' })
+      pushLog('skill', 'xa_server::skills', 'installed custom skill zip local-demo (Demo)')
+      return jsonResp({ ok: true, id: 'local-demo' })
     }
     if (path === '/api/v1/agent/info' && method === 'GET') {
       const info: HostedAgentInfo = {
@@ -543,95 +546,33 @@ export function installDemoMock() {
       return jsonResp({ logs: filtered.slice(-Math.min(2000,Math.max(1,Number(params.get('tail') || 300)))) })
     }
     if (path === '/api/v1/skill-sources/catalog' && method === 'GET') {
-      return jsonResp({
-        host_platform: 'linux-x86_64-musl',
-        sources: [
-          {
-            id: 'official',
-            name: 'xa-buddy 官方技能仓库',
-            url: 'https://lanx-x.github.io/xa-buddy-registry/index.json',
-            enabled: true,
-            builtin: true,
-            ok: true,
-            error: null,
-            description: '面向 xa-buddy 的扩展与社区技能集合',
-            updated_at: '2026-12-15T14:00:00Z',
-            skills: [
-              {
-                id: 'wol',
-                name: '局域网唤醒 (WoL)',
-                version: '0.1.0',
-                description: '语音或接口触发 Wake-on-LAN 魔术包唤醒局域网主机，支持服务端直发与音箱代发',
-                author: 'lanx-x',
-                icon: '⚡',
-                download_url: 'https://github.com/lanx-x/xa-skill-wol/releases/download/v0.1.0/xa-skill-wol-linux-x86_64-musl.zip',
-                sha256: '0000000000000000000000000000000000000000000000000000000000000000',
-                size: 2457600,
-                compatible: true,
-                matched_platform: 'linux-x86_64-musl',
-                supported_platforms: ['linux-x86_64-musl', 'linux-aarch64-musl'],
-                min_server_version: '0.1.3',
-                homepage: 'https://github.com/lanx-x/xa-skill-wol',
-                keywords: ['唤醒', '开机', '打开电脑', '打开台式机'],
-                source_id: 'official',
-                source_name: 'xa-buddy 官方技能仓库',
-                installed: false,
-                installed_version: null,
-                has_update: false,
-              },
-              {
-                id: 'demo-podcast',
-                runtime: 'python-uv',
-                runtime_error: '缺少 python3、uv。请在部署目录的 .env 中设置 XA_RT=py，然后运行 docker compose pull && docker compose up -d。',
-                name: '播客订阅播放',
-                version: '0.2.0',
-                description: '订阅 RSS 播客并按语音指令播放最新一期节目（Demo 演示条目）',
-                author: 'xa-buddy',
-                icon: '🎙️',
-                download_url: 'https://example.local/registry/demo-podcast-any.zip',
-                sha256: '0000000000000000000000000000000000000000000000000000000000000000',
-                size: 4404019,
-                compatible: true,
-                matched_platform: 'any',
-                supported_platforms: ['any'],
-                min_server_version: '0.1.3',
-                homepage: 'https://github.com/lanx-x/xa-buddy-registry',
-                keywords: ['播放播客', '最新一期'],
-                source_id: 'official',
-                source_name: 'xa-buddy 官方技能仓库',
-                installed: false,
-                installed_version: null,
-                has_update: false,
-              },
-              {
-                id: 'demo-arm-only',
-                name: 'ARM 专用音频工具',
-                version: '0.1.0',
-                description: '仅提供 ARM64 构建的示例扩展技能，用于展示架构不兼容提示',
-                author: 'xa-buddy',
-                icon: '🔧',
-                download_url: null,
-                sha256: null,
-                size: null,
-                compatible: false,
-                matched_platform: null,
-                supported_platforms: ['linux-aarch64-musl'],
-                min_server_version: '0.1.3',
-                homepage: 'https://github.com/lanx-x/xa-buddy-registry',
-                keywords: ['音频工具'],
-                source_id: 'official',
-                source_name: 'xa-buddy 官方技能仓库',
-                installed: false,
-                installed_version: null,
-                has_update: false,
-              },
-            ],
-          },
-        ],
+      const source = __DEMO_REGISTRY__
+      const entries = source.skills.map(entry => {
+        const installed = skills.find(s => s.id === entry.id)
+        return {
+          ...entry, installed: !!installed, installed_version: installed?.version,
+          has_update: !!installed && installed.version !== entry.version,
+        }
       })
+      return jsonResp({ host_platform: 'linux-x86_64-musl', sources: [{ ...source, skills: entries }] })
     }
     if (path === '/api/v1/skill-sources/install' && method === 'POST') {
-      return jsonResp({ skills: [] }, 201)
+      const { download_url } = await readJsonBody(init)
+      const entry = __DEMO_REGISTRY__.skills.find(s => s.download_url === download_url)
+      if (!entry?.compatible || entry.runtime_error) {
+        return jsonResp({ error: entry?.runtime_error || '没有可用的安装包' }, 400)
+      }
+      const { id, name, version, icon, description, keywords } = entry
+      const existing = skills.find(s => s.id === id)
+      if (existing) {
+        Object.assign(existing, { name, version, icon, description })
+      } else {
+        skills.push({
+          id, name, version, icon, description, source: 'custom', enabled: true, status: 'running',
+          api_mount: `/skills/${id}/api/`, triggers: { priority: 50, keywords, regex: [], events: [] },
+        })
+      }
+      return jsonResp({ skills }, 201)
     }
 
     // Device actions

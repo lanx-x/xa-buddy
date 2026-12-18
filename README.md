@@ -5,7 +5,7 @@
 xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后，你可以用语音播放私人音乐、查询日程、与 AI 对话或控制家中的设备。目前支持小米小爱音箱。
 
 > 🌐 在线体验（免服务器纯前端 Demo）：<a href="https://lanx-x.github.io/xa-buddy/" target="_blank" rel="noopener noreferrer">https://lanx-x.github.io/xa-buddy/</a>  
-> 所有数据均在浏览器本地模拟，可直接体验设备控制、音量滑块、官方技能仓库、勿扰策略与明暗主题切换。
+> 技能列表来自构建时的官方仓库，设备控制、安装和启停操作均在浏览器本地模拟。
 
 ## 核心特性
 
@@ -26,22 +26,20 @@ xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后�
 
 ## 技能安装与镜像预置
 
-核心镜像默认不预置技能。首次使用时在「技能中心」从仓库安装或上传技能包。原固定回复和 Webhook 已合并为「语音规则」(`rules`)。请停用旧技能，在新面板中重新建立规则，旧配置不会自动导入。自定义技能和配置继续保存在 `./data`。
+核心镜像默认不预置技能。首次使用时在「技能中心」从仓库安装或上传技能包。技能和配置保存在 `./data`。
 
 维护者可在 [deploy/presets.toml](deploy/presets.toml) 指定需要预置的版本及 amd64、arm64 的 ZIP 下载地址与 SHA-256。仅添加可信来源，预置技能会获得清单声明的权限。运行 `python3 scripts/presets.py --check` 检查清单。Docker 发布和 `make dev` 共用清单，空清单不会请求技能仓库。
 
-以下技能在 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 独立开发和发布。
+以下技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 独立发布，可在「技能中心 → 技能仓库」中查看[官方索引](https://lanx-x.github.io/xa-buddy-registry/index.json)并安装。
 
 - **日程管理（`schedule`）**：支持 `webcal://` / `.ics` 日历订阅（完整支持 `UNTIL` / `COUNT` / `EXDATE` / `RECURRENCE-ID` / `CANCELLED`）、按星期自定义早间播报时间与临近日程提前提醒。
 - **语音规则（`rules`）** 将关键词或正则匹配到的语音交给本地动作或远端 Webhook。本地响应执行完即结束，远端响应可以追问。见[配置示例](docs/VOICE_RULES_DESIGN.md)。
 
-更多扩展技能托管于独立仓库 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 与官方索引 [xa-buddy-registry](https://github.com/lanx-x/xa-buddy-registry)，可在 Web 控制台「技能中心 → 官方技能仓库」按当前架构一键安装、停用与卸载：
-
-- **大模型对话（`llm`）**：接入任意 OpenAI 兼容 API（OpenAI / DeepSeek / 通义千问 / Ollama 等），默认支持多轮连续对话、自动开麦免唤醒追问与网页独立对话面板。
+- **大模型对话（`llm`）**：接入采用 OpenAI 接口格式的服务（OpenAI / DeepSeek / 通义千问 / Ollama 等），默认支持多轮连续对话、自动开麦免唤醒追问与网页独立对话面板。
 - **本地音乐库（`music`）**：对接 Jellyfin / Plex / Subsonic / 飞牛音乐，支持远端歌单拉取、语音点歌、连续自动切歌、断点续播与队列控制。
 - **网络电台（`radio`）**：直播电台收听，支持频道收藏、语音别名点播以及 HLS 直连 / 零 FFmpeg AAC 代理流。
 - **局域网唤醒（`wol`）**：语音或接口发送 Wake-on-LAN 魔术包唤醒局域网主机，支持服务端直发与音箱代发。
-- **这瓜保熟吗（`gua-skill`）**：基于 Python 3 + `uv` 的官方示例技能。
+- **这瓜保熟吗（`gua-skill`）**：基于 Python 3 的官方示例技能。
 
 ---
 
@@ -65,11 +63,11 @@ docker compose --profile all up -d
 | 部署目录中 `.env` 的设置 | 运行环境 |
 | --- | --- |
 | 不设置 `XA_RT` 或留空（默认） | Alpine 基础版，适合原生二进制技能 |
-| `XA_RT=py` | 包含 Python 3.12 和 uv，支持原生技能和 Python 脚本技能 |
+| `XA_RT=py` | 包含 Python 3.12，支持原生技能和 Python 脚本技能 |
 
-技能仓库和已安装列表会标出「需要 Python」或「需要 Python + uv」。缺少对应工具时，技能中心会提示切换镜像，并暂停该技能的安装、更新或启用。原生部署请将缺少的工具加入服务端的 PATH。已安装且带界面的技能都会列在桌面侧栏「技能面板」，停用的技能可从面板入口启用。
+技能仓库和已安装列表会标出「需要 Python」。缺少 Python 运行环境时，技能中心会提示切换镜像，并暂停该技能的安装、更新或启用。已安装且带界面的技能都会列在桌面侧栏「技能面板」，停用的技能可从面板入口启用。
 
-**升级前**，如果已安装「这瓜保熟吗」等 Python 技能，请先在 `docker-compose.yml` 同目录的 `.env` 中设置以下内容。
+如需使用「华强买瓜」等 Python 技能，请在 `docker-compose.yml` 同目录的 `.env` 中设置以下内容。
 
 ```dotenv
 XA_RT=py
@@ -93,6 +91,8 @@ docker compose pull && docker compose up -d
 
 ## 本地开发
 
+`npm --prefix packages/xa-web run build:demo` 在构建时读取[官方技能索引](https://lanx-x.github.io/xa-buddy-registry/index.json)。Demo 在浏览器内模拟安装和启停，刷新页面会重置操作。重新构建 Demo 即可更新技能列表。正式前端使用 `npm --prefix packages/xa-web run build`，无需连接技能仓库。
+
 开发命令使用 [docker-compose.dev.yml](docker-compose.dev.yml)。请安装 Docker Compose、Rust（rustup）、Zig、cargo-zigbuild、Python 3.11+、uv（可选，推荐）、Node.js、npm 和 curl，在仓库根目录运行。
 
 ```bash
@@ -105,9 +105,9 @@ make dev-shell    # 进入 xa-server 容器
 make dev-stop     # 停止两个开发服务，保留数据和模型
 ```
 
-开发与部署都使用 **37890** 和 **./data**。同一时间只运行一个服务实例。切换前先停止原有服务，避免两边同时写入配置。旧镜像若为 `/app/data/custom-skills` 创建过独立卷，请先检查卷里的技能，开发容器直接使用 `./data/custom-skills`，不会自动合并旧卷。
+开发与部署都使用 **37890** 和 **./data**。同一时间只运行一个服务实例。切换前请先停止正在运行的服务，避免多个实例同时写入配置。
 
-`make dev` 使用带 Python 和 uv 的开发环境。首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端，使用 Python 3.11+ 准备预置目录，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
+`make dev` 使用带 Python 的开发环境。首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端，使用 Python 3.11+ 准备预置目录，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
 
 - 只改 React 前端时运行 `make dev-web`，无需重启容器。
 - 音箱助手按需构建。运行 `make dev-agent` 生成 aarch64 版本，或运行 `XA_AGENT_TARGET=armv7-unknown-linux-musleabihf make dev-agent` 生成 armv7 版本。已有产物在启动时自动挂载。
@@ -141,10 +141,10 @@ Rust 技能独立编译，在 `src/main.rs` 中为结构体的 `impl` 添加 `#[
 
 安装「语音规则」并选择远端响应后，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
-自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 内置的 **Python 3 + `uv`** 编写脚本技能：
+自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 内置的 **Python 3** 编写脚本技能：
 
-- 两版镜像都基于 Alpine。原生二进制技能需编译为 Linux musl 静态二进制。Python 脚本技能需选用 `xa-buddy-py`（通过 `skill.toml` 的 `setup` 字段如 `uv sync --frozen` 异步安装第三方依赖）。
-- 在 Web 控制台「技能中心 → + 添加技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
+- 两版镜像都基于 Alpine。原生二进制技能需编译为 Linux musl 静态二进制。Python 脚本技能需选用 `xa-buddy-py`，在 `skill.toml` 中声明 `runtime = "python"`。
+- 在 Web 控制台「技能中心 → + 添加本地技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
 - 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / Python 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide)（Markdown 源码见 [docs/SKILL_DEV_GUIDE.md](docs/SKILL_DEV_GUIDE.md)）。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。
 
@@ -168,9 +168,7 @@ Rust 技能独立编译，在 `src/main.rs` 中为结构体的 `impl` 添加 `#[
 
 [MIT](LICENSE)
 
-## 升级与部署
-
-本次开发版更改了配置和通信协议。请先备份数据，用同一版本的 Server、助手和技能重新部署。在控制台选择「添加音箱 → 安装音箱助手」生成新的安装命令。旧的监听配置和多服务器列表已移除。原有持久化音箱记录需要重新绑定，请使用新的数据目录进行验证。
+## 音频中转地址
 
 在 Docker、反向代理或多网卡环境中，将环境变量 `XA_AUDIO_BASE_URL` 设置为音箱可访问的服务器地址，例如 `http://192.168.1.100:37890`。容器端口映射、域名和防火墙需允许音箱访问这个地址。默认自动推断本机地址和实际监听端口。
 

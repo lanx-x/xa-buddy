@@ -4,7 +4,7 @@
 #   wget https://raw.githubusercontent.com/lanx-x/xa-buddy/main/deploy/docker-compose.yml
 #   docker compose up -d
 #
-# In .env, set XA_RT=py for Python 3.12 + uv skills.
+# In .env, set XA_RT=py for Python skills.
 # Leave XA_RT unset or empty for the base image (native skills only). XA_VERSION applies to both.
 #
 # Upgrade:

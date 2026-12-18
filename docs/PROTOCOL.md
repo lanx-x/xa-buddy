@@ -68,7 +68,7 @@
 
 ## 二、`xa-server` ↔ 本地 Skill 子进程协议
 
-技能协议面向自部署环境中的可信子进程。服务端管理设备、权限、播放和会话，技能负责业务判断。实现任意语言的技能只需要遵守本节。Rust 函数名、宏、提取器和业务面板路径不构成跨语言契约。Rust 接口见 [SDK 设计与迁移](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
+技能协议面向自部署环境中的可信子进程。服务端管理设备、权限、播放和会话，技能负责业务判断。实现任意语言的技能只需要遵守本节。Rust 函数名、宏、提取器和业务面板路径不构成跨语言契约。Rust 接口见 [SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
 最小语音技能只需清单、可执行入口、健康检查和语音回调。服务端启动技能时提供监听地址和实例密钥。业务报文使用 UTF-8 JSON，音频端点直接传输字节。没有额外握手、请求签名或常驻技能控制连接。
 
@@ -90,7 +90,8 @@ name = "自定义音乐库"
 version = "0.1.0"
 description = "本地曲库检索、HTTP Range 推流与自动连播"
 icon = "🎵"                   # 可选：支持 Emoji、包内相对图片路径（如 "icon.svg" / "icon.png"，自动挂载至 /skills/<id>/icon）或 http(s)/data URL
-setup = "uv sync --frozen"    # 可选：首次安装或版本变更时在技能目录内异步执行的初始化/装依赖命令（最长 300s，成功后写入标记跳过）
+# runtime = "python"          # Python 技能声明运行环境，原生技能省略
+# setup = "uv sync --frozen"  # 可选的依赖安装命令，最长执行 300 秒
 entrypoint = "bin/skill"
 ui_dir = "ui"                 # 可选，存在时自动挂载至 /skills/music/ui/
 
@@ -286,7 +287,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 #### Skill Registry 索引 JSON 规范（v1）
 
-技能条目与包内 `skill.toml` 共用可选的顶层 `runtime` 字段。原生技能省略，`python` 要求 `python3`，`python-uv` 还要求 `uv`。平台匹配与运行环境独立，`any` 不代表已安装解释器。目录与已安装技能接口返回 `runtime` 和 `runtime_error`，后者为空表示运行环境检查通过。安装或更新 ZIP 时，服务端在覆盖现有技能前检查包内要求，缺少工具或不支持声明的运行环境时拒绝安装。
+技能条目与包内 `skill.toml` 共用可选的顶层 `runtime` 字段。原生技能省略，Python 技能统一声明 `runtime = "python"`。平台匹配与运行环境独立，`any` 不代表已安装解释器。目录与已安装技能接口返回 `runtime` 和 `runtime_error`，后者为空表示运行环境检查通过。安装或更新 ZIP 时，服务端在覆盖现有技能前检查包内要求，缺少工具或不支持声明的运行环境时拒绝安装。
 
 技能仓库索引（默认官方源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
 ```json

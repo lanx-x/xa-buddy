@@ -2425,29 +2425,18 @@ fn missing_runtime(
     available: impl Fn(&str) -> bool,
     docker: bool,
 ) -> Option<String> {
-    let tools: &[&str] = match runtime {
-        "python" => &["python3"],
-        "python-uv" => &["python3", "uv"],
-        _ => {
-            return Some(format!(
-                "当前版本不支持运行环境「{runtime}」，请升级服务端。"
-            ))
-        }
-    };
-    let missing = tools
-        .iter()
-        .filter(|tool| !available(tool))
-        .copied()
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
+    if runtime != "python" {
+        return Some("当前服务端不支持此技能所需的运行环境。".into());
+    }
+    if available("python3") && available("uv") {
         return None;
     }
     let hint = if docker {
         "请在部署目录的 .env 中设置 XA_RT=py，然后运行 docker compose pull && docker compose up -d。"
     } else {
-        "请安装缺少的工具，确保 xa-server 能通过 PATH 找到它们，然后重启服务。"
+        "请按技能开发指南配置完整的 Python 运行环境，然后重启服务。"
     };
-    Some(format!("缺少 {}。{hint}", missing.join("、")))
+    Some(format!("此技能需要 Python。{hint}"))
 }
 
 fn check_runtime(manifest: &SkillManifest) -> Result<()> {
@@ -3009,12 +2998,13 @@ mod tests {
     #[test]
     fn skill_runtime_requirements_are_independent_of_platform() {
         assert!(runtime_error(None).is_none());
-        assert!(missing_runtime("python", |name| name == "python3", false).is_none());
-        assert!(missing_runtime("python-uv", |_| true, true).is_none());
-        let base = missing_runtime("python-uv", |_| false, true).unwrap();
+        assert!(missing_runtime("python", |_| true, true).is_none());
+        let base = missing_runtime("python", |_| false, true).unwrap();
         assert!(base.contains("XA_RT=py") && base.contains("docker compose up -d"));
-        let native = missing_runtime("python-uv", |name| name == "python3", false).unwrap();
-        assert!(native.contains("缺少 uv") && !native.contains("XA_RT"));
+        let native = missing_runtime("python", |name| name == "python3", false).unwrap();
+        assert!(native.contains("Python") && !native.contains("uv") && !native.contains("XA_RT"));
+        assert!(!base.contains("uv"));
+        assert!(missing_runtime("python", |name| name == "uv", false).is_some());
         assert!(missing_runtime("unknown", |_| true, false).is_some());
     }
 

@@ -181,9 +181,8 @@ function formatBytes(bytes?: number | null): string | null {
 }
 
 function RuntimeBadge({ runtime }: { runtime?: string | null }) {
-  if (!runtime) return null
-  const name = runtime === 'python-uv' ? 'Python + uv' : runtime === 'python' ? 'Python' : runtime
-  return <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-700 font-medium">需要 {name}</span>
+  if (runtime !== 'python') return null
+  return <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-700 font-medium">需要 Python</span>
 }
 
 function RuntimeHint({ message }: { message?: string | null }) {
@@ -2392,7 +2391,7 @@ export default function App() {
                                                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
                                                       {item.matched_platform === 'any'
                                                         ? '跨平台'
-                                                        : item.matched_platform || '兼容'}
+                                                        : item.matched_platform || '可用'}
                                                     </span>
                                                   ) : (
                                                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
@@ -2749,7 +2748,7 @@ export default function App() {
                         {(voiceEngineForm.asr_mode ?? 'local_hotwords') === 'remote' ? (
                           <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
                             <div className="text-[11px] text-slate-500">
-                              兼容所有 OpenAI <code className="font-mono">/v1/audio/transcriptions</code> 接口（如 SiliconFlow、OpenAI Whisper、Groq 或自建 Faster-Whisper / FunASR 服务）；请求失败时自动回退本地 ASR。
+                              支持使用 OpenAI <code className="font-mono">/v1/audio/transcriptions</code> 格式的接口（如 SiliconFlow、OpenAI Whisper、Groq 或自建 Faster-Whisper / FunASR 服务）；请求失败时自动回退本地 ASR。
                             </div>
                             <div className="grid sm:grid-cols-2 gap-3">
                               <div className="sm:col-span-2">
@@ -3068,7 +3067,7 @@ export default function App() {
                       <div className="rounded-md bg-slate-900 text-slate-100 p-3.5 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[11px] font-semibold text-slate-400">
-                            调用示例（兼容 /api/v1/push、/api/v1/speak、/api/v1/play_url）
+                            调用示例（适用于 /api/v1/push、/api/v1/speak、/api/v1/play_url）
                           </span>
                           <button
                             type="button"
@@ -3848,7 +3847,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                 {/* Section 1: 简单介绍 */}
                 <section className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    上传包含 skill.toml 和入口文件的 ZIP 包。原生技能需匹配服务端架构，官方 Docker 镜像使用 Linux musl。Python 技能请使用带 Python 和 uv 的镜像，在部署目录的 .env 设置 XA_RT=py 后运行 docker compose pull &amp;&amp; docker compose up -d。
+                    上传包含 skill.toml 和入口文件的 ZIP 包。原生技能需匹配服务端架构，官方 Docker 镜像使用 Linux musl。Python 技能请使用Python 版镜像，在部署目录的 .env 设置 XA_RT=py 后运行 docker compose pull &amp;&amp; docker compose up -d。
                     <a
                       href={localGuideUrl}
                       target="_blank"

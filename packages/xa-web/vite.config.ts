@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { loadDemoRegistry } from './scripts/demoRegistry'
 import { renderSkillGuideHtml } from './scripts/renderSkillGuide'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -47,12 +48,13 @@ function demoFallbackPlugin(): Plugin {
   }
 }
 
-export default defineConfig(() => {
+export default defineConfig(async () => {
   const isDemo = process.env.VITE_DEMO_MODE === 'true'
   const base = process.env.VITE_BASE_PATH || '/'
 
   return {
     base,
+    define: isDemo ? { __DEMO_REGISTRY__: JSON.stringify(await loadDemoRegistry()) } : {},
     plugins: [
       react(),
       tailwindcss(),
