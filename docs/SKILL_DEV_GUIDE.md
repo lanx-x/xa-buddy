@@ -1,8 +1,9 @@
 # xa-buddy 自定义技能开发指南
 
-基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-python` 镜像内置的 Python 3 编写脚本技能。
+基于微内核 HTTP 回调协议，本指南使用 Rust（xa-skill-sdk）或 Python 编写技能。
 
-## 使用语音规则
+## 但是, 你真的需要编写技能吗?
+编写技能前先来了解"语音规则"这个技能, 说不定你的需求用它就能满足.
 
 安装并启用「语音规则」(`rules`)，在技能面板中填写名称、关键词或正则表达式。规则从上到下匹配，停用的规则不会同步触发词。每次只执行首条命中规则，修改顺序即可调整优先级。
 
@@ -100,12 +101,11 @@ Webhook 的音频回复、`play_audio` 和 `play_media` 都由 xa-server 中转�
 
 每组 1 到 16 个动作。整组先校验，格式不合法时整组都不执行。执行中断或失败时跳过后续动作，已完成的操作不会回滚。每段短音频等待对应的播放结束事件，最多等待 300 秒。音箱助手等待文字播报确认，小米云端在下一步前按文字估算等待时间。
 
-## 快速开始：AI Prompt 模板
-
-可以直接将下方提示词发给 AI 编程助手（Cursor / Claude Code / Codex），按规范生成代码、根据服务端平台自动构建并一键部署：
+## 只有开发技能才能满足我的需求
+如果是这样,  可以直接将下方提示词发给 AI 编程助手（Cursor / Claude Code / Codex），按规范生成代码、根据服务端平台自动构建并一键部署：
 
 ```text
-请使用 Rust（或 Go / Python）开发一个 xa-buddy 自定义技能，目录名为 gua-skill：
+请使用 Rust 开发 xa-buddy 自定义技能，目录名为 gua-skill：
 1. 开发规范请严格参考：https://raw.githubusercontent.com/lanx-x/xa-buddy/main/docs/SKILL_DEV_GUIDE.md
 2. 触发关键词：["这瓜保熟吗"]，优先级 50，语音命中后回复："我开水果摊的，能卖给你生瓜蛋子"
 3. 编写脚本和 Makefile，调用服务器接口（未指定则使用 localhost）完成构建、打包和部署
@@ -125,7 +125,7 @@ gua-skill/
     └── index.html
 ```
 
-> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RUNTIME=python`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。集市安装不会覆盖现有技能。
+> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RUNTIME=python`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。集市安装不会覆盖现有技能。
 
 ## 2. `skill.toml` 规范
 
@@ -147,25 +147,6 @@ keywords = ["这瓜保熟吗"]               # 命中即触发并同步到音箱
 regex = []                            # 可选：POSIX 扩展正则表达式（多字节汉字后接 ?/+/* 须加括号如 (换)?）
 wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词
 ```
-
-### 2.1 `permissions` 可选值
-
-`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下六种：
-
-| 权限值 | 含义 | 适用操作 |
-| --- | --- | --- |
-| `proactive` | 主动操作：不依赖用户语音请求即可向音箱发起操作 | 面板或后台调用 `POST /actions`；Cron / Event 回调返回非空动作；建立实时 PCM 通道。此权限不包含其他动作权限。 |
-| `play_media` | 持久媒体播放：创建、替换或续播媒体会话 | `play_media` 动作，例如播放音乐、电台及媒体回调中的自动切歌。 |
-| `media_control` | 播放控制：操作已有播放状态 | `pause`、`resume`、`stop` 动作；不包含启动新媒体播放。 |
-| `set_volume` | 音量控制：修改音箱的绝对音量 | `set_volume` 动作，范围为 0 到 100。 |
-| `send_udp` | 局域网 UDP 发包：通过服务端或支持该能力的音箱发出数据报 | `send_udp` 动作，例如 Wake-on-LAN；仍受 UDP 地址、端口、数据长度与设备能力限制。 |
-| `pcm_stream` | 实时 PCM 播放：将技能产生的音频数据实时送往音箱 | `WS /speaker/{device_id}/stream`，必须同时拥有 `proactive`；不代表读取音箱麦克风的权限。 |
-
-这些权限彼此独立，不能相互替代；只声明实际需要的权限，不支持通配符或隐式的权限包含关系。其他字符串不是当前 Core 定义的权限，不会使技能获得额外能力。
-
-**基础能力无需配置额外权限**：在语音回调中返回 `speak`（文字播报）或 `play_audio`（短音频回复，包括合法的 URL、文件及 HTTP 取流来源），以及正常注册触发词、查询设备、读取本技能配置等。因此，普通语音问答技能可以使用空数组。
-
-声明权限并不等于获得授权。外部技能还须在 WebUI 中由用户逐项授权。主动操作与动作权限如何组合，见第 5.2 节「权限与主动操作」。
 
 ## 3. 运行时环境变量
 
@@ -247,20 +228,6 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。请在系统设置中填写音箱可访问的服务器地址。
 
-#### 两轮音频问答
-
-用户说“这瓜保熟吗”，技能返回第一段并请求追问。
-
-```json
-{"handled":true,"actions":[{"type":"play_audio","source":{"type":"file","path":"seg1.mp3"},"expect_reply":{}}]}
-```
-
-服务端等当前播放编号的结束事件，再请求支持开麦的音箱继续收音。命令确认、下载完成或超时都不会触发开麦。小米云端需要再次唤醒。第二轮收到 `in_session: true` 且内容是“我问你这瓜保熟吗”时才返回第二段，省略 `expect_reply`即可结束。
-
-```json
-{"handled":true,"actions":[{"type":"play_audio","source":{"type":"file","path":"seg2.mp3"}}]}
-```
-
 ### 4.3 `POST /invoke/media` 与连续播放
 
 音乐技能管理队列和选曲，服务端管理音箱及播放焦点。语音开始播放时返回下面的响应。服务端在语音请求头 `X-XA-Media-Session` 中预留媒体会话编号，技能可将它与队列关联。该编号不表示音箱已经接受播放。
@@ -301,24 +268,6 @@ expr = "0 * * * * *"
 
 ```json
 {"cron_id":"check_reminders","triggered_at":"2026-12-17T08:30:00+08:00"}
-```
-
-下面是 HTTP 处理函数完成鉴权和 JSON 解码后的业务示例。仅在用户配置的时间返回播报动作。
-
-```python
-from datetime import datetime
-
-def on_cron(req, config):
-    when = datetime.fromisoformat(req["triggered_at"])
-    if req["cron_id"] == "refresh_ics":
-        refresh_ics()
-    elif req["cron_id"] == "check_reminders":
-        if when.strftime("%H:%M") == config["summary_time"]:
-            return {
-                "device_id": config.get("device_id") or "default",
-                "actions": [{"type": "speak", "text": summary_for(when.date())}],
-            }
-    return {"actions": []}
 ```
 
 同一任务执行期间的下一次触发会跳过。服务端不重试失败的回调，也不补发停机期间的任务。业务逻辑需要去重时可使用 `cron_id` 和 `triggered_at`。完整语义见[定时任务与事件响应](PROTOCOL.md#定时任务与事件响应)。
@@ -374,9 +323,26 @@ def on_cron(req, config):
 
 ### 5.2 权限与主动操作
 
+#### 权限声明与可选值
+
+`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下六种：
+
+| 权限值 | 含义 | 适用操作 |
+| --- | --- | --- |
+| `proactive` | 主动操作：不依赖用户语音请求即可向音箱发起操作 | 面板或后台调用 `POST /actions`；Cron / Event 回调返回非空动作；建立实时 PCM 通道。此权限不包含其他动作权限。 |
+| `play_media` | 持久媒体播放：创建、替换或续播媒体会话 | `play_media` 动作，例如播放音乐、电台及媒体回调中的自动切歌。 |
+| `media_control` | 播放控制：操作已有播放状态 | `pause`、`resume`、`stop` 动作；不包含启动新媒体播放。 |
+| `set_volume` | 音量控制：修改音箱的绝对音量 | `set_volume` 动作，范围为 0 到 100。 |
+| `send_udp` | 局域网 UDP 发包：通过服务端或支持该能力的音箱发出数据报 | `send_udp` 动作，例如 Wake-on-LAN；仍受 UDP 地址、端口、数据长度与设备能力限制。 |
+| `pcm_stream` | 实时 PCM 播放：将技能产生的音频数据实时送往音箱 | `WS /speaker/{device_id}/stream`，必须同时拥有 `proactive`；不代表读取音箱麦克风的权限。 |
+
+这些权限彼此独立，不能相互替代；只声明实际需要的权限，不支持通配符或隐式的权限包含关系。其他字符串不是当前 Core 定义的权限，不会使技能获得额外能力。
+
+**基础能力无需配置额外权限**：在语音回调中返回 `speak` 或 `play_audio`、注册触发词、查询设备及读取本技能配置。因此，普通语音问答技能可以使用 `permissions = []`。声明权限并不等于获得授权；外部技能还须在 WebUI 中由用户逐项授权。
+
 Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
-权限的完整列表见第 2.1 节「`permissions` 可选值」。服务端实际允许的额外权限为技能清单声明与用户授权的交集。可信内置目录中的技能默认获得清单声明的权限，用户显式设置后也取交集。不要把不可信技能放入内置目录。
+服务端实际允许的额外权限为技能清单声明与用户授权的交集。可信内置目录中的技能默认获得清单声明的权限，用户显式设置后也取交集。不要把不可信技能放入内置目录。
 
 在 WebUI 的「技能中心 → 已安装 → 权限管理」中选择允许的操作并保存。安装新技能后会提示授权，未选择的权限保持拒绝；授权或撤销无须重启服务，已开始的播放等操作不会因此自动停止。授权保存在服务端数据目录，由 WebUI 统一管理。
 
@@ -412,158 +378,74 @@ Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-sk
 - `PUT /triggers` 更新该技能的动态触发词，例如 `{"keywords":["听新闻"],"regex":[]}`。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 `Triggers::update`。
 - 权限控制只约束经 Core 执行的操作，不是操作系统沙箱。技能子进程仍能使用所在系统开放的文件与网络资源；仅安装可信技能，并按需授权。
 
-## 6. 最小可运行示例（Rust / Go / Python）
+## 6. 最小可运行示例（Rust / Python）
 
-任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用 `xa-buddy-python` 内置的 **Python 3** 编写跨平台脚本技能。
+本指南提供 Rust 和 Python 两种实现：Rust 可编译为独立原生二进制，也可直接使用 `xa-buddy-python` 内置的 **Python 3** 编写跨平台脚本技能。
 
-### 6.1 Rust 示例
+### 6.1 Rust 示例：`gua-rust`
 
-在技能项目中添加 `xa-skill-sdk` 依赖。在 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skills) 工作区中使用 `xa-skill-sdk.workspace = true`。Rust 技能在 `src/main.rs` 中使用 `#[xa_skill]` 声明处理方法，SDK 自动生成程序入口。将编译出的独立可执行文件放到清单的 `entrypoint` 指定位置。以下代码来自 [可编译示例](https://github.com/lanx-x/xa-buddy-skills/blob/main/sdk/rust/xa-skill-sdk/examples/greeting.rs)。
+以下示例使用 xa-skill-sdk，实现与 Python 版相同的两段音频对话。目录中需包含 `seg1.mp3` 和 `seg2.mp3`；服务端在包内读取音频文件。
 
 ```rust
 use xa_skill_sdk::prelude::*;
 
-struct Greeting;
+#[derive(Default)]
+struct GuaSkill;
 
 #[xa_skill]
-impl Greeting {
+impl GuaSkill {
+    #[init]
+    fn init() -> Self {
+        Self
+    }
+
     #[on_voice]
-    async fn greet(&self, voice: Voice) -> Option<Vec<Action>> {
-        match voice.text.as_str() {
-            "你好" => Some(vec![Action::speak("要听音乐吗？").expect_reply()]),
-            "不用" if voice.in_session => Some(vec![]),
-            _ => None,
+    fn on_voice(&self, req: Voice) -> Option<Vec<Action>> {
+        let text = req.text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let text = text.trim_end_matches(['。', '！', '？', '!', '?', '.']);
+
+        if req.in_session {
+            return matches!(text, "我问你这瓜保熟吗" | "我问你,这瓜保熟吗" | "我问你，这瓜保熟吗")
+                .then(|| vec![Action::play_audio(Audio::file("seg2.mp3"))]);
         }
-    }
 
-    #[post("/announce")]
-    async fn announce(
-        &self,
-        executor: Executor,
-        Json(device): Json<String>,
-    ) -> Result<Json<ExecutionResult>> {
-        let actions = vec![Action::set_volume(30), Action::speak("你好")];
-        Ok(Json(executor.execute(&device, actions).await?))
+        (text == "这瓜保熟吗")
+            .then(|| vec![Action::play_audio(Audio::file("seg1.mp3")).expect_reply()])
     }
 }
 ```
 
-在清单中注册“你好”触发词即可测试语音。第一轮播报后等待 10 秒。返回 `None` 允许继续路由，`Some(vec![])` 表示已静默处理。自定义 API 路径为 `POST /skills/<id>/api/announce`，请求体是 JSON 字符串 `"default"`。执行示例中的组合动作需在清单声明并授权 `proactive` 和 `set_volume`。
+`skill.toml` 使用 `id = "gua-rust"`、`entrypoint = "bin/xa-skill-gua-rust"`，触发正则可设为 `^[[:space:]]*这瓜保熟吗([[:space:]]|[?!.]|？|。|！)*$`。Rust 包依赖 `xa-skill-sdk`，使用 `#[xa_skill]` 生成 HTTP 服务入口。完整实现见 [xa-buddy-skills 的 Gua Rust 技能](https://github.com/lanx-x/xa-buddy-skills/tree/main/skills/gua-rust)。
 
-有状态技能通过 `#[init]` 构造 `Self`，用 `#[on_config_change]` 接收配置。按需添加 `#[on_media]`、`#[on_event]` 或按任务 ID 注册多个 `#[on_cron("id")]`。详见 [SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
+### 6.2 Python 3 示例：`gua-python`
 
-### 6.2 Go 示例
-
-仅依赖 Go 标准库，零第三方依赖，单文件即可静态编译：
-
-```go
-package main
-
-import (
-	"encoding/json"
-	"log"
-	"net/http"
-	"os"
-)
-
-type voiceReq struct {
-	DeviceID string `json:"device_id"`
-	DialogID string `json:"dialog_id"`
-	Text     string `json:"text"`
-}
-
-func main() {
-	addr := os.Getenv("XA_SKILL_LISTEN_ADDR")
-	auth := "Bearer " + os.Getenv("XA_SKILL_SECRET")
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("/invoke/voice", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != auth {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
-		var req voiceReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
-			return
-		}
-		log.Printf("[gua-skill] device=%s text=%s", req.DeviceID, req.Text)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"handled": true,
-			"actions": []map[string]string{{"type":"speak","text":"我开水果摊的，能卖给你生瓜蛋子"}},
-		})
-	})
-
-	log.Fatal(http.ListenAndServe(addr, mux))
-}
-```
-
-```bash
-# 本机编译
-CGO_ENABLED=0 go build -o gua-skill/bin/gua-skill main.go
-
-# 面向 Alpine Docker 容器交叉编译（amd64 / arm64）
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.go
-```
-
-### 6.3 Python 3 示例
-
-在部署目录的 `.env` 中设置 `XA_RUNTIME=python`，执行 `docker compose pull && docker compose up -d`。该镜像包含完整的 Python 3.12 运行环境。原生部署请将 `python3` 和 `uv` 加入服务端的 `PATH`。
-
-Python 技能统一在 `skill.toml` 顶层声明 `runtime = "python"`。发布到技能集市时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
-
-#### 方式 1：纯标准库脚本（零依赖，需 `chmod +x bin/gua-skill`）
+Python 版使用 Starlette 和 Uvicorn，复用同样的两段音频与对话语义。此示例省略应用创建和启动代码，只展示语音回调逻辑：
 
 ```python
-#!/usr/bin/env python3
-import json
-import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+async def invoke_voice(request):
+    if request.headers.get("authorization") != f"Bearer {os.environ['XA_SKILL_SECRET']}":
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-ADDR = os.environ["XA_SKILL_LISTEN_ADDR"]
-AUTH = f"Bearer {os.environ.get('XA_SKILL_SECRET', '')}"
+    payload = await request.json()
+    text = "".join(payload.get("text", "").split()).rstrip("。！？!?.")
 
+    if payload.get("in_session", False):
+        if text not in ("我问你这瓜保熟吗", "我问你，这瓜保熟吗", "我问你,这瓜保熟吗"):
+            return JSONResponse({"handled": False})
+        action = {"type": "play_audio", "source": {"type": "file", "path": "seg2.mp3"}}
+    elif text == "这瓜保熟吗":
+        action = {
+            "type": "play_audio",
+            "source": {"type": "file", "path": "seg1.mp3"},
+            "expect_reply": {},
+        }
+    else:
+        return JSONResponse({"handled": False})
 
-class Handler(BaseHTTPRequestHandler):
-    def _send_json(self, code: int, payload: dict) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self) -> None:
-        if self.path == "/health":
-            self._send_json(200, {"status": "ok"})
-        else:
-            self._send_json(404, {"error": "not found"})
-
-    def do_POST(self) -> None:
-        if self.path != "/invoke/voice":
-            self._send_json(404, {"error": "not found"})
-            return
-        if self.headers.get("Authorization") != AUTH:
-            self._send_json(401, {"error": "unauthorized"})
-            return
-        length = int(self.headers.get("Content-Length", "0"))
-        req = json.loads(self.rfile.read(length) or b"{}")
-        print(f"[gua-skill] device={req.get('device_id')} text={req.get('text')}", flush=True)
-        self._send_json(200, {
-            "handled": True,
-            "actions": [{"type":"speak","text":"我开水果摊的，能卖给你生瓜蛋子"}],
-        })
-
-
-if __name__ == "__main__":
-    host, port = ADDR.rsplit(":", 1)
-    ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
+    return JSONResponse({"handled": True, "actions": [action]})
 ```
+
+`skill.toml` 使用 `id = "gua-python"`、`runtime = "python"`、`setup = "uv sync --frozen"` 和 `entrypoint = "bin/start.sh"`，并随包提供 `seg1.mp3`、`seg2.mp3`。完整实现见 [xa-buddy-skills 的 Gua Python 技能](https://github.com/lanx-x/xa-buddy-skills/tree/main/skills/gua-python)。
 
 #### 方式 2：使用 `setup` + `uv sync` 管理第三方依赖（推荐）
 
@@ -614,7 +496,7 @@ docker run -d --name xa-server \
   ghcr.io/lanx-x/xa-buddy-python:latest
 ```
 
-> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-python` 内置 Python 运行环境。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
+> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-python` 内置 Python 运行环境。Rust 技能需编译为 **Linux musl 静态二进制**（`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
 
 ### 方式 C：打包 `.zip` 上传热安装
 
@@ -822,8 +704,8 @@ print(json.dumps({
 
 | 平台键（`platform key`） | 推荐度 | 适用环境 | 典型编译目标 |
 | :--- | :--- | :--- | :--- |
-| `linux-x86_64-musl` | **强烈推荐** | Linux x86_64 Docker（Alpine / Debian / Ubuntu） | Rust `x86_64-unknown-linux-musl` / Go `CGO_ENABLED=0 GOOS=linux GOARCH=amd64` |
-| `linux-aarch64-musl` | **强烈推荐** | Linux ARM64 Docker（NAS / 树莓派 / Apple Silicon VM） | Rust `aarch64-unknown-linux-musl` / Go `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` |
+| `linux-x86_64-musl` | **强烈推荐** | Linux x86_64 Docker（Alpine / Debian / Ubuntu） | Rust `x86_64-unknown-linux-musl` |
+| `linux-aarch64-musl` | **强烈推荐** | Linux ARM64 Docker（NAS / 树莓派 / Apple Silicon VM） | Rust `aarch64-unknown-linux-musl` |
 | `linux-x86_64-gnu` / `linux-aarch64-gnu` | 可选 | 依赖 `glibc` 动态库的 Linux 技能 | 仅在无法构建 `musl` 静态产物时提供 |
 | `darwin-aarch64` / `darwin-x86_64` | 可选 | macOS 宿主机直接运行 `xa-server` | Apple Silicon / Intel Mac |
 | `windows-x86_64` | 可选 | Windows 宿主机直接运行 `xa-server` | `x86_64-pc-windows-msvc` |
