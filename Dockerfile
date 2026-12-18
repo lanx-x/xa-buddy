@@ -27,6 +27,7 @@ COPY packages/xa-agent-protocol packages/xa-agent-protocol
 COPY packages/xa-backend packages/xa-backend
 COPY packages/xa-agent packages/xa-agent
 COPY packages/xa-server packages/xa-server
+COPY deploy/prebuilt-server/ /prebuilt/
 COPY --from=web-builder /src/packages/xa-web/dist packages/xa-web/dist
 RUN set -eux; \
     case "${TARGETARCH}" in \
@@ -34,9 +35,14 @@ RUN set -eux; \
       arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    cargo zigbuild --release --locked --target "${RUST_TARGET}" -p xa-server; \
     mkdir -p /out; \
-    cp "/src/target/${RUST_TARGET}/release/xa-server" /out/xa-server
+    PREBUILT="/prebuilt/xa-server-linux-${RUST_TARGET%%-*}"; \
+    if [ -f "$PREBUILT" ]; then \
+      cp "$PREBUILT" /out/xa-server; \
+    else \
+      cargo zigbuild --release --locked --target "${RUST_TARGET}" -p xa-server; \
+      cp "/src/target/${RUST_TARGET}/release/xa-server" /out/xa-server; \
+    fi
 
 FROM --platform=$BUILDPLATFORM ghcr.io/astral-sh/uv:python3.12-alpine AS presets
 ARG TARGETARCH
