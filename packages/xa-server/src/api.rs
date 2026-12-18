@@ -16,7 +16,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
-use xa_agent_protocol::{PlaybackAction, RoutingMeta};
+use xa_agent_protocol::{PlaybackAction, PlaybackStatus, RoutingMeta};
 use xa_backend::{PcmStreamParams, SpeakerBackend};
 use xa_skill_protocol::{
     priority, ActionRequest, ActionResult, BackendKind, CoreDynamicTriggersRequest, SkillTriggers,
@@ -444,6 +444,7 @@ async fn control_speaker(
     };
     let target = backend.clone();
     let focus = state.speaker_runtime.focus(backend.device_id());
+    let skills = state.skills.clone();
     match state
         .speaker_runtime
         .run(
@@ -451,14 +452,52 @@ async fn control_speaker(
             TriggerSource::Voice,
             priority::VOICE,
             async move {
-                target
-                    .playback_ctrl(action)
-                    .await
-                    .map_err(anyhow::Error::from)?;
+                let id = target.device_id();
                 match req.action {
-                    CoreControlAction::Pause => focus.user_pause(target.device_id()),
-                    CoreControlAction::Play => focus.user_resume(target.device_id()),
-                    _ => {}
+                    CoreControlAction::Play => {
+                        let media = focus.active_media_summary(id);
+                        anyhow::ensure!(
+                            target.is_online()
+                                && !focus.busy(id)
+                                && media.as_ref().is_some_and(|m| {
+                                    m.resumable
+                                        && matches!(
+                                            m.state.as_str(),
+                                            "paused_by_user" | "suspended"
+                                        )
+                                        && (m.owner_kind == "skill"
+                                            || target.playback_status() == PlaybackStatus::Paused)
+                                }),
+                            "没有可恢复的媒体"
+                        );
+                        if let Some(skill) = media.as_ref().filter(|m| m.owner_kind == "skill") {
+                            let owner = skill.owner_id.as_deref().unwrap_or_default();
+                            anyhow::ensure!(skills.access(owner).await.is_some(), "媒体技能未运行");
+                            anyhow::ensure!(focus.request_skill_resume(id).await, "媒体会话已变更");
+                        } else {
+                            target.playback_ctrl(action).await?;
+                            focus.user_resume(id);
+                        }
+                    }
+                    CoreControlAction::Pause => {
+                        anyhow::ensure!(
+                            target.is_online()
+                                && !focus.busy(id)
+                                && target.playback_status() == PlaybackStatus::Playing
+                                && focus
+                                    .active_media_summary(id)
+                                    .is_none_or(|m| m.state == "playing"),
+                            "当前没有正在播放的媒体"
+                        );
+                        let untracked = focus.active_media_summary(id).is_none();
+                        target.playback_ctrl(action).await?;
+                        if untracked {
+                            focus.user_pause_untracked_native(id);
+                        } else {
+                            focus.user_pause(id);
+                        }
+                    }
+                    _ => target.playback_ctrl(action).await?,
                 }
                 Ok::<_, anyhow::Error>(())
             },

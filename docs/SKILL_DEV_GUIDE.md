@@ -365,7 +365,8 @@ def on_cron(req, config):
       "owner_kind": "skill",             // "skill" | "factory"
       "owner_id": "music",               // owner_kind="factory" 时为 null
       "title": "孙燕姿 - 我不难过",
-      "state": "playing"                 // "playing" | "paused_by_user" | "suspended"
+      "state": "playing",                // playing / paused_by_user / suspended / starting / awaiting_next_track / idle
+      "resumable": true                  // 是否能恢复此媒体会话
     }
   }
 ]

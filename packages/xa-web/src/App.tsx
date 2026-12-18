@@ -1,3 +1,5 @@
+import { devicePlayback } from './devicePlayback'
+import { voiceEngineApplicability } from './voiceEngineApplicability'
 import { useUpdates, UpdateSettings, UpdateDialog } from './Updates'
 import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
@@ -201,6 +203,8 @@ export default function App() {
   const pageIframeRef = useRef<HTMLIFrameElement | null>(null)
   const [pagePanelKey, setPagePanelKey] = useState(0)
   const [devices, setDevices] = useState<DeviceSummary[]>([])
+  const [devicesLoaded, setDevicesLoaded] = useState(false)
+  const voiceEngineDevices = voiceEngineApplicability(devices)
 
   const navigate = useCallback((next: NavTab) => {
     setTab(next)
@@ -306,6 +310,8 @@ export default function App() {
   const [ttsInputs, setTtsInputs] = useState<Record<string, string>>({})
   const [volumeDrafts, setVolumeDrafts] = useState<Record<string, number>>({})
   const [volumeBusyId, setVolumeBusyId] = useState<string | null>(null)
+  const [playbackBusy, setPlaybackBusy] = useState<Record<string, boolean>>({})
+  const devicesRequestRef = useRef(0)
 
   useEffect(() => {
     if (agentServerUrl.trim()) {
@@ -390,9 +396,26 @@ export default function App() {
   }, [toast])
 
   const loadDevices = useCallback(async () => {
+    const request = ++devicesRequestRef.current
     const res = await fetch('/api/v1/devices')
-    if (res.ok) setDevices(await res.json())
+    if (res.ok) {
+      const list = await res.json()
+      if (request === devicesRequestRef.current) {
+        setDevices(list)
+        setDevicesLoaded(true)
+      }
+    }
   }, [])
+
+  // Media ownership may change without a hardware playback-status transition.
+  useEffect(() => {
+    if (tab !== 'devices' && tab !== 'system') return
+    const refresh = () => { void loadDevices().catch(() => { }) }
+    refresh()
+    if (tab !== 'devices') return
+    const timer = window.setInterval(refresh, 2000)
+    return () => window.clearInterval(timer)
+  }, [tab, loadDevices])
 
   const loadSkills = useCallback(async () => {
     const res = await fetch('/api/v1/skills')
@@ -504,7 +527,7 @@ export default function App() {
     }
 
     const playback = new Map<string, string>()
-    es.addEventListener('open', () => { playback.clear(); reloadUpdates(); loadSkills() })
+    es.addEventListener('open', () => { playback.clear(); reloadUpdates(); loadSkills(); loadDevices() })
     for (const type of ['update_checked', 'update_available', 'update_progress', 'update_completed', 'update_failed']) {
       es.addEventListener(type, e => {
         const event = JSON.parse((e as MessageEvent).data)
@@ -561,6 +584,7 @@ export default function App() {
       const skill = data.matched_skill === 'core:quiet' ? '停止播放' : data.matched_skill
       const result = data.failed ? '处理失败' : !skill ? '未命中技能' : data.handled ? '已处理' : '未接管'
       push('voice_activity', `[${data.device_id}] ${skill ? skill + ' · ' : ''}${result} · 本轮用时 ${(data.elapsed_ms / 1000).toFixed(2)} 秒`, data)
+      loadDevices()
     })
 
     es.addEventListener('skill_status', (e) => {
@@ -635,11 +659,29 @@ export default function App() {
   }
 
   const controlDevice = async (id: string, action: 'play' | 'pause') => {
-    await fetch(`/api/v1/devices/${encodeURIComponent(id)}/control`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
-    })
+    const dev = devices.find(d => d.device_id === id)
+    if (!dev || playbackBusy[id]) return
+    const playback = devicePlayback(dev, skills)
+    if (action === 'play' ? !playback.canResume : !playback.canPause) return
+    setPlaybackBusy(prev => ({ ...prev, [id]: true }))
+    try {
+      const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        showToast('error', err.error || '播放控制失败')
+      } else {
+        showToast('success', action === 'play' ? '已请求继续播放' : '已请求暂停')
+      }
+    } catch {
+      showToast('error', '播放控制失败，请检查设备连接')
+    } finally {
+      await loadDevices().catch(() => { })
+      setPlaybackBusy(prev => ({ ...prev, [id]: false }))
+    }
   }
 
   const commitDeviceVolume = async (id: string, rawValue: number) => {
@@ -1617,8 +1659,9 @@ export default function App() {
                           ) : (
                             visibleDevices.map((dev) => {
                               const modeLabel = dev.mode === 'agent' ? '音箱助手' : '小米云端'
-                              const playLabel = !dev.online ? '暂不可用' : activityLabels[dev.activity ?? ''] ??
-                                (dev.playback_status === 'playing' ? '正在播放' : dev.playback_status === 'paused' ? '已暂停' : '空闲')
+                              const playback = devicePlayback(dev, skills)
+                              const media = playback.visibleMedia
+                              const playLabel = dev.online ? activityLabels[dev.activity ?? ''] ?? playback.label : playback.label
                               const caps = dev.speaker_caps
                               const features = [...(caps?.outputs ?? []), ...(caps?.reopen_mic ? ['reopen_mic'] : []), ...(caps?.send_udp ? ['send_udp'] : [])]
                               const ttsVal = ttsInputs[dev.device_id] ?? ''
@@ -1658,26 +1701,6 @@ export default function App() {
                                           </span>
                                           <span>·</span>
                                           <span>{modeLabel}</span>
-                                          {dev.active_media && (
-                                            <span
-                                              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-accent-50 text-accent-700 font-medium"
-                                              title={dev.active_media.state === 'suspended' ? '暂时停止播放' : '当前媒体'}
-                                            >
-                                              <span aria-hidden="true">
-                                                {dev.active_media.state === 'playing'
-                                                  ? '▶'
-                                                  : dev.active_media.state === 'suspended'
-                                                    ? '⏳'
-                                                    : '⏸'}
-                                              </span>
-                                              <span>
-                                                {dev.active_media.owner_kind === 'factory'
-                                                  ? '音箱自主播放'
-                                                  : (skills.find((s) => s.id === dev.active_media?.owner_id)?.name ?? dev.active_media.owner_id ?? '技能')}
-                                                {dev.active_media.title ? ` · ${dev.active_media.title}` : ''}
-                                              </span>
-                                            </span>
-                                          )}
                                           {dev.has_agent && dev.has_cloud && (
                                             <span className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 ml-1">
                                               <button
@@ -1710,12 +1733,16 @@ export default function App() {
                                     <div className="flex flex-wrap items-center gap-2">
                                       <button
                                         onClick={() => controlDevice(dev.device_id, 'play')}
+                                        disabled={!playback.canResume || playbackBusy[dev.device_id]}
+                                        title={playback.canResume ? '恢复上次暂停的媒体' : '没有可恢复的媒体'}
                                         className="xa-action secondary"
                                       >
-                                        ▶ 播放
+                                        ▶ 继续播放
                                       </button>
                                       <button
                                         onClick={() => controlDevice(dev.device_id, 'pause')}
+                                        disabled={!playback.canPause || playbackBusy[dev.device_id]}
+                                        title={playback.canPause ? '暂停当前播放' : '当前没有可暂停的媒体'}
                                         className="xa-action secondary"
                                       >
                                         ⏸ 暂停
@@ -1934,7 +1961,14 @@ export default function App() {
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         当前播放状态
                                       </div>
-                                      <div className="text-sm font-semibold text-accent-600 mt-0.5">{playLabel}</div>
+                                      <div className={`text-sm font-semibold mt-0.5 ${playback.canPause || dev.activity ? 'text-accent-600' : 'text-slate-600'}`}>{playLabel}</div>
+                                      {media && (
+                                        <div className="mt-1 text-xs leading-relaxed text-slate-500 break-words">
+                                          {playLabel !== playback.mediaLabel ? `${playback.mediaLabel} · ` : ''}
+                                          {media.owner_kind === 'factory' ? '音箱自主播放' : (skills.find(s => s.id === media.owner_id)?.name ?? media.owner_id ?? '技能')}
+                                          {media.title ? ` · ${media.title}` : ''}
+                                        </div>
+                                      )}
                                     </div>
                                   </div>
 
@@ -2495,7 +2529,7 @@ export default function App() {
                             独立语音引擎（xa-voice · 多唤醒词 / 本地 ASR / 音色）
                           </h3>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            配合音箱端「独立识别」模式使用
+                            仅适用于音箱助手模式下的独立语音识别方案
                           </p>
                         </div>
                         <span
@@ -2521,6 +2555,29 @@ export default function App() {
                               : '等待连接'}
                         </span>
                       </div>
+
+                      {devicesLoaded && (voiceEngineDevices.applicable !== voiceEngineDevices.total || voiceEngineDevices.total === 0) && (
+                        <div
+                          role="status"
+                          className={`flex flex-col items-start gap-2 rounded-md border px-3.5 py-2.5 text-xs leading-relaxed sm:flex-row sm:flex-wrap sm:items-center sm:justify-between ${voiceEngineDevices.applicable === 0
+                            ? 'bg-amber-50 border-amber-200 text-amber-800'
+                            : 'bg-slate-50 border-slate-200 text-slate-600'}`}
+                        >
+                          <div className="min-w-0 w-full space-y-0.5 sm:w-auto sm:flex-1 sm:basis-56">
+                            <div className="font-semibold">
+                              {voiceEngineDevices.total === 0
+                                ? '尚未添加音箱，配置暂不生效'
+                                : voiceEngineDevices.applicable === 0
+                                  ? '当前没有在线音箱使用独立语音识别，配置暂不生效'
+                                  : `当前配置仅适用于 ${voiceEngineDevices.applicable} / ${voiceEngineDevices.total} 台音箱`}
+                            </div>
+                            <div>请确认音箱在线，在设备页选择「音箱助手」与「独立语音识别」。仍可提前保存配置。</div>
+                          </div>
+                          <button type="button" className="xa-action secondary shrink-0 w-full sm:w-auto" onClick={() => navigate('devices')}>
+                            前往设备
+                          </button>
+                        </div>
+                      )}
 
                       <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
                         <input

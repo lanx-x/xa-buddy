@@ -90,13 +90,20 @@ enum SuspendReason {
     PcmStream,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogStage {
+    Active,
+    TtsTail,
+    Grace,
+}
+
 #[derive(Debug)]
 enum ForegroundState {
     None,
     Dialog {
         dialog_id: String,
         is_factory: bool,
-        in_grace: bool,
+        stage: DialogStage,
         factory_media_started: bool,
         // Dropping this sender cancels the wait on stop, disconnect or preemption.
         audio_reply: Option<oneshot::Sender<()>>,
@@ -242,18 +249,23 @@ impl DevicePlaybackState {
         match &self.owner {
             MediaOwner::None => None,
             MediaOwner::Skill {
-                skill_id, title, ..
+                skill_id,
+                title,
+                resumable,
+                ..
             } => Some(ActiveMediaSummary {
                 owner_kind: "skill".to_string(),
                 owner_id: Some(skill_id.clone()),
                 title: title.clone(),
                 state: state_str.to_string(),
+                resumable: *resumable,
             }),
             MediaOwner::Factory => Some(ActiveMediaSummary {
                 owner_kind: "factory".to_string(),
                 owner_id: None,
                 title: String::new(),
                 state: state_str.to_string(),
+                resumable: true,
             }),
         }
     }
@@ -333,7 +345,7 @@ impl PlaybackCoordinator {
             matches!(
                 d.foreground,
                 ForegroundState::Dialog {
-                    in_grace: false,
+                    stage: DialogStage::Active | DialogStage::TtsTail,
                     ..
                 } | ForegroundState::Announcement { .. }
                     | ForegroundState::PcmStream { .. }
@@ -480,7 +492,10 @@ impl PlaybackCoordinator {
             dev.abort_all_timers();
             if matches!(
                 dev.foreground,
-                ForegroundState::Dialog { in_grace: true, .. }
+                ForegroundState::Dialog {
+                    stage: DialogStage::TtsTail | DialogStage::Grace,
+                    ..
+                }
             ) {
                 dev.foreground = ForegroundState::None;
                 dev.dialog_idle_notify.notify_waiters();
@@ -617,6 +632,20 @@ impl PlaybackCoordinator {
         }
     }
 
+    /// The Web control can pause native media already playing before focus was observed.
+    /// Only use after pausing confirmed hardware playback; never infer an owner from idle/paused telemetry.
+    pub fn user_pause_untracked_native(&self, device_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = state.get_or_insert_with(DevicePlaybackState::new);
+        if matches!(dev.owner, MediaOwner::None) && matches!(dev.foreground, ForegroundState::None)
+        {
+            dev.owner = MediaOwner::Factory;
+            dev.media_state = MediaState::PausedByUser;
+        }
+        drop(state);
+        self.user_pause(device_id);
+    }
+
     /// Marks a user-paused media session as playing again and re-arms the EOF watchdog if applicable.
     pub fn user_resume(self: &Arc<Self>, device_id: &str) {
         let arm_info = {
@@ -626,7 +655,7 @@ impl PlaybackCoordinator {
             };
             if !matches!(
                 dev.media_state,
-                MediaState::PausedByUser | MediaState::Suspended(SuspendReason::Dialog)
+                MediaState::PausedByUser | MediaState::Suspended(_)
             ) {
                 return;
             }
@@ -662,15 +691,15 @@ impl PlaybackCoordinator {
             };
             if !matches!(
                 dev.media_state,
-                MediaState::PausedByUser | MediaState::Suspended(SuspendReason::Dialog)
+                MediaState::PausedByUser | MediaState::Suspended(_)
             ) {
                 return false;
             }
             let Some(request) = dev.owner.resume_request(device_id) else {
                 return false;
             };
-            // Avoid a second automatic resume when the dialog closes.
-            dev.media_state = MediaState::PausedByUser;
+            // Avoid a second automatic or manual resume while the callback is pending.
+            dev.media_state = MediaState::Starting;
             request
         };
         self.sink.send_media_event(&skill, event).await;
@@ -708,7 +737,7 @@ impl PlaybackCoordinator {
             dev.foreground = ForegroundState::Dialog {
                 dialog_id: dialog_id.clone(),
                 is_factory,
-                in_grace: false,
+                stage: DialogStage::Active,
                 factory_media_started: false,
                 audio_reply: None,
             };
@@ -739,7 +768,7 @@ impl PlaybackCoordinator {
             ForegroundState::Dialog {
                 dialog_id: current,
                 is_factory: false,
-                in_grace: false,
+                stage: DialogStage::Active,
                 audio_reply,
                 ..
             } if current == dialog_id => {
@@ -777,27 +806,28 @@ impl PlaybackCoordinator {
         backend: Option<Arc<dyn SpeakerBackend>>,
         extra_tts_wait: Option<Duration>,
     ) {
+        let tts_wait = extra_tts_wait.unwrap_or_default();
         let schedule_grace_gen = {
             let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(dev) = map.as_mut() else {
                 return;
             };
 
-            let (factory_media_started, matches_id, already_in_grace) = match &dev.foreground {
+            let (factory_media_started, matches_id, stage) = match &dev.foreground {
                 ForegroundState::Dialog {
                     dialog_id: cur_id,
-                    in_grace,
+                    stage,
                     factory_media_started,
                     ..
                 } => (
                     *factory_media_started,
                     dialog_id.is_empty() || cur_id == dialog_id,
-                    *in_grace,
+                    *stage,
                 ),
                 _ => return,
             };
 
-            if !matches_id || already_in_grace {
+            if !matches_id || stage != DialogStage::Active {
                 return;
             }
 
@@ -807,16 +837,23 @@ impl PlaybackCoordinator {
                 return;
             }
 
-            if dev.pending_announcements > 0 {
+            if !tts_wait.is_zero() {
+                // Dialog.Finish is a protocol event, not audible TTS completion.
+                // Keep foreground ownership even without suspended background media,
+                // and do not let proactive announcements interrupt the TTS tail.
+                if let ForegroundState::Dialog { stage, .. } = &mut dev.foreground {
+                    *stage = DialogStage::TtsTail;
+                }
+                dev.abort_grace();
+                Some(dev.next_gen())
+            } else if dev.pending_announcements > 0 {
                 // Hand off foreground immediately to queued announcement without resuming media in between.
                 dev.foreground = ForegroundState::None;
                 dev.dialog_idle_notify.notify_waiters();
                 return;
-            }
-
-            if matches!(dev.media_state, MediaState::Suspended(_)) {
-                if let ForegroundState::Dialog { in_grace, .. } = &mut dev.foreground {
-                    *in_grace = true;
+            } else if matches!(dev.media_state, MediaState::Suspended(_)) {
+                if let ForegroundState::Dialog { stage, .. } = &mut dev.foreground {
+                    *stage = DialogStage::Grace;
                 }
                 dev.abort_grace();
                 Some(dev.next_gen())
@@ -830,11 +867,16 @@ impl PlaybackCoordinator {
         if let Some(gen) = schedule_grace_gen {
             let coord = self.clone();
             let dev_id = device_id.to_string();
-            let wait = extra_tts_wait
-                .unwrap_or(Duration::ZERO)
-                .saturating_add(self.continuous_grace);
+            let tail_deadline = Instant::now() + tts_wait;
+            let grace_deadline = tail_deadline + self.continuous_grace;
             let handle = tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
+                if !tts_wait.is_zero() {
+                    tokio::time::sleep_until(tail_deadline).await;
+                    if !coord.on_tts_tail_expired(gen) {
+                        return;
+                    }
+                }
+                tokio::time::sleep_until(grace_deadline).await;
                 coord.on_grace_expired(&dev_id, gen, backend).await;
             });
 
@@ -848,6 +890,33 @@ impl PlaybackCoordinator {
             } else {
                 handle.abort();
             }
+        }
+    }
+
+    /// Transition from the estimated audible tail to the non-blocking silence grace.
+    /// Returns false when the dialog was replaced or a waiting announcement takes over.
+    fn on_tts_tail_expired(&self, expected_gen: u64) -> bool {
+        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev) = map.as_mut() else {
+            return false;
+        };
+        if dev.timer_gen != expected_gen {
+            return false;
+        }
+        let ForegroundState::Dialog { stage, .. } = &mut dev.foreground else {
+            return false;
+        };
+        if *stage != DialogStage::TtsTail {
+            return false;
+        }
+        if dev.pending_announcements > 0 {
+            dev.foreground = ForegroundState::None;
+            dev.grace_task = None;
+            dev.dialog_idle_notify.notify_waiters();
+            false
+        } else {
+            *stage = DialogStage::Grace;
+            true
         }
     }
 
@@ -1016,7 +1085,7 @@ impl PlaybackCoordinator {
                 if matches!(
                     dev.foreground,
                     ForegroundState::Dialog {
-                        in_grace: false,
+                        stage: DialogStage::Active | DialogStage::TtsTail,
                         ..
                     }
                 ) {
@@ -1998,6 +2067,172 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn factory_tts_tail_retains_foreground_without_background_media() {
+        let sink = Arc::new(MockMediaSink::default());
+        let coord = PlaybackCoordinator::new(sink.clone());
+        coord
+            .begin_foreground_dialog("dev-1", "factory".into(), true, None)
+            .await;
+        coord.end_foreground_dialog_with_delay(
+            "dev-1",
+            "factory",
+            None,
+            Some(Duration::from_secs(10)),
+        );
+
+        assert!(coord.foreground_active("dev-1"));
+        assert!(coord.busy("dev-1"));
+        assert!(coord.active_media_summary("dev-1").is_none());
+
+        advance_and_settle(Duration::from_secs(5)).await;
+        // Duplicate completion must not shorten or extend the existing tail.
+        coord.end_foreground_dialog("dev-1", "factory", None);
+        assert!(coord.foreground_active("dev-1"));
+        assert!(coord.busy("dev-1"));
+
+        advance_and_settle(Duration::from_secs(5)).await;
+        assert!(coord.foreground_active("dev-1"));
+        assert!(!coord.busy("dev-1"));
+        advance_and_settle(DEFAULT_CONTINUOUS_GRACE + Duration::from_millis(1)).await;
+        assert!(!coord.foreground_active("dev-1"));
+        assert!(sink.events().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn factory_tts_tail_cannot_clear_preempting_dialog() {
+        let coord = PlaybackCoordinator::new(Arc::new(MockMediaSink::default()));
+        coord
+            .begin_foreground_dialog("dev-1", "factory".into(), true, None)
+            .await;
+        coord.end_foreground_dialog_with_delay(
+            "dev-1",
+            "factory",
+            None,
+            Some(Duration::from_secs(10)),
+        );
+        advance_and_settle(Duration::from_secs(3)).await;
+
+        // A local voice claim sees the old foreground and takes it over.
+        assert!(coord.foreground_active("dev-1"));
+        coord
+            .begin_foreground_dialog("dev-1", "local".into(), false, None)
+            .await;
+        coord.end_foreground_dialog("dev-1", "factory", None);
+        advance_and_settle(Duration::from_secs(20)).await;
+        assert!(coord.busy("dev-1"));
+
+        coord.end_foreground_dialog("dev-1", "local", None);
+        assert!(!coord.foreground_active("dev-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn factory_tts_tail_delays_announcement_without_resuming_music() {
+        let sink = Arc::new(MockMediaSink::default());
+        let coord = PlaybackCoordinator::new(sink.clone());
+        let drv = MockBackend::new("dev-1", BackendKind::Agent);
+        coord
+            .play_media(
+                "music",
+                drv.clone(),
+                media_req("dev-1", "http://a/1.mp3", Some(200), None),
+            )
+            .await
+            .unwrap();
+        coord
+            .begin_foreground_dialog("dev-1", "factory".into(), true, None)
+            .await;
+
+        let ann_coord = coord.clone();
+        let ann_drv = drv.clone();
+        let announcement =
+            tokio::spawn(
+                async move { ann_coord.begin_announcement("dev-1", ann_drv, false).await },
+            );
+        tokio::task::yield_now().await;
+        coord.end_foreground_dialog_with_delay(
+            "dev-1",
+            "factory",
+            Some(drv.clone()),
+            Some(Duration::from_secs(10)),
+        );
+
+        advance_and_settle(Duration::from_secs(9)).await;
+        assert!(!announcement.is_finished());
+        assert!(sink.events().is_empty());
+        advance_and_settle(Duration::from_secs(1)).await;
+        assert!(announcement.is_finished());
+        let seq = announcement.await.unwrap();
+        assert!(sink.events().is_empty());
+        coord.end_announcement("dev-1", seq, Some(drv), None).await;
+        assert_eq!(sink.take_events().len(), 1);
+        advance_and_settle(Duration::from_secs(5)).await;
+        assert!(sink.events().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn factory_tts_tail_respects_resume_grace_and_global_stop() {
+        let sink = Arc::new(MockMediaSink::default());
+        let coord = PlaybackCoordinator::new(sink.clone());
+        let drv = MockBackend::new("dev-1", BackendKind::Agent);
+        coord
+            .play_media(
+                "music",
+                drv.clone(),
+                media_req("dev-1", "http://a/1.mp3", Some(200), None),
+            )
+            .await
+            .unwrap();
+        coord
+            .begin_foreground_dialog("dev-1", "factory".into(), true, None)
+            .await;
+        coord.end_foreground_dialog_with_delay(
+            "dev-1",
+            "factory",
+            Some(drv.clone()),
+            Some(Duration::from_secs(10)),
+        );
+        advance_and_settle(Duration::from_secs(10)).await;
+        assert!(sink.events().is_empty());
+        advance_and_settle(DEFAULT_CONTINUOUS_GRACE + Duration::from_millis(1)).await;
+        assert!(matches!(
+            sink.take_events().as_slice(),
+            [(
+                _,
+                MediaEventRequest {
+                    kind: MediaEventKind::ResumeRequested { .. },
+                    ..
+                }
+            )]
+        ));
+
+        coord
+            .begin_foreground_dialog("dev-1", "factory-2".into(), true, None)
+            .await;
+        coord.end_foreground_dialog_with_delay(
+            "dev-1",
+            "factory-2",
+            Some(drv.clone()),
+            Some(Duration::from_secs(10)),
+        );
+        coord.on_global_stop("dev-1", Some(drv)).await;
+        assert!(!coord.foreground_active("dev-1"));
+        assert!(matches!(
+            sink.take_events().as_slice(),
+            [(
+                _,
+                MediaEventRequest {
+                    kind: MediaEventKind::FocusLost {
+                        reason: FocusLossReason::StoppedByUser
+                    },
+                    ..
+                }
+            )]
+        ));
+        advance_and_settle(Duration::from_secs(20)).await;
+        assert!(sink.events().is_empty());
+    }
+
     // 3. Multi-turn LLM thinking (5s) + long reply (20s) + follow-up never interrupted
     #[tokio::test(start_paused = true)]
     async fn test_multi_turn_llm_thinking_and_long_reply_never_interrupted() {
@@ -2262,6 +2497,56 @@ mod tests {
                 reason: FocusLossReason::StoppedByUser
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn manually_paused_native_media_can_resume_until_global_stop() {
+        let coord = PlaybackCoordinator::new(Arc::new(MockMediaSink::default()));
+        coord.user_pause_untracked_native("dev-1");
+        let media = coord.active_media_summary("dev-1").unwrap();
+        assert_eq!(media.owner_kind, "factory");
+        assert_eq!(media.state, "paused_by_user");
+        assert!(media.resumable);
+        coord.user_resume("dev-1");
+        assert_eq!(
+            coord.active_media_summary("dev-1").unwrap().state,
+            "playing"
+        );
+        coord.on_global_stop("dev-1", None).await;
+        assert!(coord.active_media_summary("dev-1").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_requires_recoverable_media_and_only_requests_once() {
+        let sink = Arc::new(MockMediaSink::default());
+        let coord = PlaybackCoordinator::new(sink.clone());
+        let drv = MockBackend::new("dev-1", BackendKind::Agent);
+        assert!(!coord.request_skill_resume("dev-1").await);
+        let mut req = media_req("dev-1", "http://a/1.mp3", None, None);
+        req.resumable = false;
+        coord.play_media("radio", drv.clone(), req).await.unwrap();
+        coord.user_pause("dev-1");
+        assert!(!coord.active_media_summary("dev-1").unwrap().resumable);
+        assert!(!coord.request_skill_resume("dev-1").await);
+
+        coord
+            .play_media(
+                "music",
+                drv,
+                media_req("dev-1", "http://a/2.mp3", Some(180), None),
+            )
+            .await
+            .unwrap();
+        sink.take_events();
+        coord.user_pause("dev-1");
+        assert!(coord.active_media_summary("dev-1").unwrap().resumable);
+        assert!(coord.request_skill_resume("dev-1").await);
+        assert_eq!(
+            coord.active_media_summary("dev-1").unwrap().state,
+            "starting"
+        );
+        assert!(!coord.request_skill_resume("dev-1").await);
+        assert_eq!(sink.take_events().len(), 1);
     }
 
     // 7. Foreground transient play_url suspends & resumes background media

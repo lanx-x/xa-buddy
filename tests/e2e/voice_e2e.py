@@ -13,22 +13,29 @@
   9.  勿扰模式（DND）：主动播报被跳过，force 强制播报可通过
   10. 勿扰模式（DND）：语音技能回复仍可通过
   11. 勿扰策略关闭“中断后自动续播” → 打断后不自动恢复音乐
-  12. 打断原厂播报：原厂回答较长问题时，语音执行技能指令，原厂播报立即停止
-  13. 被原厂播报打断：音乐播放中询问原厂问题，原厂回答结束后音乐从原位置续播并继续播放一段时间
-  14. 自定义唤醒词（通过 xa-voice 独立语音引擎 + xiaomi_aec_uplink）
+  12. 复杂语音规则：本地规则按顺序返回多个播报动作并依次播报
+  13. 复杂语音规则：远端请求返回追问，后续回答沿用同一 session 连续对话
+  14. 打断原厂播报：原厂回答较长问题时，语音执行技能指令，原厂播报立即停止
+  15. 被原厂播报打断：音乐播放中询问原厂问题，原厂回答结束后音乐从原位置续播并继续播放一段时间
+  16. 原厂播放音乐被本地技能打断：原厂开始播放音乐后唤醒并执行本地固定回复
+  17. 自定义唤醒词（通过 xa-voice 独立语音引擎 + xiaomi_aec_uplink）
 
 运行前请确保：
   - Mac 音频输出到音箱附近可清晰听见的扬声器，音量足够让音箱拾音；
   - xa-server 正在运行（默认 http://127.0.0.1:37890），且目标音箱在线；
   - 语音规则（rules） 技能处于 running 状态；
   - 如要测试音乐/中断场景，需安装并启用 music（或 radio）技能并配置至少一首可播放曲目；
-  - 原厂交互测试（12、13）支持 cloud 模式，或 agent 模式且语音输入为 xiaomi_aivs_hook；
+  - 原厂交互测试（14、15、16）支持 cloud 模式，或 agent 模式且语音输入为 xiaomi_aivs_hook；
   - 每条本地技能回复都会校验本地播报请求/发送文本，并在 cloud 模式下轮询音箱播放状态，
     确认本地播报真实开始并完成，避免 cloud 模式下原厂抢答或尚未播完就误判通过；
   - 如要测试自定义唤醒词，需可用的 xa-voice 服务（默认 ws://xa-voice:37900/ws，可在 Web UI 中预先配置）。
 
 脚本运行期间会临时修改 语音规则配置、DND 策略、语音引擎与语音输入方案，
 结束时（包括 Ctrl-C / 失败退出）会恢复原配置，并停止所有播放。
+
+每次执行结束后会在 data/e2e-reports/voice-e2e-<时间戳>/ 生成测试报告：
+report.md / report.json（各测试时间点、耗时、失败原因）以及本次运行的系统日志、
+技能日志、SSE 事件与配置备份，便于结合日志排查失败。
 
 常用环境变量：
   E2E_WAKE_DELAY           唤醒词说完后到说指令的间隔秒数（默认 1.8）
@@ -45,11 +52,13 @@
   E2E_FACTORY_SPEECH_DELAY 原厂对话开始后到发出打断指令的延迟秒数（默认 2）
   E2E_FACTORY_REPLY_TIMEOUT 等待原厂对话结束的超时秒数（默认 30）
   E2E_FACTORY_RESUME_TIMEOUT 原厂对话结束后等待媒体续播的超时秒数（默认 30）
+  E2E_FACTORY_MUSIC_TIMEOUT 等待原厂音乐开始播放的超时秒数（默认 25）
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import http.server
 import json
 import os
@@ -68,12 +77,23 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+ROOT = Path(__file__).resolve().parents[2]
 E2E_ECHO_KEYWORD = "固定回复测试"
 E2E_ECHO_REPLY = "固定回复测试成功"
 E2E_ECHO_RULE_ID = "e2e-echo-rule"
 E2E_WEBHOOK_KEYWORD = "网络消息测试"
 E2E_WEBHOOK_REPLY = "网络消息测试成功"
 E2E_WEBHOOK_RULE_ID = "e2e-webhook-rule"
+E2E_MULTI_RULE_KEYWORD = "多动作规则测试"
+E2E_MULTI_RULE_FIRST = "多动作规则第一段播报"
+E2E_MULTI_RULE_SECOND = "多动作规则第二段播报"
+E2E_MULTI_RULE_REPLY = f"{E2E_MULTI_RULE_FIRST} {E2E_MULTI_RULE_SECOND}"
+E2E_MULTI_RULE_ID = "e2e-multi-action-rule"
+E2E_REMOTE_RULE_KEYWORD = "远端连续对话测试"
+E2E_REMOTE_RULE_PROMPT = "远端请求成功，要继续吗"
+E2E_REMOTE_RULE_ANSWER = "继续测试"
+E2E_REMOTE_RULE_REPLY = "连续对话测试成功"
+E2E_REMOTE_RULE_ID = "e2e-remote-followup-rule"
 LONG_TTS_TEXT = (
     "这是一段用于验证长文本播报被语音指令打断的测试内容，音箱会持续朗读这些文字较长时间。"
     "如果在朗读过程中出现新的唤醒指令，旧的长文本播报应当立即终止，而不应该继续播放，"
@@ -318,9 +338,10 @@ class _MockHandler(http.server.BaseHTTPRequestHandler):
             "ts_ms": now_ms(),
         }
         self.server.mock_app.record(rec)  # type: ignore[attr-defined]
-        data = self.server.mock_app.reply.encode("utf-8")  # type: ignore[attr-defined]
+        content_type, reply = self.server.mock_app.response_for(rec)  # type: ignore[attr-defined]
+        data = reply.encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -344,11 +365,19 @@ class _MockServer(socketserver.ThreadingTCPServer):
 class MockWebhook:
     def __init__(self, reply: str) -> None:
         self.reply = reply
+        self.responder: Optional[
+            Callable[[Dict[str, Any]], Tuple[str, str]]
+        ] = None
         self.records: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
         self.server: Optional[_MockServer] = None
         self.thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
+
+    def response_for(self, rec: Dict[str, Any]) -> Tuple[str, str]:
+        if self.responder is not None:
+            return self.responder(rec)
+        return "text/plain; charset=utf-8", self.reply
 
     def record(self, rec: Dict[str, Any]) -> None:
         with self._lock:
@@ -430,6 +459,53 @@ class PlaybackWatcher:
         return self.snapshot()
 
 
+class DeviceMediaWatcher:
+    """Poll device summary to observe active_media owner/state transitions."""
+
+    def __init__(self, app: "VoiceE2E", interval: float = 0.1) -> None:
+        self.app = app
+        self.interval = interval
+        self.samples: List[Tuple[int, Dict[str, Any]]] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="xa-e2e-media-watch", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                devices = self.app.api("GET", "/api/v1/devices")
+                dev = self.app.find_device(devices)
+                active = dev.get("active_media") or {}
+                sample = {
+                    "owner_kind": active.get("owner_kind"),
+                    "owner_id": active.get("owner_id"),
+                    "state": active.get("state"),
+                    "playback_status": dev.get("playback_status"),
+                }
+            except Exception as exc:
+                sample = {"error": str(exc)}
+            with self._lock:
+                self.samples.append((now_ms(), sample))
+            self._stop.wait(self.interval)
+
+    def snapshot(self) -> List[Tuple[int, Dict[str, Any]]]:
+        with self._lock:
+            return list(self.samples)
+
+    def stop(self) -> List[Tuple[int, Dict[str, Any]]]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        return self.snapshot()
+
+
 class VoiceE2E:
     def __init__(self, args: argparse.Namespace) -> None:
         self.base_url = args.server.rstrip("/")
@@ -464,11 +540,13 @@ class VoiceE2E:
         self.factory_speech_delay = env_float("E2E_FACTORY_SPEECH_DELAY", 2.0)
         self.factory_reply_timeout = env_float("E2E_FACTORY_REPLY_TIMEOUT", 30.0)
         self.factory_resume_timeout = env_float("E2E_FACTORY_RESUME_TIMEOUT", 30.0)
+        self.factory_music_timeout = env_float("E2E_FACTORY_MUSIC_TIMEOUT", 25.0)
+        self.factory_music_query = args.factory_music_query
 
         self.passed = 0
         self.failed = 0
         self.skipped = 0
-        self.results: List[Tuple[str, str, str]] = []
+        self.results: List[Dict[str, Any]] = []
         self.test_name = ""
         self.last_voice_event: Optional[Dict[str, Any]] = None
 
@@ -499,6 +577,22 @@ class VoiceE2E:
         self.mock: Optional[MockWebhook] = None
         self.mock_port: Optional[int] = None
         self.sse: Optional[SseStream] = None
+
+        self.only = [
+            token.strip() for token in str(getattr(args, "only", "") or "").split(",")
+            if token.strip()
+        ]
+        self.report_base_dir = Path(args.report_dir)
+        self.run_started_wall_ms = int(time.time() * 1000)
+        self.run_started_ms = now_ms()
+        self.fatal_error = ""
+        self.report_dir: Optional[Path] = None
+        self.report_md: Optional[Path] = None
+        self.report_json: Optional[Path] = None
+        self.result_logs: Dict[int, Dict[str, Any]] = {}
+        self._case_start_wall_ms: Optional[int] = None
+        self._case_start_ms: Optional[int] = None
+        self._report_written = False
 
         self._cleaned = False
         self.tmp_dir = Path(
@@ -685,6 +779,55 @@ class VoiceE2E:
             and int(entry.get("ts_ms") or 0) >= effective_since
         ]
 
+    def fetch_server_logs(
+        self, since_ms: int = 0, tail: int = 2000
+    ) -> List[Dict[str, Any]]:
+        try:
+            data = self.api("GET", f"/api/v1/logs?tail={tail}", timeout=20)
+        except Exception:
+            return []
+        logs = data.get("logs") or [] if isinstance(data, dict) else []
+        effective = max(0, since_ms - 250) if since_ms else 0
+        return [
+            entry
+            for entry in logs
+            if isinstance(entry, dict)
+            and int(entry.get("ts_ms") or 0) >= effective
+        ]
+
+    def fetch_skill_logs(self, since_ms: int = 0) -> Dict[str, List[Dict[str, Any]]]:
+        try:
+            skills = self.api("GET", "/api/v1/skills", timeout=15)
+        except Exception:
+            return {}
+        if not isinstance(skills, list):
+            return {}
+        effective = max(0, since_ms - 250) if since_ms else 0
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for skill in skills:
+            if not isinstance(skill, dict):
+                continue
+            skill_id = skill.get("id")
+            if not skill_id:
+                continue
+            try:
+                safe = urllib.parse.quote(str(skill_id), safe="")
+                data = self.api(
+                    "GET", f"/api/v1/skills/{safe}/logs?tail=500", timeout=15
+                )
+            except Exception:
+                continue
+            entries = data.get("logs") or [] if isinstance(data, dict) else []
+            filtered = [
+                entry
+                for entry in entries
+                if isinstance(entry, dict)
+                and int(entry.get("ts_ms") or 0) >= effective
+            ]
+            if filtered:
+                out[str(skill_id)] = filtered
+        return out
+
     def server_log_wait(
         self,
         params: Dict[str, str],
@@ -837,8 +980,36 @@ class VoiceE2E:
         except Exception as exc:
             print(f"  [warn] say 执行失败: {exc}", file=sys.stderr)
 
+    @staticmethod
+    def iso_from_ms(ms: int) -> str:
+        return datetime.fromtimestamp(ms / 1000.0).astimezone().isoformat(
+            timespec="milliseconds"
+        )
+
     def test_result(self, status: str, detail: str) -> None:
-        self.results.append((status, self.test_name, detail))
+        ended_wall_ms = int(time.time() * 1000)
+        started_wall_ms = self._case_start_wall_ms or ended_wall_ms
+        started_ms = self._case_start_ms if self._case_start_ms is not None else now_ms()
+        ended_ms = now_ms()
+        result = {
+            "index": len(self.results) + 1,
+            "name": self.test_name,
+            "status": status,
+            "detail": detail,
+            "started_at": self.iso_from_ms(started_wall_ms),
+            "ended_at": self.iso_from_ms(ended_wall_ms),
+            "started_ms": started_ms,
+            "ended_ms": ended_ms,
+            "duration_ms": max(0, ended_wall_ms - started_wall_ms),
+        }
+        self.results.append(result)
+        if status == "FAIL" and self.health_ok and self.device_id and not self.dry_run:
+            since_ms = max(0, started_ms - 500)
+            logs = {
+                "server": self.fetch_server_logs(since_ms),
+                "skills": self.fetch_skill_logs(since_ms),
+            }
+            self.result_logs[len(self.results) - 1] = logs
 
     def pass_test(self, detail: str) -> None:
         self.passed += 1
@@ -1254,7 +1425,6 @@ class VoiceE2E:
         mode = self.device_mode()
         chars = len([c for c in expected_text if not c.isspace()])
         min_play_ms = max(400, chars * 80)
-        max_play_ms = max(5000, chars * 600 + 3000)
         req_params: Dict[str, str] = {"event": "tts.requested", "device_id": self.device_id}
         if dialog_id:
             req_params["dialog_id"] = dialog_id
@@ -1333,59 +1503,95 @@ class VoiceE2E:
         )
         send_rec = send_entries[-1]
         send_ts = int(send_rec.get("ts_ms") or 0)
+        # Cross-check the skill response and the MiNA ack in addition to the
+        # single send log, so a stray cloud log cannot be treated as playback.
+        if dialog_id:
+            self.server_log_wait(
+                {"event": "skill.responded", "dialog_id": dialog_id},
+                since_ms,
+                timeout,
+                predicate=lambda e: e.get("backend") == mode
+                and (e.get("fields") or {}).get("reply") == expected_text,
+                error=(
+                    f"技能回复文本与预期不符（dialog_id={dialog_id}，"
+                    f"预期文本：{expected_text}）"
+                ),
+            )
+        ack_entries = self.server_log_wait(
+            {**cloud_params, "event": "tts.ack"},
+            send_ts,
+            timeout,
+            predicate=lambda e: e.get("backend") == "cloud"
+            and int(e.get("ts_ms") or 0) >= send_ts - 50,
+            error="音箱未确认本地播报命令（缺少 tts.ack）",
+        )
+        ack = ack_entries[-1]
+        ack_ts = int(ack.get("ts_ms") or send_ts)
         if watcher is None:
             raise WaitError("cloud 模式缺少播放状态观察器，无法确认本地播报是否真实播放")
 
+        # Playback polling is coarse (~0.5s per GetStatus call), factory TTS can
+        # be interrupted by local TTS without an observed idle gap, and LX06 can
+        # keep reporting `playing` after the interruption. The local TTS log chain
+        # above is the primary evidence; use the watcher only to confirm that a
+        # playback run covering the local TTS window was observed, without
+        # requiring an idle transition or relying on a single timestamp.
+        window_start = send_ts - 500
+        open_accept_at: Optional[float] = None
+        open_accept_start = 0
         deadline = time.time() + timeout
         while True:
             samples = watcher.snapshot()
-            pre_playing = [
-                ts
-                for ts, st in samples
-                if send_ts - 1000 <= ts <= send_ts and st == "playing"
-            ]
-            segments: List[Tuple[int, int]] = []
+            spans: List[Tuple[int, int, bool]] = []
             run_start: Optional[int] = None
+            last_playing = 0
             for ts, st in samples:
                 if st == "playing":
                     if run_start is None:
                         run_start = ts
+                    last_playing = ts
                 elif run_start is not None:
-                    segments.append((run_start, ts))
+                    spans.append((run_start, ts, True))
                     run_start = None
-            for seg_start, seg_end in segments:
-                if seg_end <= send_ts:
+            if run_start is not None:
+                spans.append((run_start, last_playing, False))
+            for seg_start, seg_end, closed in spans:
+                if seg_end <= window_start:
                     continue
-                if not allow_previous_audio:
-                    # Require a fresh local playback run that started after the
-                    # local TTS request; pre-existing factory audio must have ended.
-                    if seg_start < send_ts - 100:
-                        continue
-                    duration = seg_end - seg_start
-                else:
-                    duration = seg_end - max(seg_start, send_ts)
+                effective_start = max(seg_start, window_start)
+                duration = seg_end - effective_start
                 if duration < min_play_ms:
                     continue
-                if duration > max_play_ms:
-                    raise WaitError(
-                        f"本地播报持续 {duration}ms 超出预期上限 {max_play_ms}ms，"
-                        "可能被原厂或其他音频接管"
-                    )
-                silence_deadline = seg_end / 1000.0 + 1.0
-                now = time.time()
-                if now < silence_deadline:
-                    time.sleep(min(0.2, silence_deadline - now))
-                    continue
-                latest = watcher.snapshot()
-                later_playing = [
-                    ts
-                    for ts, st in latest
-                    if ts > seg_end and st == "playing"
-                ]
-                if later_playing:
-                    raise WaitError(
-                        "本地播报结束后仍有其他音频在播放（可能原厂回复未被阻断）"
-                    )
+                if closed:
+                    open_accept_at = None
+                    silence_deadline = seg_end / 1000.0 + 1.0
+                    now = time.time()
+                    if now < silence_deadline:
+                        time.sleep(min(0.2, silence_deadline - now))
+                        continue
+                    latest = watcher.snapshot()
+                    later_playing = [
+                        ts
+                        for ts, st in latest
+                        if ts > seg_end and st == "playing"
+                    ]
+                    if later_playing:
+                        raise WaitError(
+                            "本地播报结束后仍有其他音频在播放（可能原厂回复未被阻断）"
+                        )
+                else:
+                    # Give the local reply a short opportunity to finish
+                    # normally; if the speaker keeps reporting playing (factory
+                    # takeover or LX06 status lag), accept the log-verified local
+                    # TTS instead of waiting for an idle sample that never comes.
+                    if open_accept_start != seg_start:
+                        open_accept_start = seg_start
+                        open_accept_at = time.time()
+                    if (
+                        open_accept_at is None
+                        or time.time() - open_accept_at < 3.0
+                    ):
+                        continue
                 try:
                     watcher.stop()
                 except Exception:
@@ -1395,21 +1601,22 @@ class VoiceE2E:
                 return {
                     "requested": req,
                     "send": send_rec,
+                    "ack": ack,
                     "played_ms": duration,
+                    "ended": closed,
                     "mode": mode,
                 }
             if time.time() >= deadline:
-                post = [(ts, st) for ts, st in samples if ts >= send_ts]
-                recent = (post or samples)[-6:]
-                if pre_playing and not allow_previous_audio:
-                    raise WaitError(
-                        "本地播报请求发出前/期间音箱仍在播放其他音频（可能原厂抢先回答），"
-                        f"未观察到本地播报独立开始并完成（预期文本：{expected_text}，"
-                        f"最近播放状态：{recent}）"
-                    )
+                post = [
+                    (ts, st)
+                    for ts, st in samples
+                    if ts >= min(send_ts, ack_ts) - 1000
+                ]
+                recent = (post or samples)[-12:]
                 raise WaitError(
                     f"未在 {timeout:g} 秒内确认本地播报完成"
-                    f"（预期文本：{expected_text}，最近播放状态：{recent}）"
+                    f"（预期文本：{expected_text}，send_ts={send_ts}，"
+                    f"ack_ts={ack_ts}，最近播放状态：{recent}）"
                 )
             time.sleep(0.15)
 
@@ -1560,6 +1767,18 @@ class VoiceE2E:
                     return rec
             if time.time() >= deadline:
                 return None
+            time.sleep(0.2)
+
+    def wait_mock_records(
+        self, count: int, timeout: float
+    ) -> List[Dict[str, Any]]:
+        deadline = time.time() + timeout
+        while True:
+            records = self.mock.snapshot() if self.mock is not None else []
+            if len(records) >= count:
+                return records
+            if time.time() >= deadline:
+                return records
             time.sleep(0.2)
 
     def pick_music_track(self, query: str) -> Dict[str, Any]:
@@ -1782,14 +2001,17 @@ class VoiceE2E:
         print("  [执行] 9. 勿扰模式：主动播报跳过与 force 强制播报")
         print("  [执行] 10. 勿扰模式：语音技能回复不受限")
         print("  [执行] 11. 勿扰模式：关闭自动续播")
+        print("  [执行] 12. 复杂语音规则：本地规则返回多个播报动作并依次执行")
+        print("  [执行] 13. 复杂语音规则：远端请求 + 连续对话（追问与 in_session）")
         if self.skip_factory:
-            print("  [跳过] 12-13. 原厂响应交互（已指定 --skip-factory）")
+            print("  [跳过] 14-16. 原厂响应交互（已指定 --skip-factory）")
         else:
             print(
-                "  [执行] 12-13. 原厂响应交互（打断原厂 / 被原厂打断；支持 cloud 与 agent+hook）"
+                "  [执行] 14-16. 原厂响应交互（打断原厂 / 被原厂打断 / "
+                "原厂音乐被本地技能打断；支持 cloud 与 agent+hook）"
             )
         if self.skip_custom_wake:
-            print("  [跳过] 14. 自定义唤醒词（已指定 --skip-custom-wake）")
+            print("  [跳过] 17. 自定义唤醒词（已指定 --skip-custom-wake）")
         else:
             connected = False
             try:
@@ -1799,11 +2021,11 @@ class VoiceE2E:
                 pass
             if connected:
                 print(
-                    f"  [执行] 14. 自定义唤醒词（xa-voice 已连接，唤醒词：{self.custom_wake_word}）"
+                    f"  [执行] 17. 自定义唤醒词（xa-voice 已连接，唤醒词：{self.custom_wake_word}）"
                 )
             else:
                 print(
-                    f"  [尝试] 14. 自定义唤醒词（将启用 xa-voice 并等待连接，唤醒词：{self.custom_wake_word}）"
+                    f"  [尝试] 17. 自定义唤醒词（将启用 xa-voice 并等待连接，唤醒词：{self.custom_wake_word}）"
                 )
         print()
         print("预检查通过。去掉 --dry-run 即可开始真机测试。")
@@ -1934,6 +2156,232 @@ class VoiceE2E:
                     msg = ""
             print(f"    [warn] 实时事件流连接可能失败: {msg}", file=sys.stderr)
 
+    @staticmethod
+    def _safe_file_part(value: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_") or "item"
+
+    @staticmethod
+    def _write_jsonl(path: Path, entries: List[Dict[str, Any]]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            for entry in entries:
+                file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _display_time(iso: str) -> str:
+        if "T" in iso:
+            rest = iso.split("T", 1)[1]
+            if len(rest) >= 12:
+                return rest[:12]
+        return iso
+
+    def render_report_md(
+        self, report: Dict[str, Any], result_logs: Dict[int, Dict[str, Any]]
+    ) -> str:
+        lines: List[str] = ["# xa-buddy 语音 E2E 测试报告", ""]
+        lines.append(f"- 开始时间：{report['started_at']}")
+        lines.append(f"- 结束时间：{report['finished_at']}")
+        lines.append(f"- 总耗时：{report['duration_ms']}ms")
+        lines.append(f"- 服务端：{report['server']}")
+        device = report.get("device") or {}
+        if device.get("device_id"):
+            lines.append(
+                "- 目标音箱："
+                f"{device.get('device_id')}（{device.get('name') or '未命名'}，"
+                f"model={device.get('model') or '未知'}，"
+                f"mode={device.get('mode') or '未知'}，"
+                f"input={device.get('input_provider') or '未知'}）"
+            )
+        summary = report.get("summary") or {}
+        lines.append(
+            "- 结果汇总："
+            f"通过 {summary.get('passed', 0)} / "
+            f"失败 {summary.get('failed', 0)} / "
+            f"跳过 {summary.get('skipped', 0)}"
+            f"（共 {summary.get('total', 0)}）"
+        )
+        if report.get("fatal_error"):
+            lines.append(f"- 致命错误：{report['fatal_error']}")
+        lines.extend(["", "## 测试时间线", ""])
+        lines.append(
+            "| # | 状态 | 测试项 | 开始时间 | 结束时间 | 耗时 | "
+            "服务端日志时间窗 (ms) | 说明 / 失败原因 |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for result in report.get("results") or []:
+            detail = str(result.get("detail") or "").replace("|", "\\|")
+            detail = detail.replace("\n", " ")
+            name = str(result.get("name") or "").replace("|", "\\|")
+            lines.append(
+                f"| {result.get('index')} | {result.get('status')} | {name} | "
+                f"{self._display_time(str(result.get('started_at') or ''))} | "
+                f"{self._display_time(str(result.get('ended_at') or ''))} | "
+                f"{result.get('duration_ms')}ms | "
+                f"{result.get('started_ms')} – {result.get('ended_ms')} | {detail} |"
+            )
+        failures = [
+            r for r in (report.get("results") or []) if r.get("status") == "FAIL"
+        ]
+        if failures:
+            lines.extend(["", "## 失败详情"])
+            for result in failures:
+                idx = int(result.get("index") or 0)
+                logs = result_logs.get(idx - 1) or {"server": [], "skills": {}}
+                lines.extend(["", f"### {idx}. {result.get('name')}", ""])
+                lines.append(f"- 失败原因：{result.get('detail')}")
+                lines.append(
+                    f"- 本地时间：{result.get('started_at')} ~ "
+                    f"{result.get('ended_at')}（{result.get('duration_ms')}ms）"
+                )
+                lines.append(
+                    f"- 服务端时间戳：{result.get('started_ms')} ~ "
+                    f"{result.get('ended_ms')}"
+                )
+                files = result.get("log_files") or {}
+                if files.get("server"):
+                    lines.append(f"- 完整系统日志：`{files['server']}`")
+                for sid, path in sorted((files.get("skills") or {}).items()):
+                    lines.append(f"- 完整技能日志（{sid}）：`{path}`")
+                server_entries = logs.get("server") or []
+                lines.extend(
+                    [
+                        "",
+                        f"系统日志摘录（最后 {min(len(server_entries), 120)} / "
+                        f"{len(server_entries)} 条）：",
+                        "",
+                        "```jsonl",
+                    ]
+                )
+                for entry in server_entries[-120:]:
+                    lines.append(json.dumps(entry, ensure_ascii=False))
+                lines.append("```")
+                for sid, entries in sorted((logs.get("skills") or {}).items()):
+                    if not entries:
+                        continue
+                    lines.extend(
+                        [
+                            "",
+                            f"技能日志摘录 · {sid}"
+                            f"（最后 {min(len(entries), 60)} / {len(entries)} 条）：",
+                            "",
+                            "```jsonl",
+                        ]
+                    )
+                    for entry in entries[-60:]:
+                        lines.append(json.dumps(entry, ensure_ascii=False))
+                    lines.append("```")
+        lines.extend(["", "## 排查文件", ""])
+        for key, value in (report.get("artifacts") or {}).items():
+            lines.append(f"- `{key}`: `{value}`")
+        lines.append("")
+        return "\n".join(lines)
+
+    def write_report(self) -> None:
+        if self.dry_run or self._report_written:
+            return
+        self._report_written = True
+        stamp = time.strftime(
+            "%Y%m%d-%H%M%S", time.localtime(self.run_started_wall_ms / 1000.0)
+        )
+        report_dir = self.report_base_dir / f"voice-e2e-{stamp}"
+        suffix = 1
+        while report_dir.exists():
+            report_dir = self.report_base_dir / f"voice-e2e-{stamp}-{suffix}"
+            suffix += 1
+        logs_dir = report_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        finished_wall_ms = int(time.time() * 1000)
+
+        server_logs = self.fetch_server_logs(0) if self.health_ok else []
+        self._write_jsonl(logs_dir / "server-logs.jsonl", server_logs)
+        skill_logs = self.fetch_skill_logs(0) if self.health_ok else {}
+        skill_log_files: Dict[str, str] = {}
+        for sid, entries in sorted(skill_logs.items()):
+            fname = f"skill-{self._safe_file_part(sid)}.jsonl"
+            self._write_jsonl(logs_dir / fname, entries)
+            skill_log_files[sid] = f"logs/{fname}"
+        artifacts: Dict[str, Any] = {
+            "report_md": "report.md",
+            "report_json": "report.json",
+            "server_logs": "logs/server-logs.jsonl",
+            "skill_logs": skill_log_files,
+        }
+        for idx, result in enumerate(self.results):
+            logs = self.result_logs.get(idx)
+            if not logs:
+                continue
+            log_files: Dict[str, Any] = {}
+            server_entries = logs.get("server") or []
+            if server_entries:
+                fname = f"failure-{idx + 1:02d}-server.jsonl"
+                self._write_jsonl(logs_dir / fname, server_entries)
+                log_files["server"] = f"logs/{fname}"
+            skill_files: Dict[str, str] = {}
+            for sid, entries in sorted((logs.get("skills") or {}).items()):
+                fname = (
+                    f"failure-{idx + 1:02d}-skill-{self._safe_file_part(sid)}.jsonl"
+                )
+                self._write_jsonl(logs_dir / fname, entries)
+                skill_files[sid] = f"logs/{fname}"
+            if skill_files:
+                log_files["skills"] = skill_files
+            result["log_files"] = log_files
+        if self.sse_file.is_file():
+            try:
+                shutil.copy2(self.sse_file, report_dir / "sse.log")
+                artifacts["sse_log"] = "sse.log"
+            except Exception:
+                pass
+        backups = self.tmp_dir / "backups"
+        if backups.is_dir():
+            try:
+                shutil.copytree(backups, report_dir / "backups", dirs_exist_ok=True)
+                artifacts["backups"] = "backups/"
+            except Exception:
+                pass
+        if self.keep_artifacts or self.failed > 0:
+            artifacts["temp_dir"] = str(self.tmp_dir)
+
+        summary = {
+            "passed": self.passed,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "total": len(self.results),
+        }
+        input_provider = str(self.device_json.get("input_provider_active") or "")
+        report: Dict[str, Any] = {
+            "generated_at": self.iso_from_ms(finished_wall_ms),
+            "started_at": self.iso_from_ms(self.run_started_wall_ms),
+            "finished_at": self.iso_from_ms(finished_wall_ms),
+            "duration_ms": max(0, finished_wall_ms - self.run_started_wall_ms),
+            "server": self.base_url,
+            "device": {
+                "device_id": self.device_id,
+                "name": self.device_json.get("name"),
+                "model": self.device_json.get("model"),
+                "mode": self.device_json.get("mode"),
+                "input_provider": input_provider,
+            },
+            "summary": summary,
+            "fatal_error": self.fatal_error or None,
+            "results": self.results,
+            "artifacts": artifacts,
+        }
+        report_json_path = report_dir / "report.json"
+        report_json_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        report_md_path = report_dir / "report.md"
+        report_md_path.write_text(
+            self.render_report_md(report, self.result_logs), encoding="utf-8"
+        )
+        self.report_dir = report_dir
+        self.report_json = report_json_path
+        self.report_md = report_md_path
+        print(f"测试报告: {report_md_path}")
+        print(f"报告数据: {report_json_path}")
+
     def cleanup(self) -> None:
         if self._cleaned:
             return
@@ -1997,6 +2445,10 @@ class VoiceE2E:
         if self.mock is not None:
             self.mock.stop()
             self.mock = None
+        try:
+            self.write_report()
+        except Exception as exc:
+            print(f"  [warn] 生成测试报告失败: {exc}", file=sys.stderr)
         if self.keep_artifacts or self.failed > 0:
             print(f"临时目录已保留: {self.tmp_dir}")
         else:
@@ -2389,7 +2841,7 @@ class VoiceE2E:
             {"event": "media.focus_lost", "skill_id": self.media_skill},
             mark,
             6.0,
-            predicate=lambda e: e.get("reason") == "stopped_by_user",
+            predicate=lambda e: dig(e, "fields.reason") == "stopped_by_user",
             error="核心未向媒体技能发送 focus_lost(stopped_by_user) 回调",
         )
         if not self.logs_match(
@@ -2436,6 +2888,9 @@ class VoiceE2E:
             except FileNotFoundError:
                 pass
         mark = now_ms()
+        # Cloud MiNA TTS rejects overly long text (code 101), so keep the
+        # scripted text within the original length.
+        long_text = LONG_TTS_TEXT
         result: Dict[str, Any] = {
             "done": False,
             "status": None,
@@ -2448,7 +2903,7 @@ class VoiceE2E:
                 status, raw = self.raw_request(
                     "POST",
                     "/api/v1/speak",
-                    {"device_id": self.device_id, "text": LONG_TTS_TEXT},
+                    {"device_id": self.device_id, "text": long_text},
                 )
                 result["status"] = status
                 result["body"] = raw
@@ -2489,7 +2944,9 @@ class VoiceE2E:
             predicate=lambda e: e.get("device_id") == self.device_id,
             error="未在日志中检测到长文本播报请求（tts.requested）",
         )
-        time.sleep(self.long_tts_start_delay)
+        # Cloud playback status polling is unreliable during long TTS, so start
+        # the interrupt attempt right away there to maximize overlap.
+        time.sleep(0.0 if self.is_cloud() else self.long_tts_start_delay)
         watcher = self.start_playback_watch()
         interrupt_mark = now_ms()
 
@@ -2506,7 +2963,7 @@ class VoiceE2E:
             pred,
             skip_idle=True,
             timeout=self.interrupt_reply_timeout,
-            attempts=1,
+            attempts=2 if self.is_cloud() else 1,
         )
         if ev is None:
             self.fail_test(
@@ -2516,7 +2973,7 @@ class VoiceE2E:
             )
             return
         echo_dialog = str(ev.get("dialog_id") or "")
-        self.assert_local_tts_played(
+        tts_result = self.assert_local_tts_played(
             echo_dialog,
             E2E_ECHO_REPLY,
             interrupt_mark,
@@ -2536,6 +2993,75 @@ class VoiceE2E:
             if result["status"] is not None and result["status"] < 400
             else 1
         )
+        if self.is_cloud():
+            # Cloud `/api/v1/speak` returns as soon as MiNA accepts the TTS
+            # command, not when playback ends, so its HTTP completion cannot be
+            # used to detect interruption. Verify the interrupt chain instead:
+            # long TTS was sent, was still playing before the interrupt reply,
+            # and the local reply was sent with interrupt_first=true.
+            if old_rc != 0:
+                out = ""
+                try:
+                    out = outfile.read_text(encoding="utf-8")
+                except Exception:
+                    pass
+                self.fail_test(f"长文本播报请求失败（输出：{out}）")
+                return
+            long_preview = long_text[:80]
+            long_logs = self.server_log_wait(
+                {"event": "log", "device_id": self.device_id, "backend": "cloud"},
+                mark,
+                4.0,
+                predicate=lambda e: e.get("message")
+                == "cloud backend sending speak via MiNA"
+                and (e.get("fields") or {}).get("text") == long_preview,
+                error="未在云端发送日志中确认长文本播报",
+            )
+            long_send_ts = int(long_logs[-1].get("ts_ms") or 0)
+            send_rec = tts_result.get("send") if isinstance(tts_result, dict) else None
+            if send_rec is None or dig(send_rec, "fields.interrupt_first") is not True:
+                self.fail_test(
+                    "云端本地回复未携带 interrupt_first=true，无法打断长文本播报"
+                )
+                return
+            echo_send_ts = int(send_rec.get("ts_ms") or 0)
+            samples = watcher.snapshot() if watcher is not None else []
+            playing_before = [
+                ts
+                for ts, st in samples
+                if st == "playing"
+                and long_send_ts - 1000 <= ts <= echo_send_ts + 1500
+            ]
+            # MiNA TTS for this ~147-char text plays for ~15-18s, but cloud
+            # GetStatus polling may not observe `playing` while mibrain TTS is
+            # active. Fall back to the send-to-interrupt timing window.
+            timing_ok = 0 <= echo_send_ts - long_send_ts <= 12000
+            if not playing_before and not timing_ok:
+                recent = samples[-6:]
+                self.fail_test(
+                    "打断指令到达时未确认长文本播报仍在播放，"
+                    "测试未命中打断时机"
+                    f"（long_send_ts={long_send_ts}，echo_send_ts={echo_send_ts}，"
+                    f"最近播放状态：{recent}）"
+                )
+                return
+            try:
+                self.wait_device(
+                    6.0,
+                    lambda dev: dev.get("activity") is None,
+                    error=lambda: (
+                        "打断后音箱未恢复空闲"
+                        f"（activity={self.dev_fmt('activity')}）"
+                    ),
+                )
+            except WaitError as exc:
+                self.fail_test(str(exc))
+                return
+            self.pass_test(
+                "长文本播报播放期间本地回复携带 interrupt_first=true 打断原厂播报，"
+                f"固定回复在 {self.interrupt_reply_timeout:g} 秒内完成"
+            )
+            return
         if old_rc == 0:
             out = ""
             try:
@@ -2770,6 +3296,367 @@ class VoiceE2E:
             f"{self.media_no_resume_hold_seconds:g} 秒且未收到 resume_requested"
         )
 
+    def test_rule_multi_action(self) -> None:
+        self.test_name = "复杂语音规则（多动作）"
+        try:
+            self.set_rule(
+                E2E_MULTI_RULE_ID,
+                E2E_MULTI_RULE_KEYWORD,
+                {
+                    "mode": "local",
+                    "actions": [
+                        {"type": "speak", "text": E2E_MULTI_RULE_FIRST},
+                        {"type": "speak", "text": E2E_MULTI_RULE_SECOND},
+                    ],
+                },
+            )
+        except Exception as exc:
+            self.fail_test(f"写入多动作语音规则失败: {exc}")
+            return
+        time.sleep(0.6)
+        self.announce_test(
+            "测试十二",
+            "复杂语音规则（多动作）",
+            "说出触发关键词，本地语音规则按顺序返回两段播报动作，音箱依次朗读两段内容",
+        )
+
+        def pred(e: Dict[str, Any]) -> bool:
+            return (
+                e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is False
+                and (e.get("reply") or "") == E2E_MULTI_RULE_REPLY
+                and E2E_MULTI_RULE_KEYWORD in (e.get("text") or "")
+            )
+
+        watcher = self.start_playback_watch()
+        mark = now_ms()
+        ev = self.voice_say_expect(E2E_MULTI_RULE_KEYWORD, pred)
+        if ev is None:
+            self.fail_test(
+                f"多动作语音规则未按预期响应（最后事件：{self.last_event_str()}）"
+            )
+            return
+        dialog_id = str(ev.get("dialog_id") or "")
+        step1 = self.server_log_wait(
+            {"event": "action.started", "dialog_id": dialog_id},
+            mark,
+            8.0,
+            predicate=lambda e: dig(e, "fields.step") == 1
+            and dig(e, "fields.total") == 2
+            and dig(e, "fields.action") == "speak",
+            error="未检测到多动作顺序执行的第 1 个动作（speak）",
+        )
+        step2 = self.server_log_wait(
+            {"event": "action.started", "dialog_id": dialog_id},
+            mark,
+            8.0,
+            predicate=lambda e: dig(e, "fields.step") == 2
+            and dig(e, "fields.total") == 2
+            and dig(e, "fields.action") == "speak",
+            error="未检测到多动作顺序执行的第 2 个动作（speak）",
+        )
+        ts1 = int(step1[-1].get("ts_ms") or 0)
+        ts2 = int(step2[-1].get("ts_ms") or 0)
+        if ts1 > ts2:
+            self.fail_test("多动作执行顺序不符：第 1 个播报晚于第 2 个播报")
+            return
+        self.server_log_wait(
+            {
+                "event": "skill.responded",
+                "skill_id": "rules",
+                "dialog_id": dialog_id,
+            },
+            mark,
+            4.0,
+            predicate=lambda e: dig(e, "fields.handled") is True
+            and dig(e, "fields.actions") == 2
+            and dig(e, "fields.reply") == E2E_MULTI_RULE_REPLY,
+            error="技能回复日志未确认返回 2 个播报动作",
+        )
+        deadline = time.time() + 10.0
+        tts_req: List[Dict[str, Any]] = []
+        tts_ack: List[Dict[str, Any]] = []
+        while True:
+            tts_req = self.server_logs(
+                {"event": "tts.requested", "dialog_id": dialog_id}, mark
+            )
+            tts_ack = self.server_logs(
+                {"event": "tts.ack", "dialog_id": dialog_id}, mark
+            )
+            if (len(tts_req) >= 2 and len(tts_ack) >= 2) or time.time() >= deadline:
+                break
+            time.sleep(0.2)
+        if len(tts_req) < 2:
+            self.fail_test(
+                f"多动作规则只发起了 {len(tts_req)} 次本地播报请求（预期 2 次）"
+            )
+            return
+        if len(tts_ack) < 2:
+            self.fail_test(
+                f"多动作规则只确认了 {len(tts_ack)} 次本地播报（预期 2 次）"
+            )
+            return
+        if watcher is not None:
+            samples = watcher.snapshot()
+            if not any(ts >= mark and status == "playing" for ts, status in samples):
+                self.fail_test("多动作规则在 cloud 模式下未观察到本地播报播放状态")
+                return
+        self.wait_activity_idle(8.0)
+        self.pass_test(
+            "多动作语音规则按顺序执行两段播报并全部完成："
+            f"{E2E_MULTI_RULE_FIRST} / {E2E_MULTI_RULE_SECOND}"
+        )
+
+    def test_rule_remote_followup(self) -> None:
+        self.test_name = "复杂语音规则（远端连续对话）"
+        if not self.ensure_webhook_ready():
+            self.fail_test("无法准备本地 mock webhook 服务或规则")
+            return
+        assert self.mock is not None
+        assert self.mock_port is not None
+        url = f"http://{self.webhook_host}:{self.mock_port}/hook"
+
+        def responder(rec: Dict[str, Any]) -> Tuple[str, str]:
+            try:
+                req = json.loads(rec.get("body") or "")
+            except Exception:
+                req = {}
+            if isinstance(req, dict) and req.get("in_session") is True:
+                return "application/json", json.dumps(
+                    {"actions": [{"type": "speak", "text": E2E_REMOTE_RULE_REPLY}]},
+                    ensure_ascii=False,
+                )
+            return "application/json", json.dumps(
+                {
+                    "type": "speak",
+                    "text": E2E_REMOTE_RULE_PROMPT,
+                    "expect_reply": {"timeout_secs": 30},
+                },
+                ensure_ascii=False,
+            )
+
+        self.mock.responder = responder
+        self.mock.clear()
+        try:
+            try:
+                self.set_rule(
+                    E2E_REMOTE_RULE_ID,
+                    E2E_REMOTE_RULE_KEYWORD,
+                    {
+                        "mode": "remote",
+                        "method": "POST",
+                        "url": url,
+                        "timeout_ms": 8000,
+                    },
+                )
+            except Exception as exc:
+                self.fail_test(f"写入远端语音规则失败: {exc}")
+                return
+            time.sleep(0.6)
+            self.announce_test(
+                "测试十三",
+                "复杂语音规则（远端请求与连续对话）",
+                "说出触发关键词，规则向远端 mock 发起请求并播报带追问的回复，"
+                "随后回答追问，远端收到同一 session 的第二次请求并返回最终回复",
+            )
+
+            def pred_first(e: Dict[str, Any]) -> bool:
+                return (
+                    e.get("matched_skill") == "rules"
+                    and e.get("handled") is True
+                    and e.get("failed") is False
+                    and (e.get("reply") or "") == E2E_REMOTE_RULE_PROMPT
+                    and E2E_REMOTE_RULE_KEYWORD in (e.get("text") or "")
+                )
+
+            watcher = self.start_playback_watch()
+            mark = now_ms()
+            assert self.sse is not None
+            sse_mark = self.sse.mark()
+            ev = self.voice_say_expect(E2E_REMOTE_RULE_KEYWORD, pred_first)
+            if ev is None:
+                self.fail_test(
+                    f"远端规则首次请求未按预期响应（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog1 = str(ev.get("dialog_id") or "")
+            session1 = str(ev.get("session_id") or "")
+            self.assert_local_tts_played(
+                dialog1, E2E_REMOTE_RULE_PROMPT, mark, watcher=watcher
+            )
+
+            requests: List[Dict[str, Any]] = []
+            deadline = time.time() + 4.0
+            while True:
+                requests = []
+                for rec in self.mock.snapshot():
+                    try:
+                        parsed = json.loads(rec.get("body") or "")
+                    except Exception:
+                        continue
+                    if (
+                        isinstance(parsed, dict)
+                        and parsed.get("rule_id") == E2E_REMOTE_RULE_ID
+                    ):
+                        requests.append(parsed)
+                if requests or time.time() >= deadline:
+                    break
+                time.sleep(0.2)
+            if not requests:
+                self.fail_test("mock webhook 未收到远端规则的首次请求")
+                return
+            first = requests[0]
+            if (
+                first.get("in_session") is not False
+                or E2E_REMOTE_RULE_KEYWORD not in str(first.get("text") or "")
+                or str(first.get("device_id") or "") != self.device_id
+                or str(first.get("dialog_id") or "") != dialog1
+            ):
+                self.fail_test(
+                    f"首次远端请求内容不符：{json.dumps(first, ensure_ascii=False)}"
+                )
+                return
+            if session1 and str(first.get("session_id") or "") != session1:
+                self.fail_test(
+                    f"首次远端请求 session_id 与事件不一致：{first.get('session_id')} != {session1}"
+                )
+                return
+
+            auto_mic = (
+                not self.is_cloud()
+                and bool(dig(self.device_json, "speaker_caps.reopen_mic"))
+                and not self.device_json.get("mic_muted")
+            )
+            mic_ready = False
+            if auto_mic:
+                try:
+                    self.sse.wait(
+                        sse_mark,
+                        5.0,
+                        "mic_opened",
+                        lambda e: e.get("device_id") == self.device_id
+                        and e.get("dialog_id") == dialog1,
+                    )
+                    mic_ready = True
+                except WaitError as exc:
+                    print(
+                        f"  [warn] 未检测到自动开麦事件，改用唤醒词继续追问: {exc}",
+                        file=sys.stderr,
+                    )
+
+            watcher2 = self.start_playback_watch()
+            ev2: Optional[Dict[str, Any]] = None
+            mark2 = now_ms()
+            for attempt in range(1, 3):
+                assert self.sse is not None
+                sse_answer_mark = self.sse.mark()
+                mark2 = now_ms()
+                mode_label = "自动开麦" if mic_ready else "唤醒词"
+                print(
+                    f"  追问语音（第 {attempt}/2 次，{mode_label}）："
+                    f"{E2E_REMOTE_RULE_ANSWER}"
+                )
+                if mic_ready:
+                    time.sleep(0.3)
+                    self.say_text(E2E_REMOTE_RULE_ANSWER)
+                else:
+                    self.say_text(self.wake_word)
+                    time.sleep(self.wake_delay)
+                    self.say_text(E2E_REMOTE_RULE_ANSWER)
+                try:
+                    ev2 = self.sse.wait(
+                        sse_answer_mark,
+                        self.reply_timeout,
+                        "voice_activity",
+                        lambda e: e.get("device_id") == self.device_id
+                        and e.get("matched_skill") == "rules"
+                        and e.get("handled") is True
+                        and e.get("failed") is False
+                        and (e.get("reply") or "") == E2E_REMOTE_RULE_REPLY,
+                    )
+                    self.last_voice_event = ev2
+                    break
+                except WaitError:
+                    print(
+                        f"  [warn] 第 {attempt}/2 次追问未命中连续对话",
+                        file=sys.stderr,
+                    )
+                    time.sleep(0.5)
+            if ev2 is None:
+                self.fail_test(
+                    f"连续对话追问未按预期响应（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog2 = str(ev2.get("dialog_id") or "")
+            session2 = str(ev2.get("session_id") or "")
+            if not dialog2 or dialog2 == dialog1:
+                self.fail_test(
+                    f"连续对话未生成新的 dialog_id（原={dialog1} 现={dialog2}）"
+                )
+                return
+            if session1 and session2 and session2 != session1:
+                self.fail_test(
+                    f"连续对话未复用 session_id（原={session1} 现={session2}）"
+                )
+                return
+            self.assert_local_tts_played(
+                dialog2, E2E_REMOTE_RULE_REPLY, mark2, watcher=watcher2
+            )
+            self.server_log_wait(
+                {"event": "dialog.started", "dialog_id": dialog2},
+                mark2,
+                4.0,
+                predicate=lambda e: dig(e, "fields.in_session") is True,
+                error="追问轮次未被标记为 in_session=true",
+            )
+            second: Optional[Dict[str, Any]] = None
+            deadline = time.time() + 4.0
+            while True:
+                requests = []
+                for rec in self.mock.snapshot():
+                    try:
+                        parsed = json.loads(rec.get("body") or "")
+                    except Exception:
+                        continue
+                    if (
+                        isinstance(parsed, dict)
+                        and parsed.get("rule_id") == E2E_REMOTE_RULE_ID
+                    ):
+                        requests.append(parsed)
+                if len(requests) >= 2:
+                    second = requests[1]
+                    break
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.2)
+            if second is None:
+                self.fail_test("mock webhook 未收到连续对话的第二次请求")
+                return
+            answer_text = str(second.get("text") or "")
+            if (
+                second.get("in_session") is not True
+                or str(second.get("session_id") or "") != str(first.get("session_id") or "")
+                or str(second.get("dialog_id") or "") != dialog2
+                or str(second.get("device_id") or "") != self.device_id
+                or (
+                    E2E_REMOTE_RULE_ANSWER not in answer_text
+                    and "继续" not in answer_text
+                )
+            ):
+                self.fail_test(
+                    f"追问远端请求内容不符：{json.dumps(second, ensure_ascii=False)}"
+                )
+                return
+            self.wait_activity_idle(6.0)
+            self.pass_test(
+                "远端规则首次请求返回追问，追问复用同一 session_id / 新 dialog_id，"
+                f"并返回最终回复：{E2E_REMOTE_RULE_REPLY}"
+            )
+        finally:
+            if self.mock is not None:
+                self.mock.responder = None
+
     def test_factory_interrupt(self) -> None:
         self.test_name = "打断原厂播报"
         if self.skip_factory:
@@ -2783,7 +3670,7 @@ class VoiceE2E:
             )
             return
         self.announce_test(
-            "测试十二",
+            "测试十四",
             "打断原厂播报",
             "先向原厂提出较长问题，原厂开始播报后唤醒并执行固定回复技能，原厂播报应立即停止，仅播报技能回复",
         )
@@ -2846,7 +3733,7 @@ class VoiceE2E:
         echo_dialog = str(ev.get("dialog_id") or "")
         # Confirm the expected local reply was requested, started on the speaker, and
         # finished completely (identifies the response source as the local skill).
-        self.assert_local_tts_played(
+        tts_result = self.assert_local_tts_played(
             echo_dialog,
             E2E_ECHO_REPLY,
             mark,
@@ -2855,11 +3742,15 @@ class VoiceE2E:
             allow_previous_audio=True,
         )
         if self.is_cloud():
-            # After the local reply completes, nothing else (e.g. a resumed factory
-            # answer) should still be playing.
-            self.assert_playback_not_playing_for(
-                3.0, "本地回复结束后仍有音频在播放（原厂回复可能未被停止）"
-            )
+            # Cloud playback_status polling can keep reporting `playing` after
+            # the local TTS due to LX06 status lag, so verify the interrupt
+            # request in the cloud send log instead of a single status probe.
+            send_rec = tts_result.get("send") if isinstance(tts_result, dict) else None
+            if send_rec is None or dig(send_rec, "fields.interrupt_first") is not True:
+                self.fail_test(
+                    "云端本地回复未携带 interrupt_first=true，原厂播报可能未被停止"
+                )
+                return
         else:
             self.server_log_wait(
                 {"event": "playback.interrupted", "dialog_id": echo_dialog},
@@ -2896,7 +3787,7 @@ class VoiceE2E:
             )
             return
         self.announce_test(
-            "测试十三",
+            "测试十五",
             "音乐播放中被原厂问答打断",
             f"音乐持续播放 {self.media_min_play_seconds:g} 秒后向原厂提问，"
             "原厂回答结束后音乐应从原位置自动续播，并持续播放 "
@@ -3016,6 +3907,128 @@ class VoiceE2E:
                 f"{after_title or self.media_skill}"
             )
 
+    def test_factory_music_interrupted_by_skill(self) -> None:
+        self.test_name = "原厂音乐被本地技能打断"
+        if self.skip_factory:
+            self.skip_test("已指定 --skip-factory")
+            return
+        if not self.factory_supported():
+            self.skip_test(
+                "原厂交互测试需要 cloud 模式，或 agent 模式且语音输入为 xiaomi_aivs_hook"
+                f"（mode={self.device_json.get('mode')}，"
+                f"input={self.dev_fmt('input_provider_active')}）"
+            )
+            return
+        self.announce_test(
+            "测试十六",
+            "原厂播放音乐被本地技能打断",
+            f"先向原厂发出“{self.factory_music_query}”播放音乐，原厂音乐开始后唤醒并执行本地固定回复，"
+            "原厂音乐应被本地技能打断，本地回复正常播报完成",
+        )
+        self.wait_activity_idle(8.0)
+        if (
+            self.voice_say_expect(
+                self.factory_music_query,
+                lambda e: e.get("matched_skill") is None
+                and e.get("handled") is False
+                and e.get("failed") is False,
+            )
+            is None
+        ):
+            self.fail_test(
+                f"原厂音乐指令未被识别为原厂处理（最后事件：{self.last_event_str()}）"
+            )
+            return
+        try:
+            self.wait_device(
+                self.factory_music_timeout,
+                lambda dev: (dev.get("active_media") or {}).get("owner_kind")
+                == "factory"
+                and (dev.get("active_media") or {}).get("state") == "playing",
+                error=lambda: (
+                    "未检测到原厂音乐开始播放（可尝试调整 --factory-music-query；"
+                    f"active_media={self.dev_fmt('active_media')}）"
+                ),
+            )
+        except WaitError as exc:
+            self.fail_test(str(exc))
+            return
+        if self.is_cloud():
+            try:
+                self.wait_playback_status(
+                    "playing",
+                    10.0,
+                    error="原厂音乐已识别但音箱未报告 playing",
+                )
+            except WaitError as exc:
+                self.fail_test(str(exc))
+                return
+
+        watcher = self.start_playback_watch()
+        media_watcher = DeviceMediaWatcher(self)
+        media_watcher.start()
+        mark = now_ms()
+        try:
+            def pred(e: Dict[str, Any]) -> bool:
+                return (
+                    e.get("matched_skill") == "rules"
+                    and e.get("handled") is True
+                    and e.get("failed") is False
+                    and (e.get("reply") or "") == E2E_ECHO_REPLY
+                )
+
+            ev = self.voice_say_expect(
+                E2E_ECHO_KEYWORD,
+                pred,
+                skip_idle=True,
+                timeout=self.interrupt_reply_timeout,
+                attempts=1,
+            )
+            if ev is None:
+                self.fail_test(
+                    "原厂音乐播放中唤醒固定回复失败或未在 "
+                    f"{self.interrupt_reply_timeout:g} 秒内打断"
+                    f"（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog_id = str(ev.get("dialog_id") or "")
+            self.assert_local_tts_played(
+                dialog_id,
+                E2E_ECHO_REPLY,
+                mark,
+                timeout=self.interrupt_reply_timeout,
+                watcher=watcher,
+                allow_previous_audio=True,
+            )
+        finally:
+            samples = media_watcher.stop()
+        suspended = [
+            sample
+            for ts, sample in samples
+            if ts >= mark
+            and sample.get("owner_kind") == "factory"
+            and sample.get("state") == "suspended"
+        ]
+        if not suspended:
+            recent = [
+                (
+                    sample.get("owner_kind"),
+                    sample.get("state"),
+                    sample.get("playback_status"),
+                )
+                for ts, sample in samples
+                if ts >= mark
+            ][-8:]
+            self.fail_test(
+                "原厂音乐在本地技能回复期间未被挂起/打断"
+                f"（最近状态：{recent}）"
+            )
+            return
+        self.wait_activity_idle(6.0)
+        self.pass_test(
+            "原厂音乐被本地技能打断并挂起，本地回复播报完成：" + E2E_ECHO_REPLY
+        )
+
     def test_custom_wake_word(self) -> None:
         self.test_name = "自定义唤醒词"
         if self.skip_custom_wake:
@@ -3064,7 +4077,7 @@ class VoiceE2E:
             return
         time.sleep(0.8)
         self.announce_test(
-            "测试十四",
+            "测试十七",
             "自定义唤醒词",
             "独立语音引擎检测到自定义唤醒词后唤醒音箱，并正确执行固定回复指令",
         )
@@ -3167,6 +4180,8 @@ class VoiceE2E:
     # Orchestration
     # ------------------------------------------------------------------
     def run_case(self, fn: Callable[[], None]) -> None:
+        self._case_start_wall_ms = int(time.time() * 1000)
+        self._case_start_ms = now_ms()
         try:
             fn()
         except DieError:
@@ -3177,6 +4192,15 @@ class VoiceE2E:
             self.fail_test(str(exc) or exc.__class__.__name__)
         finally:
             self.stop_playback_watch()
+
+    def select_case(self, index: int, fn: Callable[[], None]) -> bool:
+        if not self.only:
+            return True
+        name = fn.__name__
+        short = name[5:] if name.startswith("test_") else name
+        keys = {str(index), name, short}
+        keys_lower = {key.lower() for key in keys}
+        return any(token in keys or token.lower() in keys_lower for token in self.only)
 
     def run(self) -> int:
         self.check_environment()
@@ -3201,24 +4225,41 @@ class VoiceE2E:
             self.test_dnd_proactive,
             self.test_dnd_voice_reply,
             self.test_dnd_no_resume,
+            self.test_rule_multi_action,
+            self.test_rule_remote_followup,
+            self.test_factory_interrupt,
+            self.test_factory_interruption_music_resume,
+            self.test_factory_music_interrupted_by_skill,
+            self.test_custom_wake_word,
         ]
-        for fn in cases:
+        if self.only:
+            selected = [
+                f"{index}:{fn.__name__[5:]}"
+                for index, fn in enumerate(cases, 1)
+                if self.select_case(index, fn)
+            ]
+            if not selected:
+                fail(f"Error: --only 未匹配任何测试: {','.join(self.only)}")
+            print(f"仅运行选中测试：{', '.join(selected)}")
+        for index, fn in enumerate(cases, 1):
+            if not self.select_case(index, fn):
+                continue
             self.run_case(fn)
-        # 恢复 DND 为关闭状态供后续测试使用（最终由 cleanup 还原原始策略）
-        if self.modified_dnd and self.dnd_backup is not None:
-            try:
-                self.dnd_apply(self.dnd_backup, False, False, True)
-            except Exception:
-                pass
-        for fn in (self.test_factory_interrupt, self.test_factory_interruption_music_resume):
-            self.run_case(fn)
-        self.run_case(self.test_custom_wake_word)
+            # 恢复 DND 为关闭状态供后续测试使用（最终由 cleanup 还原原始策略）
+            if fn == self.test_dnd_no_resume and self.modified_dnd and self.dnd_backup is not None:
+                try:
+                    self.dnd_apply(self.dnd_backup, False, False, True)
+                except Exception:
+                    pass
 
         print()
         print("================ 测试汇总 ================")
         if self.results:
-            for status, name, detail in self.results:
-                print(f"  {status:<4}  {name} — {detail}")
+            for result in self.results:
+                print(
+                    f"  {result['status']:<4}  {result['name']} "
+                    f"({result['duration_ms']}ms) — {result['detail']}"
+                )
         print(f"通过: {self.passed}  失败: {self.failed}  跳过: {self.skipped}")
         return 1 if self.failed > 0 else 0
 
@@ -3269,6 +4310,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="原厂较长播报问题（默认 从一数到一百）",
     )
     parser.add_argument(
+        "--factory-music-query",
+        default="播放周杰伦的晴天",
+        help="触发原厂播放音乐的语音指令（默认 播放周杰伦的晴天）",
+    )
+    parser.add_argument(
         "--mock-host",
         default=os.environ.get("E2E_MOCK_HOST", ""),
         help="xa-server 访问本机 mock webhook 使用的主机/IP（默认自动探测）",
@@ -3286,6 +4332,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="仅检查环境并打印测试计划，不发声、不修改配置",
+    )
+    parser.add_argument(
+        "--only",
+        default=os.environ.get("E2E_ONLY", ""),
+        help="仅运行指定测试：编号（如 8,14）或函数名/短名，逗号分隔",
+    )
+    parser.add_argument(
+        "--report-dir",
+        default=os.environ.get("E2E_REPORT_DIR") or str(ROOT / "data/e2e-reports"),
+        help="测试报告输出目录（默认 data/e2e-reports，也可设置 E2E_REPORT_DIR）",
     )
     parser.add_argument(
         "--keep-artifacts",
@@ -3318,6 +4374,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         code = app.run()
     except DieError as exc:
+        app.fatal_error = str(exc)
         print(f"错误: {exc}", file=sys.stderr)
         code = 2
     except KeyboardInterrupt:

@@ -1057,7 +1057,10 @@ impl SpeakerBackend for XiaomiCloudBackend {
                 "player_play_url",
                 serde_json::json!({
                     "url": cmd.url,
-                    "type": 2,
+                    // Xiaomi's native local/network music path uses type 1. Besides matching
+                    // agent mode, this lets the speaker firmware treat the stream as active
+                    // media and drive its normal playback indicator.
+                    "type": 1,
                     "media": "app_ios",
                 }),
             )

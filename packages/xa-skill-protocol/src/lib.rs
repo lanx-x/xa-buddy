@@ -335,8 +335,11 @@ pub struct ActiveMediaSummary {
     pub owner_id: Option<String>,
     #[serde(default)]
     pub title: String,
-    /// `"playing"` | `"paused_by_user"` | `"suspended"`
+    /// `"playing"` | `"paused_by_user"` | `"suspended"` | `"starting"` | `"awaiting_next_track"` | `"idle"`
     pub state: String,
+    /// Whether the media owner can restore this session after a pause or interruption.
+    #[serde(default)]
+    pub resumable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

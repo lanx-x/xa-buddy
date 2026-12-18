@@ -1,3 +1,4 @@
+import { devicePlayback } from './devicePlayback'
 import { createDemoPanelApi } from './demoPanelApi'
 import type {
   DeviceSummary,
@@ -243,6 +244,7 @@ export function installDemoMock() {
         owner_id: 'music',
         title: '周杰伦 - 晴天',
         state: 'playing',
+        resumable: true,
       },
     },
     {
@@ -666,9 +668,14 @@ export function installDemoMock() {
         dev.volume = Math.max(0, Math.min(100, Math.round(body.value)))
         pushLog('playback', 'xa_server::api', `set speaker volume device_id=${id} volume=${dev.volume}`)
       } else if (body.action === 'play') {
+        if (!devicePlayback(dev, skills).canResume) return jsonResp({ error: '没有可恢复的媒体' }, 409)
         dev.playback_status = 'playing'
+        if (dev.active_media) dev.active_media.state = 'playing'
       } else if (body.action === 'pause') {
+        if (!devicePlayback(dev, skills).canPause) return jsonResp({ error: '当前没有正在播放的媒体' }, 409)
         dev.playback_status = 'paused'
+        if (dev.active_media) dev.active_media.state = 'paused_by_user'
+        else dev.active_media = { owner_kind: 'factory', state: 'paused_by_user', resumable: true }
       }
       return jsonResp({ ok: true, volume: dev.volume })
     }

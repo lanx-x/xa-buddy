@@ -20,6 +20,7 @@ export interface SpeakerCapabilities {
 export interface ActiveMediaSummary {
   owner_kind: 'skill' | 'factory' | string
   owner_id?: string | null
+  resumable: boolean
   title?: string
   state: 'playing' | 'paused_by_user' | 'suspended' | 'idle' | string
 }
