@@ -219,6 +219,8 @@ export interface VoiceEngineSettings {
   default_tts_speed: number
 }
 
+export interface ServerSettings { speaker_server_url: string }
+
 export interface UplinkStreamInfo {
   device_id: string
   stream_id: number

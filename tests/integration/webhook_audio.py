@@ -228,8 +228,11 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
         sock.bind(("127.0.0.1", 0))
         addr = "127.0.0.1:%d" % sock.getsockname()[1]
     base = "http://" + addr
+    data_dir = Path(tmp) / "data"
+    data_dir.mkdir(exist_ok=True)
+    (data_dir / "server_settings.json").write_text(json.dumps({"speaker_server_url": base}))
     server = subprocess.Popen([ROOT / "target/debug/xa-server", "--bind", addr, "--skills-dir", "skills"],
-                              cwd=tmp, env=dict(PATH=os.environ["PATH"], NO_PROXY="*", XA_AUDIO_BASE_URL=base, HOME=tmp))
+                              cwd=tmp, env=dict(PATH=os.environ["PATH"], NO_PROXY="*", HOME=tmp))
     try:
         asyncio.run(exercise(base, src))
     finally:

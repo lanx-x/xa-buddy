@@ -170,6 +170,7 @@ async def main():
     server_port = free_port()
     mock_http_port = free_port()
     tmp_data = Path(tempfile.mkdtemp(prefix="xa-phase3-e2e-"))
+    (tmp_data / "server_settings.json").write_text(json.dumps({"speaker_server_url": f"http://127.0.0.1:{server_port}"}))
 
     agent_state = MockAgentState("lx06-phase3")
     mock_http = await run_mock_jellyfin_and_ics(mock_http_port)
@@ -187,7 +188,7 @@ async def main():
             str(tmp_data / "skills"),
         ],
         cwd=str(repo_root),
-        env=dict(os.environ,XA_AUDIO_BASE_URL=f"http://127.0.0.1:{server_port}"),
+        env=dict(os.environ),
         stdout=None,
         stderr=subprocess.STDOUT,
         text=True,

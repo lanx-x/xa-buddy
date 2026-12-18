@@ -24,6 +24,7 @@ import type {
   ServerLogEntry,
   SkillPathsMeta,
   SkillSummary,
+  ServerSettings,
   VoiceEngineSettings,
   VoiceEngineSnapshot,
   XiaomiCloudStatus,
@@ -382,6 +383,7 @@ export default function App() {
     default_tts_voice: '',
     default_tts_speed: 1.0,
   })
+  const [serverSettings, setServerSettings] = useState<ServerSettings>({ speaker_server_url: '' })
   const [voiceGlobalWakeText, setVoiceGlobalWakeText] = useState('贾维斯')
   const [voiceExtraHotwordsText, setVoiceExtraHotwordsText] = useState('')
 
@@ -423,15 +425,17 @@ export default function App() {
   }, [])
 
   const loadSystem = useCallback(async () => {
-    const [dRes, qRes, vRes, hRes] = await Promise.all([
+    const [dRes, qRes, vRes, hRes, sRes] = await Promise.all([
       fetch('/api/v1/system/dnd'),
       fetch('/api/v1/system/queue'),
       fetch('/api/v1/system/voice-engine'),
       fetch('/api/v1/system/http-api'),
+      fetch('/api/v1/system/server'),
     ])
     if (dRes.ok) setDnd(await dRes.json())
     if (qRes.ok) setQueue(await qRes.json())
     if (hRes.ok) setHttpApi(await hRes.json())
+    if (sRes.ok) setServerSettings(await sRes.json())
     if (vRes.ok) {
       const snap: VoiceEngineSnapshot = await vRes.json()
       setVoiceEngineSnap(snap)
@@ -1323,11 +1327,17 @@ export default function App() {
       setVoiceEngineForm(snap.settings)
       setVoiceGlobalWakeText((snap.settings.global_wake_words ?? []).join(', '))
       setVoiceExtraHotwordsText((snap.settings.asr_extra_hotwords ?? []).join(', '))
-      showToast('success', '独立语音引擎 (xa-voice) 配置已保存')
+      showToast('success', '系统配置已保存')
     } else {
       const err = await res.json().catch(() => ({}))
       showToast('error', `保存失败: ${err.error ?? res.status}`)
     }
+  }
+
+  const saveServerSettings = async () => {
+    const res = await fetch('/api/v1/system/server', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(serverSettings) })
+    if (res.ok) { setServerSettings(await res.json()); showToast('success', '服务器设置已保存') }
+    else { const err = await res.json().catch(() => ({})); showToast('error', `保存失败: ${err.error ?? res.status}`) }
   }
 
   const onlineCount = devices.filter((d) => d.online).length
@@ -1518,6 +1528,20 @@ export default function App() {
                 : 'overflow-y-auto'
               }`}
           >
+            {!IS_DEMO_MODE && voiceEngineSnap && !serverSettings.speaker_server_url.trim() && (
+              <div
+                role="status"
+                className="mx-4 mt-3 flex flex-col items-start gap-2 rounded-md border px-3.5 py-2.5 text-xs leading-relaxed sm:flex-row sm:flex-wrap sm:items-center sm:justify-between bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/50 dark:border-amber-800 dark:text-amber-200"
+              >
+                <div className="min-w-0 w-full space-y-0.5 sm:w-auto sm:flex-1 sm:basis-56">
+                  <div className="font-semibold">尚未设置音箱访问服务器地址</div>
+                  <div>请在系统设置中填写音箱可以访问的服务器地址，否则音频中转和音箱助手安装功能无法使用。</div>
+                </div>
+                <button type="button" className="xa-action secondary shrink-0 w-full sm:w-auto" onClick={() => navigate('system')}>
+                  前往系统设置
+                </button>
+              </div>
+            )}
             {!activePanelSkillId && (
               <div className="xa-toolbar">
                 <h2 className="xa-toolbar-title">
@@ -2521,6 +2545,16 @@ export default function App() {
                     </div>
 
                     <UpdateSettings model={updates} go={next => { setSkillView('installed'); navigate(next) }} />
+                    <section className="xa-card border bg-white space-y-3">
+                      <div>
+                        <h3 className="text-base font-semibold text-slate-900">音箱访问服务器地址</h3>
+                        <p className="text-xs text-slate-500 mt-1">用于音频中转和音箱助手安装。请填写音箱可以访问的服务器地址。</p>
+                      </div>
+                      <input type="url" value={serverSettings.speaker_server_url} onChange={e => setServerSettings({ speaker_server_url: e.target.value })} placeholder="http://192.168.1.10:37890" className="w-full" />
+                      <div className="flex justify-end">
+                        <button type="button" className="xa-action primary" onClick={saveServerSettings}>保存地址</button>
+                      </div>
+                    </section>
                     {/* Independent xa-voice Engine Card */}
                     <div className="xa-card border bg-white space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">

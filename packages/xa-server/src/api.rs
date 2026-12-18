@@ -164,6 +164,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/system/voice-engine",
             get(api_get_voice_engine).put(api_put_voice_engine),
         )
+        .route("/api/v1/system/server", get(api_get_server_settings).put(api_put_server_settings))
         .route("/api/v1/voice/inject", post(api_inject_voice))
         .route("/api/v1/events", get(api_sse_events))
         // Remote xa-agent Reverse WebSocket
@@ -535,31 +536,42 @@ struct UpdateAgentRequest {
     server_url: Option<String>,
 }
 
-fn infer_server_base_url(headers: &HeaderMap, explicit: Option<&str>) -> String {
-    if let Some(u) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return u.trim_end_matches('/').to_string();
+fn configured_speaker_server_url(state: &AppState) -> Option<String> {
+    let value = state.store.load_server_settings().ok()?.speaker_server_url;
+    (!value.trim().is_empty()).then(|| value.trim().trim_end_matches('/').to_string())
+}
+
+async fn api_get_server_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) { return resp; }
+    match state.store.load_server_settings() {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("http");
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("127.0.0.1:37890");
-    format!("{proto}://{host}")
+}
+
+async fn api_put_server_settings(State(state): State<AppState>, headers: HeaderMap, Json(mut value): Json<crate::store::ServerSettings>) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) { return resp; }
+    value.speaker_server_url = value.speaker_server_url.trim().trim_end_matches('/').to_string();
+    if !value.speaker_server_url.is_empty() {
+        match reqwest::Url::parse(&value.speaker_server_url) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() && url.path() == "/" && url.query().is_none() && url.fragment().is_none() => {},
+            _ => return json_error(StatusCode::BAD_REQUEST, "音箱访问服务器地址必须是纯 HTTP(S) 根地址"),
+        }
+    }
+    if let Err(err) = state.store.save_server_settings(&value) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()); }
+    if let Err(err) = state.audio_proxy.set_base((!value.speaker_server_url.is_empty()).then(|| value.speaker_server_url.clone())) {
+        return json_error(StatusCode::BAD_REQUEST, err.to_string());
+    }
+    Json(value).into_response()
 }
 
 async fn api_agent_install_script(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(q): Query<AgentInstallQuery>,
 ) -> Response {
-    let base = infer_server_base_url(&headers, q.server_url.as_deref());
+    let base = q.server_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_string).or_else(|| configured_speaker_server_url(&state));
+    let Some(base) = base else { return json_error(StatusCode::BAD_REQUEST, "请先在系统设置中填写“音箱访问服务器地址”"); };
 
     let requires_secret = state
         .config
@@ -610,7 +622,9 @@ async fn api_update_device_agent(
         return resp;
     }
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let base = infer_server_base_url(&headers, req.server_url.as_deref());
+    let base = req.server_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_string).or_else(|| configured_speaker_server_url(&state));
+    let Some(base) = base else { return json_error(StatusCode::BAD_REQUEST, "请先在系统设置中填写“音箱访问服务器地址”"); };
     updates::agent(state, id, base).await
 }
 

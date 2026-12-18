@@ -294,7 +294,10 @@ keywords=["quiz"]
             sock.bind(('127.0.0.1', 0))
             addr = '127.0.0.1:%d' % sock.getsockname()[1]
         base = 'http://' + addr
-        env = dict(NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
+        data_dir = Path(tmp) / 'data'
+        data_dir.mkdir(exist_ok=True)
+        (data_dir / 'server_settings.json').write_text(json.dumps({'speaker_server_url': base}))
+        env = dict(NO_PROXY="*", PATH=os.environ['PATH'], HOME=tmp)
         server = subprocess.Popen([ROOT / 'target/debug/xa-server', '--bind', addr,
                                    '--data-dir', 'data', '--skills-dir', 'skills'], cwd=tmp, env=env)
         try:

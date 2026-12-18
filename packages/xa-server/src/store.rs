@@ -70,6 +70,12 @@ pub struct HttpApiConfig {
     pub default_device_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ServerSettings {
+    pub speaker_server_url: String,
+}
+
 impl Default for HttpApiConfig {
     fn default() -> Self {
         Self {
@@ -352,6 +358,14 @@ impl PersistentStore {
 
     pub fn load_voice_engine(&self) -> Result<VoiceEngineSettings> {
         self.load_json_or_default(&self.root.join("voice_engine.json"))
+    }
+
+    pub fn load_server_settings(&self) -> Result<ServerSettings> {
+        self.load_json_or_default(&self.root.join("server_settings.json"))
+    }
+
+    pub fn save_server_settings(&self, settings: &ServerSettings) -> Result<()> {
+        self.save_json_atomic(&self.root.join("server_settings.json"), settings)
     }
 
     pub fn save_voice_engine(&self, settings: &VoiceEngineSettings) -> Result<()> {

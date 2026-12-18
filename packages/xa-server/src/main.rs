@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
         updates: Arc::new(api::updates::Updates::new(&store, &config.data_dir)),
         audio_proxy: audio_proxy::AudioProxy::new(
             local_addr,
-            std::env::var("XA_AUDIO_BASE_URL").ok(),
+            store.load_server_settings().ok().map(|s| s.speaker_server_url).filter(|v| !v.trim().is_empty()),
         )?,
         config: config.clone(),
         store: Arc::new(store),

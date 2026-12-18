@@ -225,7 +225,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 - `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
 - `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `#[audio("/{id}")]` 注册取流方法，或注入 `AudioStore` 托管临时音频，SDK 负责鉴权。
 
-中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。容器部署可设置 `XA_AUDIO_BASE_URL` 为音箱可访问的服务器地址。
+中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。请在系统设置中填写音箱可访问的服务器地址。
 
 #### 语音规则的远端响应（Webhook）
 

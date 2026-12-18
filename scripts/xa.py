@@ -6,7 +6,6 @@ from __future__ import annotations
 import filecmp
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import signal
@@ -1247,50 +1246,6 @@ def prepare_dev_app() -> bool:
     return True
 
 
-def configure_dev_audio() -> None:
-    if os.environ.get("XA_AUDIO_BASE_URL"):
-        return
-    env_file = ROOT_DIR / ".env"
-    if env_file.is_file():
-        try:
-            if any(
-                line.startswith("XA_AUDIO_BASE_URL=")
-                for line in env_file.read_text(errors="replace").splitlines()
-            ):
-                return
-        except OSError:
-            pass
-
-    ip = ""
-    system = platform.system()
-    if system == "Darwin":
-        result = capture(["route", "-n", "get", "default"])
-        iface = ""
-        for line in result.stdout.splitlines():
-            match = re.search(r"interface:\s*(\S+)", line)
-            if match:
-                iface = match.group(1)
-                break
-        if iface:
-            result = capture(["ipconfig", "getifaddr", iface])
-            ip = result.stdout.strip()
-    elif system == "Linux":
-        result = capture(["ip", "-4", "route", "get", "192.0.2.1"])
-        tokens = result.stdout.split()
-        for index in range(len(tokens) - 1):
-            if tokens[index] == "src":
-                ip = tokens[index + 1]
-                break
-
-    if ip:
-        os.environ["XA_AUDIO_BASE_URL"] = f"http://{ip}:37890"
-    else:
-        print(
-            "Set XA_AUDIO_BASE_URL to a host URL reachable by the speaker.",
-            file=sys.stderr,
-        )
-
-
 def prepare_dev_voice(*, rebuild: bool = False) -> None:
     (VOICE_DIR / "models").mkdir(parents=True, exist_ok=True)
     if rebuild or not docker_image_exists("xa-buddy-voice:dev-runtime"):
@@ -1342,7 +1297,6 @@ def start_dev_container(mode: str | None = None) -> int:
         prepare_dev_voice()
         services.append("xa-voice")
 
-    configure_dev_audio()
     dev_compose(
         "--profile",
         "all",

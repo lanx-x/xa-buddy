@@ -44,7 +44,7 @@
 
 ### 远端响应格式（按 `Content-Type` 自动分发）
 
-Webhook 的音频回复、`play_audio` 和 `play_media` 都由 xa-server 中转。远端 JSON 仅可使用 HTTP(S) 的 `url` 来源，不可指定 `direct:true`、`file` 或 `stream`。跨网段或容器部署时，只需在服务端设置 `XA_AUDIO_BASE_URL` 为音箱能访问的地址。需要鉴权的短音频可在 `play_audio` 中提供 Webhook 专用的 `source.headers`，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。
+Webhook 的音频回复、`play_audio` 和 `play_media` 都由 xa-server 中转。远端 JSON 仅可使用 HTTP(S) 的 `url` 来源，不可指定 `direct:true`、`file` 或 `stream`。请在系统设置中填写音箱能访问的服务器地址。需要鉴权的短音频可在 `play_audio` 中提供 Webhook 专用的 `source.headers`，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。
 
 响应长度已知且不超过 32 MiB 时，技能缓存音频并支持 Range。其他响应按一次性流处理，HEAD 不消耗流，GET 仅可读取一次。持续直播可用 `play_media` 返回直播地址。需要自动切歌或处理恢复回调时，请开发媒体技能。
 
@@ -245,7 +245,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 - `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
 - `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `#[audio("/{id}")]` 注册取流方法，或注入 `AudioStore` 托管临时音频，SDK 负责鉴权。
 
-中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。容器部署可设置 `XA_AUDIO_BASE_URL` 为音箱可访问的服务器地址。
+中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。请在系统设置中填写音箱可访问的服务器地址。
 
 #### 两轮音频问答
 

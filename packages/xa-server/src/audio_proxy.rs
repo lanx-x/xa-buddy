@@ -12,7 +12,7 @@ use reqwest::{Client, Url};
 use std::path::{Component, PathBuf};
 use std::{
     collections::HashMap,
-    net::{SocketAddr, UdpSocket},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -78,7 +78,7 @@ const TTL: Duration = Duration::from_secs(310);
 #[derive(Clone)]
 pub struct AudioProxy {
     client: Client,
-    base: Option<String>,
+    base: Arc<std::sync::RwLock<Option<String>>>,
     routes: Arc<Mutex<HashMap<String, Route>>>,
     permits: Arc<tokio::sync::Semaphore>,
 }
@@ -116,23 +116,13 @@ pub(crate) fn validate(raw: &str) -> Result<Url> {
     );
     Ok(url)
 }
-fn local_base(addr: SocketAddr) -> Option<String> {
-    let ip = if addr.ip().is_unspecified() {
-        let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.connect("192.0.2.1:80").ok()?;
-        sock.local_addr().ok()?.ip()
-    } else {
-        addr.ip()
-    };
-    Some(format!("http://{}", SocketAddr::new(ip, addr.port())))
-}
 impl AudioProxy {
-    pub fn new(addr: SocketAddr, base: Option<String>) -> Result<Self> {
+    pub fn new(_addr: SocketAddr, base: Option<String>) -> Result<Self> {
         if let Some(ref value) = base {
             let url = validate(value)?;
             ensure!(
                 url.query().is_none() && url.fragment().is_none(),
-                "invalid XA_AUDIO_BASE_URL"
+                "invalid speaker server URL"
             );
         }
         Ok(Self {
@@ -142,7 +132,7 @@ impl AudioProxy {
                 .connect_timeout(Duration::from_secs(5))
                 .read_timeout(Duration::from_secs(15))
                 .build()?,
-            base: base.or_else(|| local_base(addr)),
+            base: Arc::new(std::sync::RwLock::new(base)),
             routes: Default::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(64)),
         })
@@ -151,11 +141,11 @@ impl AudioProxy {
         if let Source::Remote(url, true) = &source {
             return Ok((url.to_string(), None));
         }
-        let base = self
-            .base
+        let configured = self.base.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let base = configured
             .as_deref()
             .ok_or_else(|| {
-                anyhow::anyhow!("set XA_AUDIO_BASE_URL to a speaker-accessible server address")
+                anyhow::anyhow!("请先在系统设置中填写“音箱访问服务器地址”")
             })?
             .trim_end_matches('/');
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -171,14 +161,24 @@ impl AudioProxy {
             },
         );
         drop(routes);
-        tracing::info!(event_name = "audio.registered", "已创建音频中转地址");
+        let relay_url = format!("{base}/audio/reply/{token}");
+        tracing::info!(event_name = "audio.registered", relay_url = %relay_url, "已创建音频中转地址");
         Ok((
-            format!("{base}/audio/reply/{token}"),
+            relay_url,
             Some(Lease {
                 proxy: self.clone(),
                 token,
             }),
         ))
+    }
+
+    pub fn set_base(&self, base: Option<String>) -> Result<()> {
+        if let Some(value) = base.as_deref() {
+            let url = validate(value)?;
+            ensure!(url.query().is_none() && url.fragment().is_none(), "invalid audio base URL");
+        }
+        *self.base.write().unwrap_or_else(|e| e.into_inner()) = base;
+        Ok(())
     }
 
     async fn serve(

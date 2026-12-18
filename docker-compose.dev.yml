@@ -19,7 +19,6 @@ services:
       - RUST_LOG=${RUST_LOG:-info,xa_server=debug}
       - XA_WEB_DIR=/app/web
       - XA_DEV_AGENT_DIR=/app/agents
-      - XA_AUDIO_BASE_URL
 
   xa-voice:
     profiles: ["all"]
