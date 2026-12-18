@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.request
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -80,6 +81,15 @@ Commands:
       --platform <plats>    目标平台（默认 linux/amd64,linux/arm64）
       --only <all|server|voice>  仅推送指定镜像（默认 all）
       --no-latest           仅推送 --tag 指定标签，不更新 latest
+
+  release [version] [options]
+      升级版本号、提交、创建 Git 标签并推送至远端
+    Arguments:
+      version                目标版本（x.y.z）或 patch|minor|major（默认 patch）
+    Options:
+      --remote <name>        Git 远端（默认 origin）
+      --no-push              仅本地修改版本、提交并打标签，不推送
+      --dry-run              仅显示将要执行的变更，不修改文件
 
   test [all|web|rust|voice]
       运行单元测试与前端构建校验（默认 all）
@@ -1451,6 +1461,235 @@ def cmd_clean() -> int:
 
 
 # -----------------------------------------------------------------------------
+# Release (bump version, commit, tag, push)
+# -----------------------------------------------------------------------------
+
+
+SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+RELEASE_FILES = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "packages/xa-web/package.json",
+    "packages/xa-web/package-lock.json",
+)
+
+
+def parse_semver(version: str) -> tuple[int, int, int]:
+    match = SEMVER_RE.fullmatch(version)
+    if not match:
+        fail(f"Error: invalid version: {version} (expected X.Y.Z)")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def read_current_version() -> str:
+    text = (ROOT_DIR / "Cargo.toml").read_text(encoding="utf-8")
+    section = re.search(
+        r"^\[workspace\.package\]\s*$(.*?)(?=^\[|\Z)",
+        text,
+        re.M | re.S,
+    )
+    match = (
+        re.search(r'^version\s*=\s*"([^"]+)"', section.group(1), re.M)
+        if section
+        else None
+    )
+    if not match:
+        fail("Error: [workspace.package] version not found in Cargo.toml.")
+    return match.group(1)
+
+
+def next_release_version(current: str, spec: str | None) -> str:
+    major, minor, patch = parse_semver(current)
+    if not spec or spec == "patch":
+        return f"{major}.{minor}.{patch + 1}"
+    if spec == "minor":
+        return f"{major}.{minor + 1}.0"
+    if spec == "major":
+        return f"{major + 1}.0.0"
+    new = parse_semver(spec)
+    if new <= (major, minor, patch):
+        fail(
+            f"Error: new version {spec} must be greater than current version {current}."
+        )
+    return spec
+
+
+def workspace_package_names() -> list[str]:
+    workspace = tomllib.loads((ROOT_DIR / "Cargo.toml").read_text(encoding="utf-8"))
+    names: list[str] = []
+    for member in workspace.get("workspace", {}).get("members", []):
+        manifest = ROOT_DIR / member
+        if manifest.is_dir():
+            manifest = manifest / "Cargo.toml"
+        info = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        name = info.get("package", {}).get("name")
+        if name:
+            names.append(name)
+    return names
+
+
+def bump_cargo_toml(new_version: str) -> None:
+    path = ROOT_DIR / "Cargo.toml"
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_section = False
+    updated = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_section = stripped.startswith("[workspace.package]")
+            continue
+        if in_section and re.match(r'^version\s*=\s*"', line):
+            lines[index] = re.sub(
+                r'("[^"]*")', f'"{new_version}"', line, count=1
+            )
+            updated = True
+            break
+    if not updated:
+        fail("Error: failed to update workspace version in Cargo.toml.")
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def bump_cargo_lock(new_version: str) -> None:
+    path = ROOT_DIR / "Cargo.lock"
+    text = path.read_text(encoding="utf-8")
+    updated = False
+    for name in workspace_package_names():
+        pattern = re.compile(
+            r'(\[\[package\]\]\nname = "'
+            + re.escape(name)
+            + r'"\nversion = ")[^"]+(")'
+        )
+        text, count = pattern.subn(
+            lambda match: match.group(1) + new_version + match.group(2),
+            text,
+        )
+        updated = updated or count > 0
+    if not updated:
+        fail("Error: failed to update workspace packages in Cargo.lock.")
+    path.write_text(text, encoding="utf-8")
+
+
+def bump_package_json(new_version: str) -> None:
+    path = ROOT_DIR / "packages/xa-web/package.json"
+    text, count = re.subn(
+        r'^(  "version"\s*:\s*")[^"]+(")',
+        lambda match: match.group(1) + new_version + match.group(2),
+        path.read_text(encoding="utf-8"),
+        count=1,
+        flags=re.M,
+    )
+    if count != 1:
+        fail("Error: failed to update version in packages/xa-web/package.json.")
+    path.write_text(text, encoding="utf-8")
+
+
+def bump_package_lock(new_version: str) -> None:
+    path = ROOT_DIR / "packages/xa-web/package-lock.json"
+    text = path.read_text(encoding="utf-8")
+    text, top = re.subn(
+        r'^(  "version"\s*:\s*")[^"]+(")',
+        lambda match: match.group(1) + new_version + match.group(2),
+        text,
+        count=1,
+        flags=re.M,
+    )
+    text, root = re.subn(
+        r'("packages"\s*:\s*\{\s*"":\s*\{\s*"name"\s*:\s*"[^"]+",\s*"version"\s*:\s*")[^"]+(")',
+        lambda match: match.group(1) + new_version + match.group(2),
+        text,
+        count=1,
+    )
+    if top != 1 or root != 1:
+        fail(
+            "Error: failed to update version in packages/xa-web/package-lock.json."
+        )
+    path.write_text(text, encoding="utf-8")
+
+
+def cmd_release(args: list[str]) -> int:
+    args = list(args)
+    spec: str | None = None
+    remote = "origin"
+    push = True
+    dry_run = False
+
+    def take_value(option: str) -> str:
+        if not args:
+            fail(f"missing {option} value")
+        return args.pop(0)
+
+    while args:
+        option = args.pop(0)
+        if option == "--remote":
+            remote = take_value(option)
+        elif option == "--no-push":
+            push = False
+        elif option == "--dry-run":
+            dry_run = True
+        elif option in ("-h", "--help"):
+            usage()
+            return 0
+        elif option.startswith("-"):
+            fail(f"Unknown release option: {option}")
+        elif spec is None:
+            spec = option
+        else:
+            fail(f"Unexpected release argument: {option}")
+
+    status = capture(cmd("git", "status", "--porcelain"))
+    if status.returncode != 0:
+        fail("Error: not a git repository.")
+    if status.stdout.strip():
+        fail(
+            "Error: working tree has uncommitted changes; "
+            "commit or stash them before releasing."
+        )
+
+    current = read_current_version()
+    new_version = next_release_version(current, spec)
+    tag = f"v{new_version}"
+
+    if capture(cmd("git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}")).returncode == 0:
+        fail(f"Error: tag {tag} already exists.")
+
+    branch = capture(cmd("git", "symbolic-ref", "--short", "-q", "HEAD")).stdout.strip()
+    if push and not branch:
+        fail("Error: cannot push from a detached HEAD; check out a branch first.")
+
+    if dry_run:
+        print(f"==> Dry run: {current} -> {new_version} (tag {tag})")
+        for rel in RELEASE_FILES:
+            print(f"  update {rel}")
+        print(f"  git add {' '.join(RELEASE_FILES)}")
+        print(f"  git commit -m \"chore: release {tag}\"")
+        print(f"  git tag {tag}")
+        if push:
+            print(f"  git push {remote} {branch}")
+            print(f"  git push {remote} {tag}")
+        else:
+            print("  (push skipped: --no-push)")
+        return 0
+
+    print(f"==> Bumping version {current} -> {new_version}...")
+    bump_cargo_toml(new_version)
+    bump_cargo_lock(new_version)
+    bump_package_json(new_version)
+    bump_package_lock(new_version)
+
+    run(cmd("git", "add", "--", *RELEASE_FILES))
+    run(cmd("git", "commit", "-m", f"chore: release {tag}"))
+    run(cmd("git", "tag", tag))
+
+    if push:
+        run(cmd("git", "push", remote, branch))
+        run(cmd("git", "push", remote, tag))
+        print(f"==> Released {tag} and pushed to {remote} ({branch}).")
+    else:
+        print(f"==> Created tag {tag} locally (not pushed).")
+    return 0
+
+
+# -----------------------------------------------------------------------------
 # Entrypoint
 # -----------------------------------------------------------------------------
 
@@ -1472,6 +1711,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_build(args)
         if subcmd in ("push-docker", "publish"):
             return cmd_push_docker(args)
+        if subcmd == "release":
+            return cmd_release(args)
         if subcmd == "test":
             return cmd_test(args)
         if subcmd == "clean":
