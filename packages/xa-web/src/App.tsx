@@ -296,9 +296,6 @@ export default function App() {
   // Add speaker modal (cloud multi-account + local auto-scan & deploy)
   const [showAddModal, setShowAddModal] = useState(false)
   const [addModalTab, setAddModalTab] = useState<'cloud' | 'local'>('cloud')
-  const [agentServerUrl, setAgentServerUrl] = useState<string>(() => {
-    return localStorage.getItem('xa-agent-server-url') || window.location.origin
-  })
   const [switchingVoiceDeviceId, setSwitchingVoiceDeviceId] = useState<string | null>(null)
   const [switchingModeDeviceId, setSwitchingModeDeviceId] = useState<string | null>(null)
   const [showHiddenDevices, setShowHiddenDevices] = useState(false)
@@ -313,12 +310,6 @@ export default function App() {
   const [volumeBusyId, setVolumeBusyId] = useState<string | null>(null)
   const [playbackBusy, setPlaybackBusy] = useState<Record<string, boolean>>({})
   const devicesRequestRef = useRef(0)
-
-  useEffect(() => {
-    if (agentServerUrl.trim()) {
-      localStorage.setItem('xa-agent-server-url', agentServerUrl.trim())
-    }
-  }, [agentServerUrl])
 
   const [skillView, setSkillView] = useState<'installed' | 'registry'>('installed')
   // Keep the previous collapse preference for locally disabled skills.
@@ -384,6 +375,7 @@ export default function App() {
     default_tts_speed: 1.0,
   })
   const [serverSettings, setServerSettings] = useState<ServerSettings>({ speaker_server_url: '' })
+  const agentServerUrl = serverSettings.speaker_server_url.trim() || window.location.origin
   const [voiceGlobalWakeText, setVoiceGlobalWakeText] = useState('贾维斯')
   const [voiceExtraHotwordsText, setVoiceExtraHotwordsText] = useState('')
 
@@ -2395,11 +2387,6 @@ export default function App() {
                                       }`}
                                   />
                                   <span className="font-semibold">{src.name}</span>
-                                  {src.builtin && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-medium">
-                                      官方
-                                    </span>
-                                  )}
                                   <span className="text-[11px] opacity-75 max-w-[240px] truncate">
                                     {src.ok ? `${src.skills.length} 项` : src.error}
                                   </span>
@@ -2560,7 +2547,7 @@ export default function App() {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <h3 className="text-base font-semibold text-slate-900">
-                            独立语音引擎（xa-voice · 多唤醒词 / 本地 ASR / 音色）
+                            独立语音引擎
                           </h3>
                           <p className="text-xs text-slate-500 mt-0.5">
                             仅适用于音箱助手模式下的独立语音识别方案
@@ -2659,18 +2646,8 @@ export default function App() {
                       {/* Exclusive Wake-Word Mode Switcher: Custom vs Pre-trained */}
                       <div className="space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-semibold text-slate-700">唤醒词模式</label>
+                          <label className="text-xs font-semibold text-slate-700">唤醒词模式(唤醒成功率: 小爱同学&gt;预训练专词&gt;自定义唤醒词)</label>
                           <div className="inline-flex rounded-md bg-slate-100 p-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'custom' })
-                              }
-                              aria-pressed={voiceEngineForm.wake_mode === 'custom'}
-                              className="xa-option"
-                            >
-                              自定义唤醒词
-                            </button>
                             <button
                               type="button"
                               onClick={() =>
@@ -2681,13 +2658,23 @@ export default function App() {
                             >
                               预训练专词
                             </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'custom' })
+                              }
+                              aria-pressed={voiceEngineForm.wake_mode === 'custom'}
+                              className="xa-option"
+                            >
+                              自定义唤醒词
+                            </button>
                           </div>
                         </div>
 
                         {voiceEngineForm.wake_mode === 'custom' ? (
                           <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
                             <label className="block text-xs font-semibold text-slate-600">
-                              全局自定义唤醒词（中/英文逗号分隔，如：豆包同学, 贾维斯）
+                              全局自定义唤醒词
                             </label>
                             <input
                               type="text"
@@ -3298,6 +3285,21 @@ export default function App() {
                 )}
               </div>
             )}
+            {!IS_DEMO_MODE && !activePanelSkillId && (
+              <footer className="mx-4 mt-auto mb-18 md:mb-0 border-t border-slate-200/80 py-3 text-center text-xs text-slate-500">
+                <a
+                  href="https://github.com/lanx-x/xa-buddy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 font-medium hover:text-accent-700 hover:underline underline-offset-2"
+                >
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M12 .5C5.65.5.5 5.74.5 12.22c0 5.19 3.44 9.59 8.2 11.14.6.11.82-.26.82-.58v-2.03c-3.34.75-4.04-1.44-4.04-1.44-.55-1.42-1.33-1.8-1.33-1.8-1.09-.77.08-.76.08-.76 1.2.09 1.83 1.26 1.83 1.26 1.07 1.88 2.8 1.34 3.49 1.02.11-.8.42-1.34.76-1.65-2.67-.31-5.47-1.37-5.47-6.11 0-1.35.48-2.45 1.26-3.31-.13-.31-.55-1.57.12-3.27 0 0 1.03-.33 3.38 1.26a11.7 11.7 0 0 1 6.15 0c2.35-1.59 3.38-1.26 3.38-1.26.67 1.7.25 2.96.12 3.27.78.86 1.26 1.96 1.26 3.31 0 4.75-2.8 5.8-5.48 6.1.43.38.81 1.12.81 2.26v3.35c0 .32.22.69.82.58 4.77-1.55 8.2-5.95 8.2-11.14C23.5 5.74 18.35.5 12 .5Z" />
+                  </svg>
+                  xa-buddy
+                </a>
+              </footer>
+            )}
           </main>
 
           {/* Docked Right-Hand Skill Side Panel (desktop: 40% default + draggable resize; mobile: full-screen) */}
@@ -3402,7 +3404,6 @@ export default function App() {
           const scriptUrl = buildInstallScriptUrl()
           const curlCmd = `curl -fsSL "${scriptUrl}" | sh`
           const wgetCmd = `wget -qO- "${scriptUrl}" | sh`
-          const isLocalhost = /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(agentServerUrl.trim())
           const cloudAccounts = xiaomiCloud?.accounts ?? []
           const closeAddModal = () => {
             stopQrPolling()
@@ -3649,23 +3650,6 @@ export default function App() {
                         </a>
                         。
                       </p>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-semibold text-slate-700">
-                        服务器地址（音箱需要能访问此地址）
-                      </label>
-                      <input
-                        value={agentServerUrl}
-                        onChange={(e) => setAgentServerUrl(e.target.value)}
-                        placeholder="如 http://192.168.1.10:37890 或 https://xa.example.com"
-                        className="w-full font-mono"
-                      />
-                      {isLocalhost && (
-                        <p className="text-[11px] text-amber-600">
-                          当前为 localhost 地址，音箱无法直接访问，请替换为本机局域网 IP 或可访问域名（如 http://192.168.x.x:37890）。
-                        </p>
-                      )}
                     </div>
 
                     <div className="space-y-2">
