@@ -42,7 +42,8 @@ RUN set -eux; \
     else \
       cargo zigbuild --release --locked --target "${RUST_TARGET}" -p xa-server; \
       cp "/src/target/${RUST_TARGET}/release/xa-server" /out/xa-server; \
-    fi
+    fi; \
+    chmod 755 /out/xa-server
 
 FROM --platform=$BUILDPLATFORM ghcr.io/astral-sh/uv:python3.12-alpine AS presets
 ARG TARGETARCH
