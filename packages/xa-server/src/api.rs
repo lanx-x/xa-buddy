@@ -33,6 +33,7 @@ use crate::store::{DndPolicy, HttpApiConfig, PersistentStore};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub agent_dist: Arc<crate::agent_dist::Distribution>,
     pub updates: Arc<updates::Updates>,
     pub audio_proxy: crate::audio_proxy::AudioProxy,
     pub config: Arc<ServerConfig>,
@@ -97,11 +98,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Agent distribution & one-line install script
         .route("/api/v1/agent/install.sh", get(api_agent_install_script))
-        .route("/api/v1/agent/info", get(api_agent_info))
-        .route(
-            "/api/v1/agent/binary",
-            get(api_download_agent_binary).post(api_upload_agent_binary),
-        )
+        .route("/api/v1/agent/binary", get(api_download_agent_binary))
         .route("/api/v1/skills", get(api_list_skills))
         .route("/api/v1/skills/meta", get(api_skills_meta))
         .route("/api/v1/skills/deploy/info", get(api_skills_deploy_info))
@@ -486,10 +483,7 @@ struct AgentInstallQuery {
 
 #[derive(Debug, Deserialize, Default)]
 struct AgentBinaryQuery {
-    #[serde(default)]
-    arch: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
+    arch: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -539,67 +533,27 @@ async fn api_agent_install_script(
     resp
 }
 
-async fn api_agent_info(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<AgentBinaryQuery>,
-) -> Response {
-    if let Err(resp) = check_admin_auth(&state.config, &headers) {
-        return resp;
-    }
-    let info = crate::agent_dist::inspect_hosted_agent(&state.config.data_dir, q.arch.as_deref());
-    Json(info).into_response()
-}
-
 async fn api_download_agent_binary(
     State(state): State<AppState>,
     Query(q): Query<AgentBinaryQuery>,
 ) -> Response {
-    let Some((path, _arch, _source)) =
-        crate::agent_dist::resolve_agent_binary(&state.config.data_dir, q.arch.as_deref())
-    else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "服务端尚未托管 xa-agent 二进制文件，请先交叉编译或通过控制台上传 xa-agent",
-        );
+    let Some(arch) = crate::agent_dist::Arch::parse(&q.arch) else {
+        return json_error(StatusCode::BAD_REQUEST, "不支持的音箱架构");
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let mut resp = Response::new(axum::body::Body::from(bytes));
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            resp.headers_mut().insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"xa-agent\""),
-            );
-            resp
+    match state.agent_dist.get(arch).await {
+        Ok(binary) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=xa-agent"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            binary.bytes,
+        )
+            .into_response(),
+        Err(err) => {
+            warn!(event_name="agent.download",arch=arch.name(),error=%err,"获取音箱助手失败");
+            json_error(StatusCode::BAD_GATEWAY, format!("获取音箱助手失败：{err}"))
         }
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to read hosted xa-agent binary: {err}"),
-        ),
-    }
-}
-
-async fn api_upload_agent_binary(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<AgentBinaryQuery>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = check_admin_auth(&state.config, &headers) {
-        return resp;
-    }
-    match crate::agent_dist::save_uploaded_binary(
-        &state.config.data_dir,
-        q.arch.as_deref(),
-        q.version.as_deref(),
-        &body,
-    ) {
-        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
 

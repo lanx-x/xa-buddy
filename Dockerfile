@@ -13,25 +13,9 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:latest AS zigbuild-base
 RUN rustup target add \
       x86_64-unknown-linux-musl \
-      aarch64-unknown-linux-musl \
-      armv7-unknown-linux-musleabihf
+      aarch64-unknown-linux-musl
 
-# Stage 3: Cross-compile static xa-agent binaries once (aarch64 + armv7, with embedded hooks)
-FROM zigbuild-base AS agent-builder
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY packages/xa-log packages/xa-log
-COPY packages/xa-skill-protocol packages/xa-skill-protocol
-COPY packages/xa-speaker-types packages/xa-speaker-types
-COPY packages/xa-agent-protocol packages/xa-agent-protocol
-COPY packages/xa-backend packages/xa-backend
-COPY packages/xa-agent packages/xa-agent
-COPY packages/xa-server packages/xa-server
-RUN cargo zigbuild --release --locked -p xa-agent \
-      --target aarch64-unknown-linux-musl \
-      --target armv7-unknown-linux-musleabihf
-
-# Stage 4: Cross-compile xa-server natively for TARGETARCH (musl static)
+# Stage 3: Cross-compile xa-server for TARGETARCH (musl static)
 FROM zigbuild-base AS rust-builder
 ARG TARGETARCH
 WORKDIR /src
@@ -61,7 +45,7 @@ COPY deploy/presets.toml deploy/
 COPY scripts/presets.py scripts/
 RUN python3 scripts/presets.py --arch "$TARGETARCH" --output /out/skills
 
-# Stage 5: Select the runtime independently of the shared build stages.
+# Stage 4: Select the runtime independently of the shared build stages.
 FROM alpine:3.22 AS runtime-basic
 
 FROM ghcr.io/astral-sh/uv:python3.12-alpine AS runtime-python
@@ -87,8 +71,3 @@ FROM runtime-base AS runtime
 
 COPY --from=rust-builder /out/ /app/
 COPY --from=presets /out/skills/ /app/skills/
-
-# Bundle pre-compiled xa-agent binaries hosted by xa-server (/api/v1/agent/binary)
-COPY --from=agent-builder /src/target/aarch64-unknown-linux-musl/release/xa-agent /app/xa-agent-aarch64
-COPY --from=agent-builder /src/target/armv7-unknown-linux-musleabihf/release/xa-agent /app/xa-agent-armv7
-RUN ln -s /app/xa-agent-aarch64 /app/xa-agent

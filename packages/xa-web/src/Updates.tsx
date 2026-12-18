@@ -8,10 +8,11 @@ type Overview = {
   last_checked?: string
   error?: string
   current: string
+  native_asset: string | null
   latest?: { version: string; published_at: string; release_url: string; summary: string[] }
   server_update: boolean
   skills: RemoteCatalogSkill[]
-  agents: { id: string; current: string; version: string }[]
+  agents: { id: string; current: string; version: string; arch: string }[]
   jobs: Job[]
 }
 type Prompt = 'server' | 'all' | RemoteCatalogSkill | { agent: string; name: string; version: string }
@@ -124,12 +125,16 @@ export function UpdateDialog({ model, voice, host, copy, serverUrl, toast }: {
         <p>v{data.current} → v{latest.version} · {new Date(latest.published_at).toLocaleDateString()}</p>
         <ul className="list-disc ml-5 break-words">{latest.summary.map((s,i) => <li key={i}>{s}</li>)}</ul>
         <a className="underline" href={latest.release_url} target="_blank" rel="noopener noreferrer">查看发布说明 ↗</a>
-        <p>在部署目录执行以下命令。保留原有 XA_RT 设置。若固定了版本，请先将 .env 中的 XA_VERSION 改为 {latest.version}。</p>
+        {data.native_asset ? <>
+          <p>从发布附件下载 <code className="break-all">{data.native_asset}</code>，按 checksums.txt 核对文件。停止服务，替换程序并恢复执行权限，再用原配置和数据目录启动。</p>
+        </> : <>
+        <p>在部署目录执行以下命令。保留原有 XA_RUNTIME 设置。若固定了版本，请先将 .env 中的 XA_VERSION 改为 {latest.version}。</p>
         <label className="inline-flex items-center gap-2"><input type="checkbox" checked={all} onChange={e => setAll(e.target.checked)} />同时更新独立语音引擎</label>
         <pre className="whitespace-pre-wrap break-all p-3 bg-slate-100 dark:bg-slate-800 rounded">{command}</pre>
         <button className="xa-action" onClick={() => copy(command, '更新命令')}>复制更新命令</button>
+        </>}
       </> : <>
-        {agent ? <p>{agent.name} 将重启助手并重新连接，目标版本 v{agent.version.split('+')[0]}。期间语音服务会短暂中断。</p> : <>
+        {agent ? <p>「{agent.name}」的助手将更新至 v{agent.version.split('+')[0]}。服务端会优先使用已校验的缓存，缺少安装包时从 GitHub 下载。助手重启时语音服务会短暂中断，重新连接后确认版本。</p> : <>
           {items.map(s => <p key={s.id}>{s.name} · v{s.installed_version} → v{s.version}{s.size ? ' · ' + (s.size / 1048576).toFixed(1) + ' MB' : ''}</p>)}
           <p>启用中的技能将依次重启，停用的技能保持停用。配置和数据会保留。启动失败时恢复原程序，数据不会回退。</p>
         </>}

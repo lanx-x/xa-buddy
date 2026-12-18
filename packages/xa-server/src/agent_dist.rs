@@ -1,154 +1,190 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use tokio::fs;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
-const MAX_AGENT_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostedAgentInfo {
-    pub available: bool,
-    pub arch: String,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Arch {
+    Aarch64,
+    Armv7,
+    X86_64,
+}
+
+impl Arch {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "aarch64" | "arm64" => Some(Self::Aarch64),
+            "armv7" | "armv7l" | "arm" | "armhf" => Some(Self::Armv7),
+            "x86_64" | "amd64" => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64",
+            Self::Armv7 => "armv7",
+            Self::X86_64 => "x86_64",
+        }
+    }
+
+    fn filename(self) -> String {
+        format!("xa-agent-linux-{}", self.name())
+    }
+}
+
+pub struct Distribution {
+    root: PathBuf,
+    dev_dir: Option<PathBuf>,
+    base: String,
+    client: reqwest::Client,
+    locks: [Mutex<()>; 3],
+}
+
+pub struct Binary {
+    pub bytes: Vec<u8>,
     pub version: String,
-    pub sha256: Option<String>,
-    pub size_bytes: Option<u64>,
-    pub source: Option<String>,
+    pub sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct StoredAgentMeta {
-    version: Option<String>,
-    arch: Option<String>,
-    sha256: Option<String>,
-}
-
-pub fn normalize_arch(raw: Option<&str>) -> String {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("aarch64") | Some("arm64") => "aarch64".to_string(),
-        Some("armv7") | Some("armv7l") | Some("arm") | Some("armhf") => "armv7".to_string(),
-        Some("x86_64") | Some("amd64") => "x86_64".to_string(),
-        _ => "aarch64".to_string(),
-    }
-}
-
-pub fn resolve_agent_binary(
-    data_dir: &Path,
-    requested_arch: Option<&str>,
-) -> Option<(PathBuf, String, String)> {
-    let arch = normalize_arch(requested_arch);
-    let agent_dir = data_dir.join("agent");
-
-    let mut candidates: Vec<(PathBuf, String, String)> = Vec::new();
-    if requested_arch.is_some() {
-        candidates.push((
-            agent_dir.join(format!("xa-agent-{arch}")),
-            arch.clone(),
-            "uploaded".to_string(),
-        ));
-    }
-    if requested_arch.is_none() || load_meta(data_dir).arch.as_deref() == Some(arch.as_str()) {
-        candidates.push((
-            agent_dir.join("xa-agent"),
-            arch.clone(),
-            "uploaded".to_string(),
-        ));
-    }
-    // Check cargo cross-compile output directories (LX06 primary aarch64 + armv7 fallback)
-    let target_order: &[(&str, &str)] = match arch.as_str() {
-        "armv7" => &[
-            ("armv7-unknown-linux-musleabihf", "armv7"),
-            ("aarch64-unknown-linux-musl", "aarch64"),
-        ],
-        "x86_64" => &[
-            ("x86_64-unknown-linux-musl", "x86_64"),
-            ("aarch64-unknown-linux-musl", "aarch64"),
-        ],
-        _ => &[
-            ("aarch64-unknown-linux-musl", "aarch64"),
-            ("armv7-unknown-linux-musleabihf", "armv7"),
-        ],
-    };
-
-    for (triple, a) in target_order {
-        candidates.push((
-            PathBuf::from(format!("target/{triple}/release/xa-agent")),
-            (*a).to_string(),
-            format!("target/{triple}/release"),
-        ));
+impl Distribution {
+    pub fn new(data_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            root: data_dir.join("agent").join(VERSION),
+            dev_dir: std::env::var_os("XA_DEV_AGENT_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            base: format!("https://github.com/lanx-x/xa-buddy/releases/download/v{VERSION}"),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(90))
+                .build()?,
+            locks: Default::default(),
+        })
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push((
-                dir.join(format!("xa-agent-{arch}")),
-                arch.clone(),
-                "bin".to_string(),
-            ));
-            if requested_arch.is_none() || arch == "aarch64" {
-                candidates.push((dir.join("xa-agent"), arch.clone(), "bin".to_string()));
+    async fn fetch(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
+        let response = self
+            .client
+            .get(format!("{}/{name}", self.base))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            bail!(
+                "下载 {name} 失败（HTTP {}），请检查服务端网络和 v{VERSION} 发布附件",
+                response.status().as_u16()
+            )
+        }
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            bail!("{name} 超出大小限制")
+        }
+        let mut bytes = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit - bytes.len() {
+                bail!("{name} 超出大小限制")
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    // Each request verifies the exact bytes returned, including offline cache hits.
+    pub async fn get(&self, arch: Arch) -> Result<Binary> {
+        let _guard = self.locks[arch as usize].lock().await;
+        let name = arch.filename();
+        if let Some(dev) = &self.dev_dir {
+            let local = dev.join(&name);
+            if local.try_exists()? {
+                return verify(fs::read(local).await?, arch, None)
+                    .context("本地开发助手无效，请重新执行 make dev-agent");
             }
         }
-    }
-
-    for (path, resolved_arch, source) in candidates {
-        if (requested_arch.is_none() || resolved_arch == arch) && path.is_file() {
-            return Some((path, resolved_arch, source));
+        let path = self.root.join(&name);
+        let digest = self.root.join(format!("{name}.sha256"));
+        if let (Ok(bytes), Ok(hash)) = (fs::read(&path).await, fs::read_to_string(&digest).await) {
+            match verify(bytes, arch, Some(hash.trim())) {
+                Ok(binary) => return Ok(binary),
+                Err(e) => {
+                    tracing::warn!(event_name="agent.cache",%name,error=%e,"缓存校验失败，重新下载助手")
+                }
+            }
         }
+
+        tracing::info!(event_name="agent.download",%name,version=VERSION,"正在下载音箱助手");
+        let manifest = self.fetch("checksums.txt", 64 * 1024).await?;
+        let expected = checksum(std::str::from_utf8(&manifest)?, &name)?;
+        let binary = verify(self.fetch(&name, MAX_BYTES).await?, arch, Some(expected))?;
+        fs::create_dir_all(&self.root).await?;
+        atomic_write(&path, &binary.bytes).await?;
+        atomic_write(&digest, binary.sha256.as_bytes()).await?;
+        Ok(binary)
     }
-    None
 }
 
-pub fn inspect_hosted_agent(data_dir: &Path, requested_arch: Option<&str>) -> HostedAgentInfo {
-    let meta = load_meta(data_dir);
-    let Some((path, arch, source)) = resolve_agent_binary(data_dir, requested_arch) else {
-        return HostedAgentInfo {
-            available: false,
-            arch: normalize_arch(requested_arch),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            sha256: None,
-            size_bytes: None,
-            source: None,
-        };
-    };
+fn checksum<'a>(text: &'a str, name: &str) -> Result<&'a str> {
+    let mut matches = text
+        .lines()
+        .filter_map(|line| line.split_once("  "))
+        .filter(|(_, file)| *file == name);
+    let (hash, _) = matches.next().context("发布清单缺少对应架构的助手")?;
+    if matches.next().is_some() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("助手校验清单无效")
+    }
+    Ok(hash)
+}
 
-    let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
-    let binary_bytes = std::fs::read(&path).ok();
-    let sha256 = binary_bytes
-        .as_deref()
-        .map(xa_agent_protocol::sha256_hex)
-        .or(meta.sha256);
-    let embedded_ver = binary_bytes
-        .as_deref()
-        .and_then(extract_embedded_agent_version);
-    let version = if let Some(ver) = embedded_ver {
-        ver
-    } else if source == "uploaded" {
-        meta.version
-            .or_else(|| {
-                sha256
-                    .as_deref()
-                    .map(|h| format!("{}+{}", env!("CARGO_PKG_VERSION"), &h[..8.min(h.len())]))
-            })
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
-    } else if let Some(h) = sha256.as_deref() {
-        format!("{}+{}", env!("CARGO_PKG_VERSION"), &h[..8.min(h.len())])
-    } else {
-        env!("CARGO_PKG_VERSION").to_string()
-    };
+async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_file_name(format!(".tmp-{}", Uuid::new_v4()));
+    let result = async {
+        fs::write(&tmp, bytes).await?;
+        fs::rename(&tmp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp).await;
+    }
+    result.context("保存音箱助手缓存失败")
+}
 
-    HostedAgentInfo {
-        available: true,
-        arch: if source == "uploaded" {
-            meta.arch.unwrap_or(arch)
-        } else {
-            arch
-        },
+fn verify(bytes: Vec<u8>, arch: Arch, expected: Option<&str>) -> Result<Binary> {
+    if bytes.len() > MAX_BYTES
+        || bytes.len() < 20
+        || !bytes.starts_with(b"\x7fELF")
+        || bytes[5] != 1
+    {
+        bail!("无效的 Linux 助手程序")
+    }
+    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let actual = match (bytes[4], machine) {
+        (2, 183) => Arch::Aarch64,
+        (1, 40) => Arch::Armv7,
+        (2, 62) => Arch::X86_64,
+        _ => bail!("不支持的助手架构"),
+    };
+    if actual != arch {
+        bail!("助手架构与音箱不匹配")
+    }
+    let sha256 = xa_agent_protocol::sha256_hex(&bytes);
+    if expected.is_some_and(|hash| !sha256.eq_ignore_ascii_case(hash)) {
+        bail!("音箱助手 SHA-256 校验失败")
+    }
+    let version = extract_embedded_agent_version(&bytes).context("缺少助手版本标识")?;
+    if version.split('+').next() != Some(VERSION) {
+        bail!("助手版本 {version} 与服务端 {VERSION} 不匹配")
+    }
+    Ok(Binary {
+        bytes,
         version,
         sha256,
-        size_bytes,
-        source: Some(source),
-    }
+    })
 }
 
 fn extract_embedded_agent_version(bytes: &[u8]) -> Option<String> {
@@ -164,104 +200,6 @@ fn extract_embedded_agent_version(bytes: &[u8]) -> Option<String> {
             semver::Version::parse(version).ok()?;
             Some(version.into())
         })
-}
-
-pub fn update_artifact(bytes: &[u8], arch: &str) -> Option<(String, String)> {
-    if !bytes.starts_with(b"\x7fELF") || bytes.len() < 20 || bytes[5] != 1 {
-        return None;
-    }
-    let actual = match u16::from_le_bytes([bytes[18], bytes[19]]) {
-        183 => "aarch64",
-        40 => "armv7",
-        62 => "x86_64",
-        _ => return None,
-    };
-    if actual != arch {
-        return None;
-    }
-    Some((
-        extract_embedded_agent_version(bytes)?,
-        xa_agent_protocol::sha256_hex(bytes),
-    ))
-}
-
-#[test]
-fn require_matching_elf_and_exact_version() {
-    let mut b = vec![0; 20];
-    b[..4].copy_from_slice(b"\x7fELF");
-    b[5] = 1;
-    b[18] = 183;
-    assert!(update_artifact(&b, "aarch64").is_none());
-    b.extend_from_slice(b"XA_AGENT_VER=bad\0XA_AGENT_VER=1.0.3+build\0");
-    assert!(update_artifact(&b, "armv7").is_none());
-    assert_eq!(update_artifact(&b, "aarch64").unwrap().0, "1.0.3+build");
-}
-
-pub fn save_uploaded_binary(
-    data_dir: &Path,
-    arch: Option<&str>,
-    version: Option<&str>,
-    bytes: &[u8],
-) -> Result<HostedAgentInfo> {
-    if bytes.len() < 4096 {
-        bail!(
-            "上传的文件过小（{} 字节），不是有效的 xa-agent 可执行文件",
-            bytes.len()
-        );
-    }
-    if bytes.len() > MAX_AGENT_BINARY_BYTES {
-        bail!("文件超过 64 MiB 大小限制");
-    }
-
-    let agent_dir = data_dir.join("agent");
-    std::fs::create_dir_all(&agent_dir)
-        .with_context(|| format!("failed to create {}", agent_dir.display()))?;
-
-    let norm_arch = normalize_arch(arch);
-    let sha256 = xa_agent_protocol::sha256_hex(bytes);
-    let ver = version
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-
-    let dst = agent_dir.join("xa-agent");
-    let tmp = agent_dir.join(format!("xa-agent.{}.tmp", Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &dst)?;
-
-    // Also store arch-specific copy when arch is specified
-    if arch.is_some() {
-        let arch_dst = agent_dir.join(format!("xa-agent-{norm_arch}"));
-        let arch_tmp = agent_dir.join(format!("xa-agent-{norm_arch}.{}.tmp", Uuid::new_v4()));
-        std::fs::write(&arch_tmp, bytes)?;
-        std::fs::rename(&arch_tmp, &arch_dst)?;
-    }
-
-    let meta = StoredAgentMeta {
-        version: Some(ver.clone()),
-        arch: Some(norm_arch.clone()),
-        sha256: Some(sha256.clone()),
-    };
-    let meta_json = serde_json::to_string_pretty(&meta)?;
-    std::fs::write(agent_dir.join("meta.json"), meta_json)?;
-
-    Ok(HostedAgentInfo {
-        available: true,
-        arch: norm_arch,
-        version: ver,
-        sha256: Some(sha256),
-        size_bytes: Some(bytes.len() as u64),
-        source: Some("uploaded".to_string()),
-    })
-}
-
-fn load_meta(data_dir: &Path) -> StoredAgentMeta {
-    let path = data_dir.join("agent").join("meta.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
 }
 
 fn escape_sh_single(s: &str) -> String {
@@ -333,12 +271,12 @@ XA_AGENT_SECRET=${{XA_AGENT_SECRET:-}}
 {prompt}
 
 echo "==> [xa-agent] Detecting environment..."
-RAW_ARCH="$(uname -m 2>/dev/null || echo aarch64)"
+RAW_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 case "$RAW_ARCH" in
   aarch64|arm64) ARCH="aarch64" ;;
-  armv7*|arm*)   ARCH="armv7" ;;
+  armv7*|armv8l|armhf)   ARCH="armv7" ;;
   x86_64|amd64)  ARCH="x86_64" ;;
-  *)             ARCH="aarch64" ;;
+  *) echo "Unsupported speaker architecture: $RAW_ARCH" >&2; exit 1 ;;
 esac
 
 if [ -d /data ] && [ -w /data ]; then
@@ -349,7 +287,8 @@ fi
 mkdir -p "$INSTALL_DIR"
 
 BIN_PATH="$INSTALL_DIR/xa-agent"
-TMP_PATH="/tmp/xa-agent.new.$$"
+TMP_PATH="$INSTALL_DIR/.xa-agent.new.$$"
+trap 'rm -f "$TMP_PATH"' EXIT
 CFG_PATH="$INSTALL_DIR/agent.toml"
 LOG_PATH="/tmp/xa-agent.log"
 DOWNLOAD_URL="$SERVER_URL/api/v1/agent/binary?arch=$ARCH"
@@ -376,10 +315,7 @@ echo "==> [xa-agent] Stopping any existing xa-agent process..."
 killall xa-agent 2>/dev/null || true
 sleep 1
 
-rm -f "$BIN_PATH"
-cp "$TMP_PATH" "$BIN_PATH"
-chmod 755 "$BIN_PATH"
-rm -f "$TMP_PATH"
+mv -f "$TMP_PATH" "$BIN_PATH"
 
 umask 077
 touch "$CFG_PATH"
@@ -486,5 +422,95 @@ mod install_tests {
                 .unwrap()
                 .success());
         }
+    }
+}
+
+#[cfg(test)]
+mod distribution_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn fixture(version: &str) -> Vec<u8> {
+        let mut buf = vec![0; 64];
+        buf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        buf[18] = 183;
+        buf.extend_from_slice(format!("XA_AGENT_VER={version}+test\0").as_bytes());
+        buf
+    }
+
+    #[test]
+    fn reject_bad_arch_version_and_digest() {
+        assert_eq!(Arch::parse("arm"), Some(Arch::Armv7));
+        assert_eq!(Arch::parse("../arm64"), None);
+        assert_eq!(Arch::parse(""), None);
+        assert!(verify(fixture(VERSION), Arch::Armv7, None).is_err());
+        assert!(verify(fixture("999.0.0"), Arch::Aarch64, None).is_err());
+        assert!(verify(fixture(VERSION), Arch::Aarch64, Some(&"0".repeat(64))).is_err());
+        let line = format!("{}  xa-agent-linux-aarch64\n", "a".repeat(64));
+        assert!(checksum(&line, "xa-agent-linux-armv7").is_err());
+        assert!(checksum(&line.repeat(2), "xa-agent-linux-aarch64").is_err());
+        assert!(checksum("bad  file", "file").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_once_repair_corruption_and_serve_offline() -> Result<()> {
+        use axum::{routing::get, Router};
+        let dir = std::env::temp_dir().join(format!("xa-dist-{}", Uuid::new_v4()));
+        let mut dist = Distribution::new(&dir)?;
+        dist.dev_dir = None;
+        dist.client = reqwest::Client::builder().no_proxy().build()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        dist.base = format!("http://{}", listener.local_addr()?);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let hash = xa_agent_protocol::sha256_hex(&fixture(VERSION));
+        let app = Router::new()
+            .route(
+                "/checksums.txt",
+                get(move || async move {
+                    format!(
+                        "{hash}  xa-agent-linux-aarch64\n{}  xa-agent-linux-armv7\n",
+                        "0".repeat(64)
+                    )
+                }),
+            )
+            .route(
+                "/xa-agent-linux-aarch64",
+                get(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    fixture(VERSION)
+                }),
+            )
+            .route(
+                "/xa-agent-linux-armv7",
+                get(|| async {
+                    let mut file = fixture(VERSION);
+                    file[4] = 1;
+                    file[18] = 40;
+                    file
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let arch = Arch::Aarch64;
+        let (first, second) = tokio::join!(dist.get(arch), dist.get(arch));
+        assert_eq!(first?.bytes, second?.bytes);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(dist.get(Arch::Armv7).await.is_err());
+        assert!(!dist.root.join(Arch::Armv7.filename()).exists());
+        fs::write(dist.root.join(arch.filename()), b"broken").await?;
+        assert_eq!(dist.get(arch).await?.bytes, fixture(VERSION));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = server.await;
+        let mut offline = Distribution::new(&dir)?;
+        offline.dev_dir = None;
+        offline.base = dist.base;
+        offline.client = dist.client;
+        assert_eq!(offline.get(arch).await?.version, format!("{VERSION}+test"));
+        fs::remove_dir_all(dir).await?;
+        Ok(())
     }
 }

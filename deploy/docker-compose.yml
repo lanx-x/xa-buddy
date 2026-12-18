@@ -4,15 +4,15 @@
 #   wget https://raw.githubusercontent.com/lanx-x/xa-buddy/main/deploy/docker-compose.yml
 #   docker compose up -d
 #
-# In .env, set XA_RT=py for Python skills.
-# Leave XA_RT unset or empty for the base image (native skills only). XA_VERSION applies to both.
+# In .env, set XA_RUNTIME=python for Python skills.
+# Leave XA_RUNTIME unset or empty for the base image (native skills only). XA_VERSION applies to both.
 #
 # Upgrade:
 #   docker compose pull && docker compose up -d
 
 services:
   xa-server:
-    image: ghcr.io/lanx-x/xa-buddy${XA_RT:+-${XA_RT}}:${XA_VERSION:-latest}
+    image: ghcr.io/lanx-x/xa-buddy${XA_RUNTIME:+-${XA_RUNTIME}}:${XA_VERSION:-latest}
     container_name: xa-server
     restart: unless-stopped
     ports:

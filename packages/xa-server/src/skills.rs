@@ -2300,7 +2300,7 @@ fn missing_runtime(
         return None;
     }
     let hint = if docker {
-        "请在部署目录的 .env 中设置 XA_RT=py，然后运行 docker compose pull && docker compose up -d。"
+        "请在部署目录的 .env 中设置 XA_RUNTIME=python，然后运行 docker compose pull && docker compose up -d。"
     } else {
         "请按技能开发指南配置完整的 Python 运行环境，然后重启服务。"
     };
@@ -2820,9 +2820,9 @@ mod tests {
         assert!(runtime_error(None).is_none());
         assert!(missing_runtime("python", |_| true, true).is_none());
         let base = missing_runtime("python", |_| false, true).unwrap();
-        assert!(base.contains("XA_RT=py") && base.contains("docker compose up -d"));
+        assert!(base.contains("XA_RUNTIME=python") && base.contains("docker compose up -d"));
         let native = missing_runtime("python", |name| name == "python3", false).unwrap();
-        assert!(native.contains("Python") && !native.contains("uv") && !native.contains("XA_RT"));
+        assert!(native.contains("Python") && !native.contains("uv") && !native.contains("XA_RUNTIME"));
         assert!(!base.contains("uv"));
         assert!(missing_runtime("python", |name| name == "uv", false).is_some());
         assert!(missing_runtime("unknown", |_| true, false).is_some());

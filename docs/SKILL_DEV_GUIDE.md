@@ -1,6 +1,6 @@
 # xa-buddy 自定义技能开发指南
 
-基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 镜像内置的 Python 3 编写脚本技能。
+基于微内核 HTTP 回调协议，支持使用 Rust / Go 编译为独立单文件二进制，或直接使用 `xa-buddy-python` 镜像内置的 Python 3 编写脚本技能。
 
 ## 使用语音规则
 
@@ -125,7 +125,7 @@ gua-skill/
     └── index.html
 ```
 
-> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RT=py`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。仓库安装不会覆盖现有技能。
+> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RUNTIME=python`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。仓库安装不会覆盖现有技能。
 
 ## 2. `skill.toml` 规范
 
@@ -372,7 +372,7 @@ XA_SKILL_GRANTS='{"my-player":["proactive","media_control","play_media"]}'
 
 ## 6. 最小可运行示例（Rust / Go / Python）
 
-任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用 `xa-buddy-py` 内置的 **Python 3** 编写跨平台脚本技能。
+任何支持 HTTP 的语言均可开发自定义技能：既可用 Rust / Go 编译为独立原生二进制，也可直接使用 `xa-buddy-python` 内置的 **Python 3** 编写跨平台脚本技能。
 
 ### 6.1 Rust 示例
 
@@ -471,7 +471,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.g
 
 ### 6.3 Python 3 示例
 
-在部署目录的 `.env` 中设置 `XA_RT=py`，执行 `docker compose pull && docker compose up -d`。该镜像包含完整的 Python 3.12 运行环境。原生部署请将 `python3` 和 `uv` 加入服务端的 `PATH`。
+在部署目录的 `.env` 中设置 `XA_RUNTIME=python`，执行 `docker compose pull && docker compose up -d`。该镜像包含完整的 Python 3.12 运行环境。原生部署请将 `python3` 和 `uv` 加入服务端的 `PATH`。
 
 Python 技能统一在 `skill.toml` 顶层声明 `runtime = "python"`。发布到技能仓库时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
 
@@ -569,10 +569,10 @@ docker run -d --name xa-server \
   -p 37890:37890 \
   -v ./data:/app/data \
   -v ./my-skills:/app/data/custom-skills \
-  ghcr.io/lanx-x/xa-buddy-py:latest
+  ghcr.io/lanx-x/xa-buddy-python:latest
 ```
 
-> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-py` 内置 Python 运行环境。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
+> **注意（Alpine 运行环境说明）**：两版 Docker 镜像都基于 Alpine Linux，不含 `glibc`。仅 `xa-buddy-python` 内置 Python 运行环境。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust 使用 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`，Go 使用 `CGO_ENABLED=0 GOOS=linux`）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。
 
 ### 方式 C：打包 `.zip` 上传热安装
 

@@ -1,10 +1,10 @@
 use super::*;
+use crate::agent_dist::Arch;
 use crate::skills::{runtime_error, RemoteCatalogSkill, RemoteSourceCatalog};
 use crate::store::OFFICIAL_REGISTRY_ID;
 use anyhow::{bail, Context, Result};
 use semver::Version;
 use serde::Serialize;
-use std::collections::HashMap;
 use tokio::sync::{Mutex, RwLock};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -40,11 +40,7 @@ impl Default for Settings {
     }
 }
 
-type BinaryKey = (std::path::PathBuf, std::time::SystemTime, u64);
-type Artifact = (String, String);
-
 pub struct Updates {
-    artifacts: std::sync::Mutex<HashMap<String, (BinaryKey, Option<Artifact>)>>,
     cache: RwLock<Cache>,
     settings: RwLock<Settings>,
     checking: Mutex<()>,
@@ -53,7 +49,6 @@ pub struct Updates {
 impl Updates {
     pub fn new(store: &PersistentStore, dir: &std::path::Path) -> Self {
         Self {
-            artifacts: Default::default(),
             cache: RwLock::new(
                 store
                     .load_json_or_default(&dir.join("updates_cache.json"))
@@ -239,23 +234,7 @@ struct Agent {
     current: String,
     version: String,
     arch: String,
-    sha256: String,
 }
-fn artifact(state: &AppState, arch: &str) -> Option<Artifact> {
-    let (path, _, _) = crate::agent_dist::resolve_agent_binary(&state.config.data_dir, Some(arch))?;
-    let meta = path.metadata().ok()?;
-    let key = (path, meta.modified().ok()?, meta.len());
-    let mut artifacts = state.updates.artifacts.lock().ok()?;
-    if let Some((old, value)) = artifacts.get(arch) {
-        if *old == key {
-            return value.clone();
-        }
-    }
-    let result = crate::agent_dist::update_artifact(&std::fs::read(&key.0).ok()?, arch);
-    artifacts.insert(arch.into(), (key, result.clone()));
-    result
-}
-
 fn agents(state: &AppState) -> Vec<Agent> {
     state
         .devices
@@ -267,25 +246,15 @@ fn agents(state: &AppState) -> Vec<Agent> {
             }
             let backend = state.devices.get_agent(&d.device_id)?;
             let info = backend.device_info()?;
-            if !backend.is_online()
-                || !matches!(
-                    info.agent_arch.as_str(),
-                    "aarch64" | "arm" | "armv7" | "x86_64"
-                )
-            {
-                return None;
-            }
-            let arch = crate::agent_dist::normalize_arch(Some(&info.agent_arch));
-            let (version, sha256) = artifact(state, &arch)?;
-            if !newer(&info.agent_version, &version) {
+            let arch = Arch::parse(&info.agent_arch)?;
+            if !backend.is_online() || !newer(&info.agent_version, CURRENT) {
                 return None;
             }
             Some(Agent {
                 id: d.device_id,
                 current: info.agent_version,
-                version,
-                arch,
-                sha256,
+                version: CURRENT.into(),
+                arch: arch.name().into(),
             })
         })
         .collect()
@@ -296,6 +265,7 @@ struct Overview {
     last_checked: Option<String>,
     error: Option<String>,
     current: &'static str,
+    native_asset: Option<String>,
     latest: Option<Release>,
     server_update: bool,
     skills: Vec<RemoteCatalogSkill>,
@@ -316,6 +286,18 @@ async fn overview(state: &AppState) -> Overview {
         last_checked: c.last_checked,
         error: c.error,
         current: CURRENT,
+        native_asset: if !std::path::Path::new("/.dockerenv").exists()
+            && matches!(std::env::consts::OS, "macos" | "linux")
+            && matches!(std::env::consts::ARCH, "aarch64" | "x86_64")
+        {
+            Some(format!(
+                "xa-server-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
+        } else {
+            None
+        },
         server_update: c
             .latest
             .as_ref()
@@ -437,8 +419,8 @@ async fn wait_for_reconnect(
                     info,
                 }) if device_id == target.id => {
                     if info.agent_version != target.version
-                        || info.agent_arch.is_empty()
-                        || crate::agent_dist::normalize_arch(Some(&info.agent_arch)) != target.arch
+                        || Arch::parse(&info.agent_arch).map(Arch::name)
+                            != Some(target.arch.as_str())
                     {
                         bail!(
                             "重连后版本为 {}，预期 {}",
@@ -458,7 +440,7 @@ async fn wait_for_reconnect(
 }
 
 pub(super) async fn agent(state: AppState, id: String, base: String) -> Response {
-    let Some(target) = agents(&state).into_iter().find(|a| a.id == id) else {
+    let Some(mut target) = agents(&state).into_iter().find(|a| a.id == id) else {
         return json_error(StatusCode::CONFLICT, "没有适用于此在线音箱的新版助手");
     };
     let job = Job::queued("agent", &id, &target.version);
@@ -466,18 +448,27 @@ pub(super) async fn agent(state: AppState, id: String, base: String) -> Response
         return json_error(StatusCode::CONFLICT, "正在更新");
     }
     tokio::spawn(async move {
-        job.report(&state, "pending", "正在发送新版助手".into())
+        job.report(&state, "pending", "正在准备并校验助手安装包".into())
             .await;
         let result = async {
+            let arch = Arch::parse(&target.arch).context("不支持的音箱架构")?;
+            let binary = state.agent_dist.get(arch).await?;
+            target.version = binary.version;
+            let sha256 = binary.sha256;
+            drop(binary.bytes);
+            if !agents(&state)
+                .iter()
+                .any(|a| a.id == id && a.arch == target.arch && a.current == target.current)
+            {
+                bail!("音箱连接或助手版本已变化，请刷新后重试")
+            }
+            job.report(&state, "pending", "正在发送新版助手".into())
+                .await;
             let backend = state.devices.get_agent(&id).context("音箱已离线")?;
             let rx = state.backend_event_tx.subscribe();
             let url = format!("{base}/api/v1/agent/binary?arch={}", target.arch);
             backend
-                .self_update(
-                    url,
-                    Some(target.sha256.clone()),
-                    Some(target.version.clone()),
-                )
+                .self_update(url, Some(sha256), Some(target.version.clone()))
                 .await?;
             job.report(&state, "pending", "等待助手重新连接".into())
                 .await;
@@ -566,7 +557,6 @@ async fn require_new_hello_from_the_target_speaker() {
         version: "1.0.1+abc".into(),
         arch: "aarch64".into(),
         current: "1.0.0".into(),
-        sha256: String::new(),
     };
     let send = |id: &str, version: &str| {
         let info=serde_json::from_value(serde_json::json!({"device_id":id,"model":"test","hostname":"test","agent_arch":"aarch64","agent_version":version})).unwrap();

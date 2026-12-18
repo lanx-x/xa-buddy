@@ -60,21 +60,21 @@ docker compose --profile all up -d
 
 ### 选择服务端镜像
 
-| 部署目录中 `.env` 的设置 | 运行环境 |
-| --- | --- |
-| 不设置 `XA_RT` 或留空（默认） | Alpine 基础版，适合原生二进制技能 |
-| `XA_RT=py` | 包含 Python 3.12，支持原生技能和 Python 脚本技能 |
+| 部署目录中 `.env` 的设置 | 镜像 | 运行环境 |
+| --- | --- | --- |
+| 不设置 `XA_RUNTIME` 或留空（默认） | `xa-buddy` | Alpine 基础版，适合原生二进制技能 |
+| `XA_RUNTIME=python` | `xa-buddy-python` | 包含 Python 3.12，支持原生技能和 Python 脚本技能 |
 
 技能仓库和已安装列表会标出「需要 Python」。缺少 Python 运行环境时，技能中心会提示切换镜像，并暂停该技能的安装、更新或启用。已安装且带界面的技能都会列在桌面侧栏「技能面板」，停用的技能可从面板入口启用。
 
 如需使用「华强买瓜」等 Python 技能，请在 `docker-compose.yml` 同目录的 `.env` 中设置以下内容。
 
 ```dotenv
-XA_RT=py
+XA_RUNTIME=python
 XA_VERSION=latest
 ```
 
-`XA_VERSION` 可改为具体版本标签，同时用于独立语音引擎。删除 `XA_RT=py` 即可切回基础版，两版沿用相同的 `./data` 和端口。切换或升级后执行以下命令。
+`XA_VERSION` 可改为具体版本标签，同时用于独立语音引擎。删除 `XA_RUNTIME=python` 即可切回基础版，两版沿用相同的 `./data` 和端口。切换或升级后执行以下命令。
 
 ```bash
 docker compose pull && docker compose up -d
@@ -93,7 +93,7 @@ docker compose pull && docker compose up -d
 
 打开「设置 → 更新」查看版本，或点击「检查更新」。默认在启动 30 秒后检查一次，此后每天检查。可关闭自动检查。检查只读取版本信息，安装由你确认。网络异常时保留上一次成功获取的结果。
 
-- **服务端和语音引擎**　在「查看新版」中阅读发布说明并复制命令，在部署目录执行。若使用固定版本，请先调整 `XA_VERSION`，保留 `XA_RT`。启用了独立语音引擎时勾选「同时更新独立语音引擎」，对应命令为 `docker compose --profile all pull && docker compose --profile all up -d`。服务端不操作宿主机 Docker。
+- **服务端和语音引擎**　在「查看新版」中阅读发布说明并复制命令，在部署目录执行。若使用固定版本，请先调整 `XA_VERSION`，保留 `XA_RUNTIME`。启用了独立语音引擎时勾选「同时更新独立语音引擎」，对应命令为 `docker compose --profile all pull && docker compose --profile all up -d`。服务端不操作宿主机 Docker。
 - **技能**　在「技能中心 → 已安装」单独更新，或选择「全部更新」。只更新有官方仓库安装记录的技能。手动上传、挂载目录和镜像预置的技能由部署者维护。停用的技能保持停用，启动失败会恢复原程序。更新不会还原技能写入的数据，重要数据请先备份。
 - **音箱助手**　先更新服务端。在线音箱使用助手连接、并且服务端有适用的新版程序时，「音箱管理」会显示更新按钮。助手会短暂重启，重新连接并报告目标版本后才显示成功。未上报处理器类型的助手可通过「添加音箱」中的安装命令重新部署。
 
@@ -149,9 +149,9 @@ Rust 技能独立编译，在 `src/main.rs` 中为结构体的 `impl` 添加 `#[
 
 安装「语音规则」并选择远端响应后，一般的需求可以通过 HTTP 请求完成；如果需要更多定制化，也可以开发独立自定义技能。
 
-自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用 `xa-buddy-py` 内置的 **Python 3** 编写脚本技能：
+自定义技能支持使用 **Rust / Go** 编译为独立单文件二进制，或直接使用 `xa-buddy-python` 内置的 **Python 3** 编写脚本技能：
 
-- 两版镜像都基于 Alpine。原生二进制技能需编译为 Linux musl 静态二进制。Python 脚本技能需选用 `xa-buddy-py`，在 `skill.toml` 中声明 `runtime = "python"`。
+- 两版镜像都基于 Alpine。原生二进制技能需编译为 Linux musl 静态二进制。Python 脚本技能需选用 `xa-buddy-python`，在 `skill.toml` 中声明 `runtime = "python"`。
 - 在 Web 控制台「技能中心 → + 添加本地技能」中支持直接拖拽或点击上传 `.zip` 技能包热安装，也可放到持久化数据目录 `data/custom-skills/` 内加载。
 - 完整目录规范、`skill.toml` 配置、HTTP 回调协议及 Rust / Go / Python 最小可运行示例请参考 [自定义技能开发指南](https://lanx-x.github.io/xa-buddy/skill-dev-guide)（Markdown 源码见 [docs/SKILL_DEV_GUIDE.md](docs/SKILL_DEV_GUIDE.md)）。
 - 开发调试期间，在技能卡片点击「日志」可实时查看该技能子进程的 `stdout` / `stderr` 与崩溃信息，点击「重启」即可热重载代码。

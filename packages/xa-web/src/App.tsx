@@ -2166,13 +2166,12 @@ export default function App() {
                                     </button>
                                     {s.ui_mount && s.status === 'running' && (
                                       <button
-                                        onClick={() => {
-                                          setDrawerSkill(s)
-                                          setDrawerKey((k) => k + 1)
-                                        }}
+                                        aria-expanded={drawerSkill?.id === s.id}
+                                        aria-controls="skill-side-panel"
+                                        onClick={() => setDrawerSkill(current => current?.id === s.id ? null : s)}
                                         className="xa-action ml-auto"
                                       >
-                                        打开面板 ↗
+                                        {drawerSkill?.id === s.id ? '收起面板' : '打开面板 ↗'}
                                       </button>
                                     )}
                                   </div>
@@ -3197,6 +3196,7 @@ export default function App() {
             </div>
           )}
           <aside
+            id="skill-side-panel"
             style={drawerSkill ? ({ '--panel-w': `${panelPct}%` } as React.CSSProperties) : undefined}
             className={`xa-panel shrink-0 bg-white shadow-lg flex flex-col overflow-hidden absolute inset-0 z-20 w-full h-full pb-[calc(3.75rem+env(safe-area-inset-bottom))] md:static md:inset-auto md:z-auto md:pb-0 md:h-full ${isDraggingPanel ? '' : 'transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
               } ${drawerSkill
@@ -3521,7 +3521,7 @@ export default function App() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        音箱助手（xa-agent）是运行在音箱上的轻量程序。安装后，音箱会主动连接这台服务器。切回小米云端后，助手会进入待机状态。尚未开启 SSH？可参考{' '}
+                        安装脚本会自动识别音箱架构。每个版本和架构首次安装时，服务端会从 GitHub 下载并校验助手，之后复用本地缓存。音箱只需能访问服务端。切回小米云端后，助手会进入待机状态。尚未开启 SSH？可参考{' '}
                         <a
                           href="https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md"
                           target="_blank"
@@ -3809,7 +3809,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                 {/* Section 1: 简单介绍 */}
                 <section className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-4 space-y-2.5">
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    上传包含 skill.toml 和入口文件的 ZIP 包。原生技能需匹配服务端架构，官方 Docker 镜像使用 Linux musl。Python 技能请使用Python 版镜像，在部署目录的 .env 设置 XA_RT=py 后运行 docker compose pull &amp;&amp; docker compose up -d。
+                    上传包含 skill.toml 和入口文件的 ZIP 包。原生技能需匹配服务端架构，官方 Docker 镜像使用 Linux musl。使用 Python 技能时，在部署目录的 .env 中设置 XA_RUNTIME=python 后运行 docker compose pull &amp;&amp; docker compose up -d。
                     <a
                       href={localGuideUrl}
                       target="_blank"

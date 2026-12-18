@@ -1,4 +1,4 @@
-name: Release Docker Images
+name: Release binaries and Docker images
 
 on:
   push:
@@ -65,16 +65,16 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
-      # Reuse the same BuildKit builder for the server, agents, web and preset layers.
+      # Reuse the same BuildKit builder for the server, web and preset layers.
       - name: Prepare Python image tags
         if: matrix.name == 'xa-buddy'
         id: python-meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}-py
+          images: ghcr.io/${{ github.repository }}-python
           flavor: *release-flavor
           tags: *release-tags
-      - name: Publish server with Python and uv
+      - name: Publish server with Python
         if: matrix.name == 'xa-buddy'
         uses: docker/build-push-action@v6
         with:
@@ -85,8 +85,54 @@ jobs:
           push: true
           tags: ${{ steps.python-meta.outputs.tags }}
           labels: ${{ steps.python-meta.outputs.labels }}
+
+  binaries:
+    if: github.event_name == 'push'
+    strategy:
+      matrix:
+        include:
+          - group: agent-linux
+            runner: ubuntu-latest
+          - group: server-linux
+            runner: ubuntu-latest
+          - group: server-macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.group }}
+      - uses: actions/setup-node@v4
+        if: startsWith(matrix.group, 'server-')
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/xa-web/package-lock.json
+      - name: Build the embedded web console
+        if: startsWith(matrix.group, 'server-')
+        run: npm --prefix packages/xa-web ci && npm --prefix packages/xa-web run build
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'Linux'
+        with:
+          version: 0.15.2
+      - uses: taiki-e/install-action@v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-zigbuild
+      - run: python3 scripts/release.py ${{ matrix.group }} --tag "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xa-binary-${{ matrix.group }}
+          path: target/release-assets/xa-*
+          if-no-files-found: error
+
   publish-version:
-    needs: publish-docker
+    needs: [publish-docker, binaries]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -94,11 +140,23 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'xa-binary-*'
+          path: target/release-assets
+          merge-multiple: true
+      - name: Verify all binaries and generate checksums
+        run: python3 scripts/release.py checksums --tag "$GITHUB_REF_NAME"
       - name: Publish stable release and refresh the update index
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
+          fi
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft)" == true ]]; then
+            gh release upload "$GITHUB_REF_NAME" target/release-assets/xa-* target/release-assets/checksums.txt --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
           gh workflow run pages.yml --ref main
