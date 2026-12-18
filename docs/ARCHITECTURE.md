@@ -92,13 +92,14 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 ### 构建独立发布附件
 
-`scripts/release.py` 使用 Python 3.11+。构建服务端前先运行 `npm --prefix packages/xa-web ci` 和 `npm --prefix packages/xa-web run build`。Linux 目标使用 Zig 和 cargo-zigbuild，macOS 目标在 Mac 上构建。Rust 工具链通过 rustup 安装。产物输出到 `target/release-assets/`。
+`scripts/release.py` 使用 Python 3.11+。构建服务端前先运行 `npm --prefix packages/xa-web ci` 和 `npm --prefix packages/xa-web run build`。Linux 目标使用 Zig 和 cargo-zigbuild，macOS 目标在 Mac 上构建。Rust 工具链通过 rustup 安装。产物输出到 `target/release-assets/`。自动发布只构建 Linux 服务端和音箱助手；macOS 服务端仍可手动构建，但不包含在 Release 附件和 checksums.txt 中。
 
 ```bash
 python3 scripts/release.py agent-linux
 python3 scripts/release.py server-linux
+# 可选：仅本地构建，不会随 Release 发布
 python3 scripts/release.py server-macos
-# 汇集三个构建任务的全部文件后执行
+# 汇集自动发布的 Linux 构建产物后执行
 python3 scripts/release.py checksums
 ```
 

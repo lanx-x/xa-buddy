@@ -16,6 +16,7 @@ TARGETS = {
     "server-macos": {arch: f"{arch}-apple-darwin" for arch in LINUX},
     "agent-linux": {**LINUX, "armv7": "armv7-unknown-linux-musleabihf"},
 }
+RELEASE_GROUPS = ("agent-linux", "server-linux")
 
 
 def assets(group):
@@ -52,7 +53,7 @@ def main():
         parser.error(f"Expected tag v{VERSION}")
     OUT.mkdir(parents=True, exist_ok=True)
     if args.group == "checksums":
-        names = sorted(name for group in TARGETS for _, _, name in assets(group))
+        names = sorted(name for group in RELEASE_GROUPS for _, _, name in assets(group))
         lines = [f"{verify(OUT / name)}  {name}\n" for name in names]
         (OUT / "checksums.txt").write_text("".join(lines))
         return
