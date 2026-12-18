@@ -45,6 +45,29 @@ xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后�
 
 ## 快速部署
 
+可选择单文件运行或 Docker Compose。两种方式都内嵌 Web 控制台，默认使用 `37890` 端口和当前目录下的 `data/`。使用小米云端只需启动服务端。
+
+### 单文件运行
+
+从 [GitHub Releases](https://github.com/lanx-x/xa-buddy/releases) 下载对应的服务端文件及同一版本的 `checksums.txt`。
+
+| 运行服务端的系统 | ARM64 | x86_64 |
+| --- | --- | --- |
+| Linux | `xa-server-linux-aarch64` | `xa-server-linux-x86_64` |
+| macOS | `xa-server-macos-aarch64` | `xa-server-macos-x86_64` |
+
+以 Apple 芯片的 Mac 为例，在下载目录中执行以下命令。其他平台请调整文件名。
+
+```bash
+file=xa-server-macos-aarch64
+grep "  ${file}$" checksums.txt | shasum -a 256 -c - &&
+  chmod +x "$file" && ./"$file"
+```
+
+Linux 也可以用 `sha256sum -c -` 校验。程序运行后访问 `http://127.0.0.1:37890`。升级时先校验新版，再停止服务、替换程序并从原目录启动。也可以用 `--data-dir` 固定数据目录。
+
+### Docker Compose
+
 将 [deploy/docker-compose.yml](deploy/docker-compose.yml) 下载到独立的部署目录，在该目录中运行 Docker Compose 命令，拉取 GitHub Container Registry（GHCR）预构建镜像。
 
 ```bash
@@ -89,13 +112,19 @@ docker compose pull && docker compose up -d
    - 或选择「安装音箱助手」，复制一行安装命令在已开启 SSH 的小爱音箱上执行即可自动连接服务器。
 2. 如需给音箱开启 SSH，可参考 [open-xiaoai 刷机教程](https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md)。
 
+### 音箱助手的下载与缓存
+
+助手只运行在音箱上。选择「音箱管理 → 添加音箱 → 安装音箱助手」，在音箱的 SSH 终端执行页面提供的命令。脚本识别音箱的处理器类型，服务端按需下载与自身版本一致的 `xa-agent-linux-aarch64`、`xa-agent-linux-armv7` 或 `xa-agent-linux-x86_64`。音箱只需要能访问服务端。
+
+每个版本和架构首次使用时，服务端需能访问 GitHub Releases 及其附件。校验通过的程序和校验值保存在 `data/agent/<版本>/`。多台同架构音箱共享缓存，服务器重启后仍可离线复用。镜像中不再打包助手。缓存损坏时会尝试重新下载，未能取得有效程序时不会下发安装或重启指令。详见[离线准备和发布流程](docs/ARCHITECTURE.md#音箱助手分发)。
+
 ## 检查和安装更新
 
 打开「设置 → 更新」查看版本，或点击「检查更新」。默认在启动 30 秒后检查一次，此后每天检查。可关闭自动检查。检查只读取版本信息，安装由你确认。网络异常时保留上一次成功获取的结果。
 
-- **服务端和语音引擎**　在「查看新版」中阅读发布说明并复制命令，在部署目录执行。若使用固定版本，请先调整 `XA_VERSION`，保留 `XA_RUNTIME`。启用了独立语音引擎时勾选「同时更新独立语音引擎」，对应命令为 `docker compose --profile all pull && docker compose --profile all up -d`。服务端不操作宿主机 Docker。
+- **Docker 服务端和语音引擎**　在「查看新版」中阅读发布说明并复制命令，在部署目录执行。若使用固定版本，请先调整 `XA_VERSION`，保留 `XA_RUNTIME`。启用了独立语音引擎时勾选「同时更新独立语音引擎」，对应命令为 `docker compose --profile all pull && docker compose --profile all up -d`。服务端不操作宿主机 Docker。
 - **技能**　在「技能中心 → 已安装」单独更新，或选择「全部更新」。只更新有官方仓库安装记录的技能。手动上传、挂载目录和镜像预置的技能由部署者维护。停用的技能保持停用，启动失败会恢复原程序。更新不会还原技能写入的数据，重要数据请先备份。
-- **音箱助手**　先更新服务端。在线音箱使用助手连接、并且服务端有适用的新版程序时，「音箱管理」会显示更新按钮。助手会短暂重启，重新连接并报告目标版本后才显示成功。未上报处理器类型的助手可通过「添加音箱」中的安装命令重新部署。
+- **音箱助手**　先更新服务端。在线音箱使用助手连接、架构受支持且助手版本低于服务端时，「音箱管理」会显示更新按钮。助手会短暂重启，重新连接并报告目标版本后才显示成功。未上报处理器类型的助手可通过「添加音箱」中的安装命令重新部署。
 
 ## 本地开发
 
@@ -118,7 +147,7 @@ make dev-stop     # 停止两个开发服务，保留数据和模型
 `make dev` 使用带 Python 的开发环境。首次运行会准备匹配 Docker 引擎架构的 Linux musl 编译目标和 Alpine 运行镜像。后续在宿主机增量编译服务端，使用 Python 3.11+ 准备预置目录，挂载 `target/docker-dev`，再重建容器。Dockerfile 中的运行环境变更后执行 `make dev-runtime` 和 `make dev`。正式发布仍使用 `make build-docker` 构建完整镜像。
 
 - 只改 React 前端时运行 `make dev-web`，无需重启容器。
-- 音箱助手按需构建。运行 `make dev-agent` 生成 aarch64 版本，或运行 `XA_AGENT_TARGET=armv7-unknown-linux-musleabihf make dev-agent` 生成 armv7 版本。已有产物在启动时自动挂载。
+- 音箱助手按需构建。运行 `make dev-agent` 生成 aarch64 版本，或运行 `XA_AGENT_TARGET=armv7-unknown-linux-musleabihf make dev-agent` 生成 armv7 版本。开发服务优先读取 `target/docker-dev/agents/` 中的对应文件，缺少时使用正式下载流程。调试未发布的版本时请先运行 `make dev-agent`。
 - 音频中转默认尝试从宿主机路由推断地址。多网卡或 VPN 环境可在根目录 `.env` 设置 `XA_AUDIO_BASE_URL=http://192.168.1.100:37890`，换成音箱可访问的地址后重新运行 `make dev`。
 - 需要原生调试时，先运行 `make dev-stop`，再运行 `make dev-native`。使用 `make dev-native-stop` 停止原生服务。
 

@@ -1,6 +1,7 @@
 """Build and verify the standalone assets for one xa-buddy release."""
 import argparse
 import hashlib
+import re
 import shutil
 import subprocess
 import tomllib
@@ -25,13 +26,20 @@ def assets(group):
 
 def verify(path):
     data = path.read_bytes()
+    arch = path.name.rsplit("-", 1)[1]
     if "-linux-" in path.name:
-        arch = path.name.rsplit("-", 1)[1]
         machine = {"aarch64": 183, "armv7": 40, "x86_64": 62}[arch]
-        if not data.startswith(b"\x7fELF") or int.from_bytes(data[18:20], "little") != machine:
+        header = b"\x7fELF" + bytes([1 if arch == "armv7" else 2, 1])
+        if not data.startswith(header) or int.from_bytes(data[18:20], "little") != machine:
             raise ValueError(f"Wrong Linux binary: {path}")
-    if path.name.startswith("xa-agent-") and f"XA_AGENT_VER={VERSION}+".encode() not in data:
-        raise ValueError(f"Missing agent version marker: {path}")
+    else:
+        cpu = {"aarch64": 0x0100000C, "x86_64": 0x01000007}[arch]
+        if not data.startswith(b"\xcf\xfa\xed\xfe" + cpu.to_bytes(4, "little")):
+            raise ValueError(f"Wrong macOS binary: {path}")
+    if path.name.startswith("xa-agent-"):
+        marker = re.escape(f"XA_AGENT_VER={VERSION}+".encode())
+        if not re.search(marker + rb"[a-zA-Z0-9.-]+\x00", data):
+            raise ValueError(f"Missing agent version marker: {path}")
     return hashlib.sha256(data).hexdigest()
 
 
@@ -51,8 +59,11 @@ def main():
     linux = args.group.endswith("-linux")
     if linux and not shutil.which("zig"):
         parser.error("Zig is required for Linux releases")
-    if args.group.startswith("server-") and not (ROOT / "packages/xa-web/dist/index.html").exists():
-        parser.error("Build the production Web UI first")
+    web = ROOT / "packages/xa-web/dist"
+    if args.group.startswith("server-") and (
+        not (web / "index.html").is_file() or (web / "404.html").exists()
+    ):
+        parser.error("Build the production Web UI first (npm --prefix packages/xa-web run build)")
     for package, target, name in assets(args.group):
         subprocess.run(["rustup", "target", "add", target], cwd=ROOT, check=True)
         subprocess.run(["cargo", "zigbuild" if linux else "build", "--locked", "--release",

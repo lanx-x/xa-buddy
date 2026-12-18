@@ -269,6 +269,8 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 ### 3.1 REST 接口概览
 - **设备管理**
+  - `GET /api/v1/agent/install.sh` 返回在音箱执行的安装脚本。脚本使用 `uname -m` 自动识别处理器，遇到未知架构就停止。
+  - `GET /api/v1/agent/binary?arch=aarch64` 返回校验后的 Linux 可执行文件。标准架构为 `aarch64`、`armv7` 和 `x86_64`。仅服务端决定版本与下载地址。缺少或不支持架构返回 `400`，下载、校验或缓存失败返回 `502`。安装脚本和二进制下载均为公开接口，安装密钥由用户在音箱端输入。
   - `GET /api/v1/devices`：列出所有已绑定音箱（音箱助手和小米云端）及实时状态
   - `PUT /api/v1/devices/{id}/mode` 选择接入方式，提交 `{"mode":"agent"}` 或 `{"mode":"cloud"}`。音箱通过绑定账号或助手连接自动添加。
   - `DELETE /api/v1/devices/{id}`：解绑设备
@@ -290,14 +292,14 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 | 请求 | 行为 |
 | --- | --- |
-| `GET /api/v1/updates` | 返回 `auto_check`、`last_checked`、`error`、`current`、`latest`、`server_update`、`skills`、`agents`、`jobs` |
+| `GET /api/v1/updates` | 返回 `auto_check`、`last_checked`、`error`、`current`、`native_asset`、`latest`、`server_update`、`skills`、`agents`、`jobs` |
 | `PUT /api/v1/updates` | 提交 `{"auto_check":false}` 保存自动检查设置，返回更新概览 |
 | `POST /api/v1/updates/check` | 立即检查并返回概览，部分失败时保留对应缓存并填写 `error`。`last_checked` 记录最近一次全部成功的时间 |
 | `POST /api/v1/skills/{id}/update` | 提交 `{"version":"1.0.1"}`，服务端按官方记录核对目标版本 |
 | `POST /api/v1/skills/update-all` | 顺序更新检查通过的技能，跳过阻塞项，记录每项结果，单项失败时继续 |
 | `POST /api/v1/devices/{id}/update-agent` | 可提交 `{"server_url":"http://example.local:37890"}` 指定音箱可访问的服务端地址。架构和目标版本由服务端确定 |
 
-`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的仓库技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 仅列出有匹配新版程序的在线助手，含 `id`、`current`、`version`、`arch` 和 `sha256`。
+`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。`native_asset` 在支持的原生平台上给出服务端附件名，Docker 部署返回 `null`。Docker 服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的仓库技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 列出架构受支持、版本低于服务端且正在使用助手连接的在线音箱，含 `id`、`current`、`version` 和 `arch`。此处 `version` 为服务端的发布版本。检查不请求助手附件，确认更新后才获取对应程序并读取完整构建版本与 SHA-256。
 
 更新任务受理后返回 `202`，目标不可用或正在执行时返回 `409`。`jobs` 记录本次服务端运行期间各目标的最近一次任务，字段为 `kind`（`skill` 或 `agent`）、`id`、`version`、`status`（`pending`、`completed`、`failed`）、`message`。实时事件 `update_available` 和 `update_checked` 通知客户端重新读取概览。`update_progress`、`update_completed`、`update_failed` 携带任务标识、版本和消息。助手 ACK 只表示已安排重启，服务端继续等待同一音箱的 `hello`，90 秒内收到匹配的完整版本和架构才确认成功。
 

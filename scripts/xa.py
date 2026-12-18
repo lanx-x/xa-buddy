@@ -62,8 +62,8 @@ Commands:
       web     仅构建前端（packages/xa-web/dist）
       rust    构建前端 + Rust workspace（--release 可启用 Release）
       voice   准备 xa-voice Python 环境（.venv + 依赖安装 + 语法编译检查 + 模型下载）
-      agent   交叉编译音箱端静态 xa-agent（--target aarch64-unknown-linux-musl | armv7-unknown-linux-musleabihf）
-      docker  本地构建 Docker 镜像（xa-buddy 与 xa-buddy-voice）
+      agent   交叉编译音箱端静态 xa-agent（--target aarch64-unknown-linux-musl | armv7-unknown-linux-musleabihf | x86_64-unknown-linux-musl）
+      docker  本地构建 Docker 镜像（xa-buddy、xa-buddy-python 和 xa-buddy-voice）
     Options:
       --release             Rust 使用 --release 模式
       --skip-models         build voice / all 时跳过预训练模型下载
@@ -930,7 +930,10 @@ def dev_start(args: list[str]) -> int:
     binary = ROOT_DIR / "target" / profile / exe("xa-server")
     if do_build or not is_executable(binary):
         do_build_web()
-        run(cmd("cargo", "build", "--locked", "-p", "xa-server", *(["--release"] if profile == "release" else [])))
+        build = cmd("cargo", "build", "--locked", "-p", "xa-server")
+        if profile == "release":
+            build.append("--release")
+        run(build)
 
     write_log_header(
         LOG_FILE, f"starting xa-server ({profile}) on {BIND_ADDR}"
