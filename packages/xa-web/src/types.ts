@@ -198,15 +198,6 @@ export interface RemoteSourceCatalog {
   skills: RemoteCatalogSkill[]
 }
 
-export interface HostedAgentInfo {
-  available: boolean
-  arch: string
-  version: string
-  sha256?: string | null
-  size_bytes?: number | null
-  source?: string | null
-}
-
 export interface VoiceEngineSettings {
   enabled: boolean
   url: string

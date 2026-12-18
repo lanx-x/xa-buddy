@@ -103,6 +103,7 @@ async fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let state = AppState {
+        agent_dist: Arc::new(agent_dist::Distribution::new(&config.data_dir)?),
         updates: Arc::new(api::updates::Updates::new(&store, &config.data_dir)),
         audio_proxy: audio_proxy::AudioProxy::new(
             local_addr,

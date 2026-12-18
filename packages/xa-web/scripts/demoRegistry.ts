@@ -47,7 +47,7 @@ export async function loadDemoRegistry(): Promise<RemoteSourceCatalog> {
       description: entry.description ?? '',
       keywords: entry.keywords ?? [],
       runtime: entry.runtime ? 'python' : null,
-      runtime_error: entry.runtime ? '此技能需要 Python。部署时请在 .env 中设置 XA_RT=py。' : null,
+      runtime_error: entry.runtime ? '此技能需要 Python。部署时请在 .env 中设置 XA_RUNTIME=python。' : null,
       source_name: source.name,
       source_id: source.id,
       matched_platform: matched,

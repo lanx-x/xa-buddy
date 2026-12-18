@@ -1,7 +1,6 @@
 import type {
   DeviceSummary,
   DndPolicy,
-  HostedAgentInfo,
   HttpApiConfig,
   QueueSnapshot,
   ServerLogEntry,
@@ -286,11 +285,11 @@ export function installDemoMock() {
       blocked_reason: entry.blocked_reason || entry.runtime_error || (!entry.compatible ? '当前平台没有安装包' : null) }
   })
   const overview = () => ({
-    current: '0.1.7', auto_check: autoCheck, last_checked: checked, error: null, server_update: true,
+    current: '0.1.7', native_asset: null, auto_check: autoCheck, last_checked: checked, error: null, server_update: true,
     latest: { version: '0.1.8', published_at: new Date(now - 86400000).toISOString(),
       release_url: 'https://github.com/lanx-x/xa-buddy/releases', summary: ['演示版本 · 改进音箱连接稳定性和技能更新体验'] },
     agents: devices.filter(d => d.mode === 'agent' && d.online && d.agent_connected && d.agent_version === '0.1.3')
-      .map(d => ({ id: d.device_id, current: d.agent_version, version: '0.1.7' })),
+      .map(d => ({ id: d.device_id, current: d.agent_version, version: '0.1.7', arch: 'aarch64' })),
     skills: catalog().filter(s => s.has_update), jobs,
   })
 
@@ -490,17 +489,6 @@ export function installDemoMock() {
       pushLog('skill', 'xa_server::skills', 'installed custom skill zip local-demo (Demo)')
       return jsonResp({ ok: true, id: 'local-demo' })
     }
-    if (path === '/api/v1/agent/info' && method === 'GET') {
-      const info: HostedAgentInfo = {
-        available: true,
-        arch: 'aarch64',
-        version: '0.1.7',
-        sha256: null,
-        size_bytes: 2_841_600,
-        source: 'bundled',
-      }
-      return jsonResp(info)
-    }
     if (path === '/api/v1/cloud/xiaomi/status' && method === 'GET') {
       return jsonResp({
         accounts: [
@@ -589,9 +577,13 @@ export function installDemoMock() {
         overview().skills.filter(s => !s.blocked_reason && (!single || (s.id === single[1] && s.version === body.version)))
       if (!targets.length || targets.some(t => jobs.some(j => j.id === t.id && j.status === 'pending'))) return jsonResp({ error: '没有可用更新' }, 409)
       targets.forEach(({ id, version }, i) => {
-        const job = { id, version, kind: agent ? 'agent' : 'skill', status: 'pending', message: agent ? '等待助手重新连接' : '正在安装' }
+        const job = { id, version, kind: agent ? 'agent' : 'skill', status: 'pending', message: agent ? '正在准备并校验助手安装包' : '正在安装' }
         jobs.push(job)
         emitUpdate('update_progress', job)
+        if (agent) setTimeout(() => {
+          job.message = '等待助手重新连接'
+          emitUpdate('update_progress', job)
+        }, 450)
         setTimeout(() => {
           if (agent) devices.find(d => d.device_id === id)!.agent_version = version
           else {
