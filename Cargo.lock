@@ -2291,7 +2291,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xa-agent"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "xa-agent-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "xa-backend"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "xa-log"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "xa-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "xa-skill-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "xa-speaker-types"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
 ]
