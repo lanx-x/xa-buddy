@@ -49,7 +49,7 @@ Commands:
   docker-dev [start|all|voice|stop|web|agent|logs|shell|runtime|voice-runtime]  Docker 增量开发
   dev <action> [options]
       start   [--build] [--release] [--with-voice] [-- <xa-server args...>]
-              启动本地开发服务（默认端口 37890；--build 重建前端+全部 Rust 项目+音箱端 xa-agent；--with-voice 同时启动 xa-voice）
+              启动本地开发服务（默认端口 37890；--build 重建前端和服务端；--with-voice 同时启动 xa-voice）
       stop    停止本地开发服务（xa-server 与 xa-voice）
       restart [--build] [--release] [--with-voice] [-- <xa-server args...>]
               重启本地开发服务
@@ -579,11 +579,12 @@ def do_build_agent(target: str = "aarch64-unknown-linux-musl") -> None:
     supported = (
         "aarch64-unknown-linux-musl",
         "armv7-unknown-linux-musleabihf",
+        "x86_64-unknown-linux-musl",
     )
     if target not in supported:
         print(f"Unsupported xa-agent target: {target}", file=sys.stderr)
         print(
-            "Supported: aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf",
+            "Supported: aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf, x86_64-unknown-linux-musl",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -623,6 +624,12 @@ def do_build_agent(target: str = "aarch64-unknown-linux-musl") -> None:
         run(cmd("file", binary))
 
 
+SERVER_IMAGES = {
+    "basic": "xa-buddy",
+    "python": "xa-buddy-python",
+}
+
+
 def do_build_docker(
     owner: str = "local", tag: str = "latest", only: str = "all"
 ) -> None:
@@ -631,9 +638,8 @@ def do_build_docker(
         fail("Error: docker not found in PATH.")
 
     if only in ("all", "server"):
-        for runtime in ("basic", "python"):
-            suffix = "-py" if runtime == "python" else ""
-            image = f"ghcr.io/{owner}/xa-buddy{suffix}:{tag}"
+        for runtime, image_name in SERVER_IMAGES.items():
+            image = f"ghcr.io/{owner}/{image_name}:{tag}"
             print(f"==> Building Docker image: {image}")
             run(
                 cmd(
@@ -821,20 +827,14 @@ def cmd_push_docker(args: list[str]) -> int:
         )
 
     if only in ("all", "server"):
-        push_one(
-            "xa-buddy",
-            ROOT_DIR,
-            ROOT_DIR / "Dockerfile",
-            "--build-arg",
-            "XA_RUNTIME=basic",
-        )
-        push_one(
-            "xa-buddy-py",
-            ROOT_DIR,
-            ROOT_DIR / "Dockerfile",
-            "--build-arg",
-            "XA_RUNTIME=python",
-        )
+        for runtime, image_name in SERVER_IMAGES.items():
+            push_one(
+                image_name,
+                ROOT_DIR,
+                ROOT_DIR / "Dockerfile",
+                "--build-arg",
+                f"XA_RUNTIME={runtime}",
+            )
     if only in ("all", "voice"):
         push_one("xa-buddy-voice", VOICE_DIR, VOICE_DIR / "Dockerfile")
     print("==> Docker images pushed successfully.")
@@ -929,23 +929,8 @@ def dev_start(args: list[str]) -> int:
 
     binary = ROOT_DIR / "target" / profile / exe("xa-server")
     if do_build or not is_executable(binary):
-        do_build_rust(profile)
-
-    agent_bin = (
-        ROOT_DIR
-        / "target"
-        / "aarch64-unknown-linux-musl"
-        / "release"
-        / "xa-agent"
-    )
-    if do_build or not is_executable(agent_bin):
-        if shutil.which("cargo-zigbuild") and shutil.which("zig"):
-            do_build_agent("aarch64-unknown-linux-musl")
-        elif not is_executable(agent_bin):
-            print(
-                "Warning: cargo-zigbuild/zig not found; xa-agent binary not prepared.",
-                file=sys.stderr,
-            )
+        do_build_web()
+        run(cmd("cargo", "build", "--locked", "-p", "xa-server", *(["--release"] if profile == "release" else [])))
 
     write_log_header(
         LOG_FILE, f"starting xa-server ({profile}) on {BIND_ADDR}"
@@ -953,6 +938,7 @@ def dev_start(args: list[str]) -> int:
 
     env = os.environ.copy()
     env["RUST_LOG"] = RUST_LOG_VAL
+    env["XA_DEV_AGENT_DIR"] = str(DEV_APP / "agents")
     proc = spawn_background(
         [str(binary), "--bind", BIND_ADDR, *extra_args],
         LOG_FILE,
@@ -1155,17 +1141,8 @@ def publish_dev_agent(target: str) -> None:
     arch = target.split("-", 1)[0]
     publish_dev_binary(
         ROOT_DIR / "target" / target / "release" / "xa-agent",
-        f"xa-agent-{arch}",
+        f"agents/xa-agent-linux-{arch}",
     )
-    if arch == "aarch64":
-        link = DEV_APP / "xa-agent"
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        try:
-            os.symlink("xa-agent-aarch64", link)
-        except OSError:
-            # Windows hosts without symlink privileges fall back to a copy.
-            shutil.copy2(DEV_APP / "xa-agent-aarch64", link)
 
 
 def prepare_dev_app() -> bool:
@@ -1254,13 +1231,6 @@ def prepare_dev_app() -> bool:
         raise
     shutil.rmtree(staging, ignore_errors=True)
 
-    for agent_target in (
-        "aarch64-unknown-linux-musl",
-        "armv7-unknown-linux-musleabihf",
-    ):
-        agent_bin = ROOT_DIR / "target" / agent_target / "release" / "xa-agent"
-        if is_executable(agent_bin):
-            publish_dev_agent(agent_target)
     return True
 
 
