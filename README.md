@@ -7,11 +7,8 @@ xa-buddy 是一个可自行部署的智能音箱扩展平台。安装技能后�
 > 🌐 在线体验Demo：<a href="https://lanx-x.github.io/xa-buddy/" target="_blank" rel="noopener noreferrer">https://lanx-x.github.io/xa-buddy/</a>  
 > 设备控制、安装和启停操作均在浏览器本地模拟。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshot-light.png">
-  <img alt="应用界面截图" src="docs/screenshot-light.png" width="800">
-</picture>
+![应用界面截图-亮色](docs/screenshot-light.png#gh-light-mode-only)
+![应用界面截图-暗色](docs/screenshot-dark.png#gh-dark-mode-only)
 
 ## 核心特性
 
