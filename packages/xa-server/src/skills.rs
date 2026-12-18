@@ -71,6 +71,16 @@ pub struct SkillSummary {
     pub triggers: SkillTriggers,
     pub triggers_customized: bool,
     pub config_schema: Option<serde_json::Value>,
+    pub permissions: Vec<String>,
+    pub granted_permissions: Vec<String>,
+    pub pending_permissions: Option<PendingPermissions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPermissions {
+    pub installed_version: String,
+    pub version: String,
+    pub permissions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,6 +213,7 @@ struct ManagedSkill {
     last_error: Option<String>,
     running: Option<RunningSkill>,
     setup_cancel: Option<watch::Sender<bool>>,
+    pending_permissions: Option<PendingPermissions>,
 }
 
 /// Authority is derived from the running process, never from a skill response.
@@ -215,10 +226,18 @@ pub struct SkillAccess {
     pub dir: PathBuf,
     pub media_id: String,
     permissions: HashSet<String>,
+    grants: Arc<std::sync::RwLock<HashMap<String, HashSet<String>>>>,
+    builtin: bool,
 }
 impl SkillAccess {
     pub fn allows(&self, name: &str) -> bool {
         self.permissions.contains(name)
+            && self
+                .grants
+                .read()
+                .unwrap()
+                .get(&self.id)
+                .map_or(self.builtin, |allowed| allowed.contains(name))
     }
     pub fn check(&self, step: &xa_skill_protocol::VoiceAction) -> Result<()> {
         if let Some(name) = step.permission() {
@@ -233,7 +252,7 @@ impl SkillAccess {
 }
 pub struct SkillManager {
     pub app: std::sync::OnceLock<std::sync::Weak<crate::api::AppState>>,
-    grants: HashMap<String, HashSet<String>>,
+    grants: Arc<std::sync::RwLock<HashMap<String, HashSet<String>>>>,
     skills_dir: PathBuf,
     custom_skills_dir: PathBuf,
     core_api_url: String,
@@ -270,16 +289,11 @@ impl SkillManager {
 
         std::fs::create_dir_all(&custom_skills_dir)?;
         install::recover(&custom_skills_dir)?;
-        let saved = store.load_skills_state().unwrap_or_default();
+        let saved = store.load_skills_state()?;
 
         Ok(Arc::new(Self {
             app: Default::default(),
-            grants: match std::env::var("XA_SKILL_GRANTS") {
-                Ok(value) if !value.trim().is_empty() => {
-                    serde_json::from_str(&value).context("invalid XA_SKILL_GRANTS")?
-                }
-                _ => Default::default(),
-            },
+            grants: Arc::new(std::sync::RwLock::new(saved.grants)),
             skills_dir,
             custom_skills_dir,
             core_api_url: core_api_url.trim_end_matches('/').to_string(),
@@ -566,6 +580,9 @@ impl SkillManager {
                 };
 
                 if let Some(existing) = map.get_mut(&id) {
+                    if existing.manifest.version != manifest.version || existing.source != source {
+                        existing.pending_permissions = None;
+                    }
                     existing.dir = dir;
                     existing.source = source;
                     existing.manifest = manifest;
@@ -578,6 +595,11 @@ impl SkillManager {
                     }
                 } else {
                     let enabled = *saved_state.enabled.get(&id).unwrap_or(&true);
+                    let pending_permissions = saved_state
+                        .pending_permissions
+                        .get(&id)
+                        .filter(|p| p.installed_version == manifest.version && source == "registry")
+                        .cloned();
                     map.insert(
                         id.clone(),
                         ManagedSkill {
@@ -595,6 +617,7 @@ impl SkillManager {
                             last_error: None,
                             running: None,
                             setup_cancel: None,
+                            pending_permissions,
                         },
                     );
                     if enabled {
@@ -619,7 +642,8 @@ impl SkillManager {
 
     pub async fn list_skills(&self) -> Vec<SkillSummary> {
         let map = self.skills.read().await;
-        let mut list: Vec<SkillSummary> = map.values().map(to_summary).collect();
+        let mut list: Vec<SkillSummary> =
+            map.values().map(|skill| self.to_summary(skill)).collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
@@ -652,7 +676,7 @@ impl SkillManager {
 
         let map = self.skills.read().await;
         map.get(skill_id)
-            .map(to_summary)
+            .map(|skill| self.to_summary(skill))
             .ok_or_else(|| anyhow::anyhow!("skill `{skill_id}` not found"))
     }
 
@@ -685,7 +709,7 @@ impl SkillManager {
 
         let map = self.skills.read().await;
         map.get(skill_id)
-            .map(to_summary)
+            .map(|skill| self.to_summary(skill))
             .ok_or_else(|| anyhow::anyhow!("skill `{skill_id}` not found"))
     }
 
@@ -713,6 +737,9 @@ impl SkillManager {
                 skill.effective_triggers = manifest.triggers.clone();
                 skill.compiled_regex = default_regex;
             }
+            if skill.manifest.version != manifest.version {
+                skill.pending_permissions = None;
+            }
             skill.manifest = manifest;
             skill.crons = crons;
             skill.enabled = true;
@@ -736,7 +763,7 @@ impl SkillManager {
 
         let map = self.skills.read().await;
         map.get(skill_id)
-            .map(to_summary)
+            .map(|skill| self.to_summary(skill))
             .ok_or_else(|| anyhow::anyhow!("skill `{skill_id}` not found"))
     }
 
@@ -813,7 +840,9 @@ impl SkillManager {
             let mut tombstones = self.uninstalled.write().await;
             tombstones.remove(skill_id);
         }
-        self.persist_state().await?;
+        let mut grants = self.grants.read().unwrap().clone();
+        grants.remove(skill_id);
+        self.persist_grants(grants).await?;
         let _ = self.sse_tx.send(SseEvent::SkillStatus {
             skill_id: skill_id.to_string(),
             status: "uninstalled".to_string(),
@@ -857,7 +886,7 @@ impl SkillManager {
             skill.effective_triggers = triggers.clone();
             skill.triggers_customized = true;
             skill.compiled_regex = compiled;
-            to_summary(skill)
+            self.to_summary(skill)
         };
         {
             let mut overrides = self.trigger_overrides.write().await;
@@ -885,7 +914,7 @@ impl SkillManager {
             skill.effective_triggers = defaults;
             skill.triggers_customized = false;
             skill.compiled_regex = compiled;
-            to_summary(skill)
+            self.to_summary(skill)
         };
         {
             let mut overrides = self.trigger_overrides.write().await;
@@ -1128,17 +1157,7 @@ impl SkillManager {
         if !skill.enabled || skill.status != SkillRunStatus::Running {
             return None;
         }
-        let permissions = skill
-            .manifest
-            .permissions
-            .iter()
-            .filter(|name| {
-                self.grants
-                    .get(id)
-                    .map_or(skill.source == "builtin", |allowed| allowed.contains(*name))
-            })
-            .cloned()
-            .collect();
+        let permissions = self.effective_permissions(skill).into_iter().collect();
         Some(SkillAccess {
             generation: running.gen,
             id: id.into(),
@@ -1147,6 +1166,8 @@ impl SkillManager {
             dir: skill.dir.clone(),
             media_id: format!("ms-{}", Uuid::new_v4()),
             permissions,
+            grants: self.grants.clone(),
+            builtin: skill.source == "builtin",
         })
     }
 
@@ -1233,13 +1254,13 @@ impl SkillManager {
                                 handled=result.handled,actions=result.actions.len(),reply=%transcript,expect_reply=result.reply_options().is_some(),
                                 "{}",if result.handled {"技能已响应"}else{"技能未接管"})
                             });
-                            if result.handled
-                                && self
-                                    .access(&skill_id)
-                                    .await
-                                    .is_some_and(|a| a.secret == secret)
-                            {
-                                return Some((access, result));
+                            if result.handled {
+                                if let Some(mut current) =
+                                    self.access(&skill_id).await.filter(|a| a.secret == secret)
+                                {
+                                    current.media_id = access.media_id;
+                                    return Some((current, result));
+                                }
                             }
                         }
                         Err(err) => {
@@ -1708,7 +1729,7 @@ impl SkillManager {
                                 .iter()
                                 .any(|s| !is_valid_skill_id(&s.id) || !ids.insert(&s.id))
                         {
-                            bail!("无效的技能仓库索引")
+                            bail!("无效的技能集市索引")
                         }
                         let base_url = reqwest::Url::parse(&src.url).ok();
                         let display_name = if src.name.is_empty() {
@@ -2067,12 +2088,110 @@ impl SkillManager {
         });
     }
 
+    fn effective_permissions(&self, skill: &ManagedSkill) -> Vec<String> {
+        let grants = self.grants.read().unwrap();
+        let mut permissions: Vec<_> = skill
+            .manifest
+            .permissions
+            .iter()
+            .filter(|name| {
+                grants
+                    .get(&skill.manifest.id)
+                    .map_or(skill.source == "builtin", |allowed| allowed.contains(*name))
+            })
+            .cloned()
+            .collect();
+        permissions.sort();
+        permissions.dedup();
+        permissions
+    }
+
+    fn to_summary(&self, skill: &ManagedSkill) -> SkillSummary {
+        let mut summary = to_summary(skill);
+        summary.granted_permissions = self.effective_permissions(skill);
+        // An approved pending permission is visible, but is not effective until
+        // the installed manifest declares it.
+        if let Some(pending) = &skill.pending_permissions {
+            if let Some(grants) = self.grants.read().unwrap().get(&skill.manifest.id) {
+                summary.granted_permissions.extend(
+                    pending
+                        .permissions
+                        .iter()
+                        .filter(|p| grants.contains(*p))
+                        .cloned(),
+                );
+            }
+            summary.granted_permissions.sort();
+            summary.granted_permissions.dedup();
+        }
+        summary
+    }
+
+    pub async fn update_permissions(
+        &self,
+        id: &str,
+        version: &str,
+        pending_version: Option<&str>,
+        permissions: HashSet<String>,
+    ) -> Result<SkillSummary> {
+        let _guard = self.lifecycle_lock.lock().await;
+        {
+            let skills = self.skills.read().await;
+            let skill = skills.get(id).context("技能不存在")?;
+            anyhow::ensure!(
+                skill.manifest.version == version,
+                "技能版本已变化，请刷新后重试"
+            );
+            let pending = skill.pending_permissions.as_ref();
+            anyhow::ensure!(
+                pending.map(|p| p.version.as_str()) == pending_version,
+                "待授权的更新已变化，请刷新后重试"
+            );
+            anyhow::ensure!(
+                permissions
+                    .iter()
+                    .all(|p| skill.manifest.permissions.contains(p)
+                        || pending.is_some_and(|v| v.permissions.contains(p))),
+                "不能授权未声明的权限"
+            );
+        }
+        let mut grants = self.grants.read().unwrap().clone();
+        grants.insert(id.to_owned(), permissions);
+        self.persist_grants(grants).await?;
+        let skills = self.skills.read().await;
+        let summary = self.to_summary(skills.get(id).context("技能不存在")?);
+        let _ = self.sse_tx.send(SseEvent::SkillStatus {
+            skill_id: id.to_owned(),
+            status: "permissions_updated".into(),
+            error: None,
+        });
+        Ok(summary)
+    }
+
+    async fn persist_grants(&self, grants: HashMap<String, HashSet<String>>) -> Result<()> {
+        let mut record = self.state_record().await;
+        record.grants = grants.clone();
+        self.store.save_skills_state(&record)?;
+        *self.grants.write().unwrap() = grants;
+        Ok(())
+    }
+
     async fn persist_state(&self) -> Result<()> {
+        let record = self.state_record().await;
+        self.store.save_skills_state(&record)
+    }
+
+    async fn state_record(&self) -> SkillsStateRecord {
         let mut record = SkillsStateRecord::default();
         {
             let map = self.skills.read().await;
             for (id, skill) in map.iter() {
                 record.enabled.insert(id.clone(), skill.enabled);
+                if let Some(pending) = &skill.pending_permissions {
+                    record
+                        .pending_permissions
+                        .insert(id.clone(), pending.clone());
+                }
             }
         }
         {
@@ -2083,7 +2202,8 @@ impl SkillManager {
             let overrides = self.trigger_overrides.read().await;
             record.trigger_overrides = overrides.clone();
         }
-        self.store.save_skills_state(&record)
+        record.grants = self.grants.read().unwrap().clone();
+        record
     }
 }
 
@@ -2552,6 +2672,14 @@ fn to_summary(skill: &ManagedSkill) -> SkillSummary {
         triggers: skill.effective_triggers.clone(),
         triggers_customized: skill.triggers_customized,
         config_schema: skill.manifest.config_schema.clone(),
+        permissions: {
+            let mut permissions = skill.manifest.permissions.clone();
+            permissions.sort();
+            permissions.dedup();
+            permissions
+        },
+        granted_permissions: Vec::new(),
+        pending_permissions: skill.pending_permissions.clone(),
     }
 }
 
@@ -2787,6 +2915,8 @@ mod tests {
             dir: dir.clone(),
             media_id: "test".into(),
             permissions: Default::default(),
+            grants: Default::default(),
+            builtin: false,
         };
         let bind = |src| Source::bind(&src, &access);
         assert!(bind(AudioSource::file("test.mp3")).is_ok());
@@ -2822,7 +2952,9 @@ mod tests {
         let base = missing_runtime("python", |_| false, true).unwrap();
         assert!(base.contains("XA_RUNTIME=python") && base.contains("docker compose up -d"));
         let native = missing_runtime("python", |name| name == "python3", false).unwrap();
-        assert!(native.contains("Python") && !native.contains("uv") && !native.contains("XA_RUNTIME"));
+        assert!(
+            native.contains("Python") && !native.contains("uv") && !native.contains("XA_RUNTIME")
+        );
         assert!(!base.contains("uv"));
         assert!(missing_runtime("python", |name| name == "uv", false).is_some());
         assert!(missing_runtime("unknown", |_| true, false).is_some());
@@ -2952,6 +3084,7 @@ mod tests {
             last_error: None,
             running: None,
             setup_cancel: None,
+            pending_permissions: None,
         };
 
         assert!(matches_voice_trigger(&skill, "打开电台"));

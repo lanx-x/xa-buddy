@@ -94,6 +94,9 @@ export interface SkillSummary {
   }
   triggers_customized?: boolean
   config_schema?: Record<string, unknown> | null
+  permissions: string[]
+  granted_permissions: string[]
+  pending_permissions?: { version: string; permissions: string[] } | null
 }
 
 export interface SkillPathsMeta {

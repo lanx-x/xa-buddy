@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react'
 
 type ModalProps = {
-  size: 'device' | 'config' | 'install' | 'logs'
+  size: 'device' | 'config' | 'install' | 'logs' | 'permissions'
   onDismiss: () => void
   onHostChange: (host: HTMLDialogElement | null) => void
   children: ReactNode

@@ -121,13 +121,13 @@ async fn refresh(state: &AppState, full: bool) {
     match sources.and_then(|v| {
         v.into_iter()
             .find(|s| s.id == OFFICIAL_REGISTRY_ID && s.enabled)
-            .context("缺少官方仓库")
+            .context("缺少技能集市")
     }) {
         Ok(s) if s.ok => {
             c.sources = vec![s];
             c.platform = state.skills.host_platform_key();
         }
-        Ok(s) => errors.push(format!("技能仓库检查失败 {}", s.error.unwrap_or_default())),
+        Ok(s) => errors.push(format!("技能集市检查失败 {}", s.error.unwrap_or_default())),
         Err(e) => errors.push(e.to_string()),
     }
     if full && errors.is_empty() {

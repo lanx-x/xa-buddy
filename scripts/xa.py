@@ -1345,10 +1345,10 @@ def start_dev_container(mode: str | None = None) -> int:
 
     for _ in range(50):
         if http_ready("http://127.0.0.1:37890/"):
-            print("http://127.0.0.1:37890 (make log to follow logs)")
+            print("http://127.0.0.1:37890 (make dev-logs to follow logs)")
             return 0
         time.sleep(0.2)
-    print("Web UI did not become ready. Check make log.", file=sys.stderr)
+    print("Web UI did not become ready. Check make dev-logs.", file=sys.stderr)
     return 1
 
 

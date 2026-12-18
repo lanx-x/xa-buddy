@@ -141,7 +141,7 @@ impl SkillManager {
                 || entry.version != manifest.version
                 || entry.source_id != crate::store::OFFICIAL_REGISTRY_ID
             {
-                bail!("安装包与仓库记录不符")
+                bail!("安装包与集市记录不符")
             }
             std::fs::write(
                 pkg_root.join(RECEIPT),
@@ -156,6 +156,7 @@ impl SkillManager {
         let stamp = data.join(".setup_stamp");
         let previous_stamp = std::fs::read(&stamp).ok();
         let mut enabled = true;
+        let mut previous_pending = None;
         let running = {
             let mut map = self.skills.write().await;
             if let Some(old) = map.get_mut(id) {
@@ -168,16 +169,35 @@ impl SkillManager {
                         || !is_registry(&target, &old.manifest)
                         || !newer(&old.manifest.version, &manifest.version)
                     {
-                        bail!("只能更新从官方仓库安装的较低版本")
+                        bail!("只能更新从技能集市安装的较低版本")
                     }
-                    for name in &manifest.permissions {
-                        let granted = self.grants.get(id).is_some_and(|g| g.contains(name));
-                        if !old.manifest.permissions.contains(name) && !granted {
-                            bail!("新版需要新增权限 {name}，请先配置 XA_SKILL_GRANTS")
-                        }
+                    let mut added: Vec<_> = manifest
+                        .permissions
+                        .iter()
+                        .filter(|name| !old.manifest.permissions.contains(name))
+                        .cloned()
+                        .collect();
+                    added.sort();
+                    added.dedup();
+                    let missing = {
+                        let grants = self.grants.read().unwrap();
+                        added
+                            .iter()
+                            .any(|name| !grants.get(id).is_some_and(|g| g.contains(name)))
+                    };
+                    if missing {
+                        old.pending_permissions = Some(PendingPermissions {
+                            installed_version: old.manifest.version.clone(),
+                            version: manifest.version.clone(),
+                            permissions: added,
+                        });
+                        drop(map);
+                        self.persist_state().await?;
+                        bail!("新版需要新增权限，请在技能中心授权后重试更新")
                     }
                 }
                 enabled = old.enabled;
+                previous_pending = old.pending_permissions.clone();
                 old.running.take()
             } else {
                 if update || exists {
@@ -267,6 +287,10 @@ impl SkillManager {
             }
             if exists {
                 let list = self.scan_and_start_locked(false, Some(id)).await?;
+                if let Some(old) = self.skills.write().await.get_mut(id) {
+                    old.pending_permissions = previous_pending;
+                }
+                self.persist_state().await?;
                 if enabled
                     && !list
                         .iter()
@@ -369,6 +393,104 @@ HTTPServer((host,int(port)), SimpleHTTPRequestHandler).serve_forever()
             "keywords":[],"source_id":"official","source_name":"Test","installed":false,"has_update":false
         })).unwrap()
     }
+    #[tokio::test]
+    async fn web_permissions_persist_and_gate_updates() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("xa-permissions-{}", Uuid::new_v4()));
+        let store = PersistentStore::new(root.clone())?;
+        let mut state = SkillsStateRecord::default();
+        state.enabled.insert("test".into(), false);
+        store.save_skills_state(&state)?;
+        let manager = || {
+            SkillManager::new(
+                root.join("builtin"),
+                root.join("custom"),
+                String::new(),
+                store.clone(),
+                broadcast::channel(10).0,
+            )
+        };
+        let mgr = manager()?;
+        let v1 = package("", "1.0.0", "permissions=['proactive']", GOOD);
+        let list = mgr.apply_package(&v1, Some(&item("1.0.0")), false).await?;
+        assert!(!list[0].enabled);
+        assert_eq!(list[0].permissions, ["proactive"]);
+        assert!(list[0].granted_permissions.is_empty());
+        assert!(mgr
+            .update_permissions("test", "1.0.0", None, HashSet::from(["send_udp".into()]))
+            .await
+            .is_err());
+        assert!(mgr
+            .update_permissions("test", "invalid", None, HashSet::from(["proactive".into()]))
+            .await
+            .is_err());
+        mgr.update_permissions("test", "1.0.0", None, HashSet::from(["proactive".into()]))
+            .await?;
+        drop(mgr);
+        let mgr = manager()?;
+        assert_eq!(
+            mgr.scan_and_start().await?[0].granted_permissions,
+            ["proactive"]
+        );
+        let v2 = package("", "2.0.0", "permissions=['proactive','send_udp']", GOOD);
+        assert!(mgr
+            .apply_package(&v2, Some(&item("2.0.0")), true)
+            .await
+            .is_err());
+        let old = mgr.list_skills().await.remove(0);
+        assert_eq!(old.version, "1.0.0");
+        assert_eq!(old.pending_permissions.unwrap().permissions, ["send_udp"]);
+        drop(mgr);
+        let mgr = manager()?;
+        assert_eq!(
+            mgr.scan_and_start().await?[0]
+                .pending_permissions
+                .as_ref()
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+        assert!(mgr
+            .update_permissions(
+                "test",
+                "1.0.0",
+                Some("invalid"),
+                HashSet::from(["proactive".into(), "send_udp".into()])
+            )
+            .await
+            .is_err());
+        mgr.update_permissions(
+            "test",
+            "1.0.0",
+            Some("2.0.0"),
+            HashSet::from(["proactive".into(), "send_udp".into()]),
+        )
+        .await?;
+        let list = mgr.apply_package(&v2, Some(&item("2.0.0")), true).await?;
+        assert_eq!(list[0].granted_permissions, ["proactive", "send_udp"]);
+        assert!(list[0].pending_permissions.is_none());
+        let access = SkillAccess {
+            generation: 1,
+            id: "test".into(),
+            addr: String::new(),
+            secret: String::new(),
+            dir: root.join("custom/test"),
+            media_id: String::new(),
+            permissions: HashSet::from(["proactive".into(), "send_udp".into()]),
+            grants: mgr.grants.clone(),
+            builtin: false,
+        };
+        assert!(access.allows("send_udp"));
+        mgr.update_permissions("test", "2.0.0", None, HashSet::new())
+            .await?;
+        assert!(mgr.list_skills().await[0].granted_permissions.is_empty());
+        assert!(!access.allows("send_udp"));
+        assert!(store.load_skills_state()?.grants["test"].is_empty());
+        mgr.uninstall_skill("test", false).await?;
+        assert!(!store.load_skills_state()?.grants.contains_key("test"));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn package_replacement_and_rollback() -> Result<()> {
         let root = std::env::temp_dir().join(format!("xa-test-{}", Uuid::new_v4()));

@@ -114,13 +114,16 @@ async def main(root):
         return [p['action']['set_volume']['volume'] for cmd, p in agent.commands
                 if cmd == 'playback_ctrl' and 'set_volume' in p['action']]
 
-    env = dict(PATH=os.environ['PATH'], HOME=str(root), NO_PROXY='*', TZ='UTC',
-               XA_SKILL_GRANTS='{"clock":["set_volume","proactive"],"untrusted":["set_volume"]}')
+    env = dict(PATH=os.environ['PATH'], HOME=str(root), NO_PROXY='*', TZ='UTC')
     proc = subprocess.Popen([ROOT / 'target/debug/xa-server', '--bind', addr, '--data-dir', 'data',
                              '--skills-dir', 'skills'], cwd=root, env=env)
     connection = None
     try:
         await wait_for(lambda: calls.exists() and denied.exists())
+        for skill_id, permissions in [('clock', ['set_volume', 'proactive']), ('untrusted', ['set_volume'])]:
+            granted = await asyncio.to_thread(request, f'skills/{skill_id}/permissions',
+                                              dict(version='1', permissions=permissions))
+            assert sorted(granted['granted_permissions']) == sorted(permissions)
         connection = asyncio.create_task(agent.connect(port))
         await asyncio.wait_for(agent.connected.wait(), 5)
         await wait_for(lambda: 42 in volumes())

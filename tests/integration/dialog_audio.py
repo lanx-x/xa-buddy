@@ -294,7 +294,7 @@ keywords=["quiz"]
             sock.bind(('127.0.0.1', 0))
             addr = '127.0.0.1:%d' % sock.getsockname()[1]
         base = 'http://' + addr
-        env = dict(XA_SKILL_GRANTS='{"quiz":["play_media"]}',NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
+        env = dict(NO_PROXY="*", PATH=os.environ['PATH'], XA_AUDIO_BASE_URL=base, HOME=tmp)
         server = subprocess.Popen([ROOT / 'target/debug/xa-server', '--bind', addr,
                                    '--data-dir', 'data', '--skills-dir', 'skills'], cwd=tmp, env=env)
         try:
@@ -310,6 +310,11 @@ keywords=["quiz"]
                 await asyncio.sleep(.1)
             else:
                 raise AssertionError('skill startup failed')
+            req = urllib.request.Request(base + '/api/v1/skills/quiz/permissions',
+                data=json.dumps(dict(version='0.1.0', permissions=['play_media'])).encode(),
+                method='PUT', headers={'Content-Type':'application/json'})
+            granted = json.loads(await asyncio.to_thread(fetch, req))
+            assert granted['granted_permissions'] == ['play_media']
             await exercise(base)
         finally:
             server.terminate()

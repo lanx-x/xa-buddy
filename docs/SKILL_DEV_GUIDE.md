@@ -125,7 +125,7 @@ gua-skill/
     └── index.html
 ```
 
-> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RUNTIME=python`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。仓库安装不会覆盖现有技能。
+> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RUNTIME=python`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。集市安装不会覆盖现有技能。
 
 ## 2. `skill.toml` 规范
 
@@ -134,7 +134,7 @@ id = "gua-skill"                      # 唯一 ID（字母/数字/-/_，最长 6
 name = "买瓜技能"                       # 界面展示名称
 version = "0.1.0"                     # 语义化版本号
 description = "测试自定义语音回复技能"
-permissions = []
+permissions = []                      # 可选：向 Core 申请的额外权限，见下表
 icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
 # runtime = "python"               # Python 技能必填，原生技能省略
 # setup = "uv sync --frozen"          # 可选，在技能目录执行的初始化命令（最长 300s）
@@ -147,6 +147,25 @@ keywords = ["这瓜保熟吗"]               # 命中即触发并同步到音箱
 regex = []                            # 可选：POSIX 扩展正则表达式（多字节汉字后接 ?/+/* 须加括号如 (换)?）
 wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词
 ```
+
+### 2.1 `permissions` 可选值
+
+`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下六种：
+
+| 权限值 | 含义 | 适用操作 |
+| --- | --- | --- |
+| `proactive` | 主动操作：不依赖用户语音请求即可向音箱发起操作 | 面板或后台调用 `POST /actions`；Cron / Event 回调返回非空动作；建立实时 PCM 通道。此权限不包含其他动作权限。 |
+| `play_media` | 持久媒体播放：创建、替换或续播媒体会话 | `play_media` 动作，例如播放音乐、电台及媒体回调中的自动切歌。 |
+| `media_control` | 播放控制：操作已有播放状态 | `pause`、`resume`、`stop` 动作；不包含启动新媒体播放。 |
+| `set_volume` | 音量控制：修改音箱的绝对音量 | `set_volume` 动作，范围为 0 到 100。 |
+| `send_udp` | 局域网 UDP 发包：通过服务端或支持该能力的音箱发出数据报 | `send_udp` 动作，例如 Wake-on-LAN；仍受 UDP 地址、端口、数据长度与设备能力限制。 |
+| `pcm_stream` | 实时 PCM 播放：将技能产生的音频数据实时送往音箱 | `WS /speaker/{device_id}/stream`，必须同时拥有 `proactive`；不代表读取音箱麦克风的权限。 |
+
+这些权限彼此独立，不能相互替代；只声明实际需要的权限，不支持通配符或隐式的权限包含关系。其他字符串不是当前 Core 定义的权限，不会使技能获得额外能力。
+
+**基础能力无需配置额外权限**：在语音回调中返回 `speak`（文字播报）或 `play_audio`（短音频回复，包括合法的 URL、文件及 HTTP 取流来源），以及正常注册触发词、查询设备、读取本技能配置等。因此，普通语音问答技能可以使用空数组。
+
+声明权限并不等于获得授权。外部技能还须在 WebUI 中由用户逐项授权。主动操作与动作权限如何组合，见第 5.2 节「权限与主动操作」。
 
 ## 3. 运行时环境变量
 
@@ -356,19 +375,41 @@ def on_cron(req, config):
 
 Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md)。
 
-把 `permissions = ["proactive", "play_media", "media_control"]` 写在 `skill.toml` 顶层、首个表之前。外部技能默认只有基础语音回复，其他操作须由部署者额外授权。服务端取声明与授权的交集。内置目录里的技能默认使用清单声明，显式配置同名授权时也会取交集。只把可信技能放入内置目录。权限控制覆盖服务端接口，子进程仍能使用所在系统开放的文件与网络资源。
+权限的完整列表见第 2.1 节「`permissions` 可选值」。服务端实际允许的额外权限为技能清单声明与用户授权的交集。可信内置目录中的技能默认获得清单声明的权限，用户显式设置后也取交集。不要把不可信技能放入内置目录。
 
-在 Compose 的 `.env` 中按需设置并重建容器。原生运行时导出同名环境变量。下例演示自定义技能如何申请主动权限。该权限也允许后台发起操作，仅授予可信且确实需要的技能。
+在 WebUI 的「技能中心 → 已安装 → 权限管理」中选择允许的操作并保存。安装新技能后会提示授权，未选择的权限保持拒绝；授权或撤销无须重启服务，已开始的播放等操作不会因此自动停止。授权保存在服务端数据目录，由 WebUI 统一管理。
 
-```dotenv
-XA_SKILL_GRANTS='{"my-player":["proactive","media_control","play_media"]}'
-```
+#### 不同调用场景的权限要求
 
-- 语音、媒体、Cron 和 Event 回调直接返回动作，处理失败时丢弃整组。可用 `MediaSession` 读取预留的媒体编号。
-- 面板和后台主动操作均需要 `proactive` 以及各个动作的权限，并遵守勿扰。
-- 面板和后台任务用 `POST /actions`，例如 `{"device_id":"default","actions":[{"type":"speak","text":"今日没有安排"}]}`。成功响应含可选 `media_session_id`。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。
+| 调用场景 | 所需权限 |
+| --- | --- |
+| 语音回调 `/invoke/voice` | `speak`、`play_audio` 不需要额外权限；其余动作需要各自对应的权限，不需要 `proactive`。 |
+| 媒体回调 `/invoke/media` | 当前媒体会话的续播、恢复只允许返回一个 `play_media` 动作（需要 `play_media`，无需 `proactive`）或空数组。焦点丢失只能返回空数组。 |
+| Cron / Event 回调 | 不执行动作（例如刷新缓存、记录事件）无需额外权限；返回非空动作需要 `proactive` 加上各动作对应的权限。 |
+| 面板或后台调用 `POST /actions` | 始终需要 `proactive`，即使只执行 `speak` 或 `play_audio`；其他动作还需要各自的权限。 |
+| 实时 PCM WebSocket | 需要 `proactive` 和 `pcm_stream`；普通 HTTP 音频回复与媒体取流不需要 `pcm_stream`。 |
+
+例如，语音命令“把音量调到 30”只需要 `set_volume`；同一技能如果要在面板上直接调节音量，则还需要 `proactive`。
+
+#### 常见技能的最小权限配置
+
+| 技能用途 | `skill.toml` 中的权限声明 |
+| --- | --- |
+| 语音问答、短音频回复 | `permissions = []` |
+| 定时文字提醒 | `permissions = ["proactive"]` |
+| 语音调整音量 | `permissions = ["set_volume"]` |
+| 面板调整音量 | `permissions = ["proactive", "set_volume"]` |
+| 语音点播与自动连播 | `permissions = ["play_media"]` |
+| 完整音乐面板（播放、暂停、恢复、停止） | `permissions = ["proactive", "play_media", "media_control"]` |
+| 面板发送 Wake-on-LAN | `permissions = ["proactive", "send_udp"]` |
+| 主动实时 PCM 音频播放 | `permissions = ["proactive", "pcm_stream"]` |
+
+#### 执行约束
+
+- 语音、媒体、Cron 和 Event 回调直接返回动作。可用 `MediaSession` 读取预留的媒体编号。服务端在执行前检查整组动作的权限，任意一项未授权则整组不执行；执行中途失败时，已完成的操作不会回滚。
+- 面板和后台主动操作均遵守勿扰。调用 `POST /actions`，例如 `{"device_id":"default","actions":[{"type":"speak","text":"今日没有安排"}]}`。成功响应含可选 `media_session_id`。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。
 - `PUT /triggers` 更新该技能的动态触发词，例如 `{"keywords":["听新闻"],"regex":[]}`。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 `Triggers::update`。
-- 独立的实时 PCM 通道 `WS /speaker/{device_id}/stream` 需要 `proactive` 和 `pcm_stream`。普通语音、媒体回调和音频取流均使用 HTTP。
+- 权限控制只约束经 Core 执行的操作，不是操作系统沙箱。技能子进程仍能使用所在系统开放的文件与网络资源；仅安装可信技能，并按需授权。
 
 ## 6. 最小可运行示例（Rust / Go / Python）
 
@@ -473,7 +514,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o gua-skill/bin/gua-skill main.g
 
 在部署目录的 `.env` 中设置 `XA_RUNTIME=python`，执行 `docker compose pull && docker compose up -d`。该镜像包含完整的 Python 3.12 运行环境。原生部署请将 `python3` 和 `uv` 加入服务端的 `PATH`。
 
-Python 技能统一在 `skill.toml` 顶层声明 `runtime = "python"`。发布到技能仓库时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
+Python 技能统一在 `skill.toml` 顶层声明 `runtime = "python"`。发布到技能集市时，在索引中保留相同的 `runtime` 字段。平台键 `any` 只表示跨平台。服务端安装时以包内清单为准，检查 PATH 中的可执行文件。具体版本和依赖仍由项目管理。
 
 #### 方式 1：纯标准库脚本（零依赖，需 `chmod +x bin/gua-skill`）
 
@@ -772,9 +813,9 @@ print(json.dumps({
 </html>
 ```
 
-## 10. 提交技能到官方仓库（Skill Registry）
+## 10. 提交技能到技能集市（Skill Registry）
 
-如果你开发的技能希望分享给其他用户，可以将其提交到官方技能仓库 [lanx-x/xa-buddy-registry](https://github.com/lanx-x/xa-buddy-registry)。合并后，GitHub Actions 会自动生成并发布索引至 `https://lanx-x.github.io/xa-buddy-registry/index.json`，所有用户的 `xa-server` 控制台「技能中心 → 技能仓库」即可按宿主机架构自动匹配、校验 SHA-256 并一键安装。
+如果你开发的技能希望分享给其他用户，可以将其提交到技能集市 [lanx-x/xa-buddy-registry](https://github.com/lanx-x/xa-buddy-registry)。合并后，GitHub Actions 会自动生成并发布索引至 `https://lanx-x.github.io/xa-buddy-registry/index.json`，所有用户的 `xa-server` 控制台「技能中心 → 技能集市」即可按宿主机架构自动匹配、校验 SHA-256 并一键安装。
 
 ### 1) 需要构建哪些平台的产物
 
@@ -793,10 +834,10 @@ print(json.dumps({
 
 - 每个平台的 `.zip` 解压后根目录（或一级子目录）需包含 `skill.toml`、可执行文件（与 `entrypoint` 一致且保留 `+x`）及可选的 `ui/`。
 - 单个 `.zip` 不超过 `64 MiB`（解压后不超过 `128 MiB`）。
-- 每次发布提高 `version` 的 SemVer 优先级，索引、ZIP 内 `skill.toml` 的 `id` 和 `version` 必须一致。可声明 `min_server_version = "0.1.7"`，同时写入仓库索引和包内清单。
+- 每次发布提高 `version` 的 SemVer 优先级，索引、ZIP 内 `skill.toml` 的 `id` 和 `version` 必须一致。可声明 `min_server_version = "0.1.7"`，同时写入集市索引和包内清单。
 - 每个资产必须有 SHA-256。建议在 GitHub Release 中同时上传 `checksums.txt`（`sha256sum *.zip > checksums.txt`），Registry 构建脚本会自动读取校验和。
 
-更新前，服务端会比较新旧包的 `permissions`。新增权限必须已在 `XA_SKILL_GRANTS` 中显式授权，否则保持原程序运行并报告所缺权限。持久化数据请放在 `XA_DATA_DIR` 指向的技能数据目录中，避免写入会被整体替换的程序目录。安装或启动失败只恢复程序，`setup` 和新进程对持久化数据的写入会保留。
+更新前，服务端会比较新旧包的 `permissions`。未授权的新增权限会阻止更新并保留原程序。在已安装技能的「权限管理」中确认新版申请的权限后重新发起更新。持久化数据请放在 `XA_DATA_DIR` 指向的技能数据目录中，避免写入会被整体替换的程序目录。安装或启动失败只恢复程序，`setup` 和新进程对持久化数据的写入会保留。
 
 ### 3) 提交清单到 `xa-buddy-registry`
 

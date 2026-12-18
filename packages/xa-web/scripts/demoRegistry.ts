@@ -33,7 +33,7 @@ export async function loadDemoRegistry(): Promise<RemoteSourceCatalog> {
     throw new Error('Invalid or empty official skill registry')
   }
   const source = {
-    id: 'official', name: index.name, url: registryUrl, description: index.description,
+    id: 'official', name: '技能集市', url: registryUrl, description: index.description,
     updated_at: index.updated_at, enabled: true, builtin: true, ok: true,
   }
   const skills = index.skills.map(({ assets, ...entry }) => {

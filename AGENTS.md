@@ -51,7 +51,7 @@ Runtime data (`data/`) is local state and must never be committed.
   - **音箱助手** (`AgentBackend` + `xa-agent`) connects outbound to one server. It supports three switchable input providers, PCM streaming and local ubus control. Standby unmounts hooks and stops polling while retaining the management connection.
 - **Microkernel + Subprocess Skills**:
   - `xa-server` spawns each enabled skill as an independent localhost HTTP subprocess (`xa-skill-sdk`), proxies `/skills/<id>/api/*` and `/skills/<id>/ui/*`, dispatches voice triggers & playback events, and enforces global DND + arbitration (`src/speaker/mod.rs`).
-  - Voice and media HTTP responses carry actions. The server validates the whole sequence and binds file, private stream or URL sources. Declare extra permissions in skill.toml and grant custom skills explicitly via XA_SKILL_GRANTS.
+  - Voice and media HTTP responses carry actions. The server validates the whole sequence and binds file, private stream or URL sources. Declare extra permissions in skill.toml and grant custom skills explicitly in WebUI.
   - Dynamic triggers (e.g., `radio` favorites, `rules` entries) are published via `Triggers::update` and synced to `xa-agent` for zero-leakage hook interception.
 - **Embedded Web UI (`xa-web`)**:
   - Built into `packages/xa-web/dist` and embedded directly into `xa-server` via `rust-embed`.

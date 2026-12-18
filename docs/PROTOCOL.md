@@ -104,6 +104,8 @@ regex = ["^播放(.+)$"]
 # 标准 JSON Schema 定义
 ```
 
+清单顶层的 `permissions` 为可选字符串数组，省略即为空。当前 Core 定义六种额外权限：`proactive`（主动操作）、`play_media`（持久媒体播放）、`media_control`（暂停、恢复、停止）、`set_volume`（音量控制）、`send_udp`（局域网 UDP 发包）、`pcm_stream`（实时 PCM 播放）。声明不等于授权，各调用场景及权限组合见[技能开发指南](SKILL_DEV_GUIDE.md#21-permissions-可选值)。
+
 ### 2.3 Core 注入给 Skill 进程的环境变量
 - `XA_SKILL_ID`：当前 Skill ID
 - `XA_SKILL_LISTEN_ADDR`：Core 分配的本机回环监听地址
@@ -254,7 +256,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 | 项目 | 约定与现状 |
 | --- | --- |
-| 技能权限 | 服务端按技能实例授权。语音使用基础回复或已授权动作，媒体回调受当前会话限制。面板与后台统一使用 `proactive` 加动作权限，遵守勿扰。主动授权意味着技能可自行发起操作。 |
+| 技能权限 | 服务端按技能实例授权。语音使用基础回复或已授权动作，媒体回调受当前会话限制。面板与后台统一使用 `proactive` 加动作权限，遵守勿扰。主动授权意味着技能可自行发起操作。管理员通过 WebUI 或 `PUT /api/v1/skills/{id}/permissions`（提交当前 `version`、可选 `pending_version` 和完整 `permissions` 数组）保存授权；服务端只接受当前清单或已下载校验的待更新清单中的权限。 |
 | 实时 PCM | 现有 `WS /speaker/{device_id}/stream` 是单独的实时输入扩展，需要 `proactive` 和 `pcm_stream`。普通音频回复不依赖它。 |
 | 部署边界 | 只安装可信技能。技能接口权限约束经 server 执行的动作，无法隔离同机进程、文件和网络。管理端与推送接口使用各自的访问设置。 |
 
@@ -275,31 +277,31 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
   - `PUT /api/v1/devices/{id}/mode` 选择接入方式，提交 `{"mode":"agent"}` 或 `{"mode":"cloud"}`。音箱通过绑定账号或助手连接自动添加。
   - `DELETE /api/v1/devices/{id}`：解绑设备
   - `POST /api/v1/devices/{id}/test-tts`：发送测试语音
-- **技能管理与官方仓库**
+- **技能管理与技能集市**
   - `GET /api/v1/skills`：获取所有已安装 Skill 清单、运行状态、图标、UI 挂载路径与 `config_schema`
   - `GET /skills/{id}/icon`：读取 Skill 包内声明的本地图标静态资源
   - `POST /api/v1/skills/install`：上传 `.zip` 包或触发扫描 `skills/` 目录热安装
   - `POST /api/v1/skills/{id}/enable` / `disable`：热启停 Skill 子进程并更新路由
   - `PUT /api/v1/skills/{id}/config`：保存配置并触发 Skill 热重载
   - `DELETE /api/v1/skills/{id}?purge_data=false`：卸载 Skill（可选清理 `data/skills/{id}/`）
-  - `GET /api/v1/skill-sources` 列出技能源，控制台仅支持官方仓库。
-  - `GET /api/v1/skill-sources/catalog` 读取仓库缓存并重新计算 `installed_version`、`has_update` 和 `blocked_reason`。无缓存时拉取，指定 `?refresh=true` 主动刷新。
-  - `POST /api/v1/skill-sources/install` 提交 `{"id":"weather","version":"1.0.0"}`，由服务端从仓库索引选择安装包。仅用于首次安装，成功返回 `201`。已安装记录的 `source` 分为 `registry`、`custom` 和 `builtin`。
+  - `GET /api/v1/skill-sources` 列出技能源，控制台仅支持技能集市。
+  - `GET /api/v1/skill-sources/catalog` 读取集市缓存并重新计算 `installed_version`、`has_update` 和 `blocked_reason`。无缓存时拉取，指定 `?refresh=true` 主动刷新。
+  - `POST /api/v1/skill-sources/install` 提交 `{"id":"weather","version":"1.0.0"}`，由服务端从集市索引选择安装包。仅用于首次安装，成功返回 `201`。已安装记录的 `source` 分为 `registry`、`custom` 和 `builtin`。
 
 #### 更新管理
 
-以下接口使用管理端鉴权。查询只读本地状态。检查时并行读取 [服务端发布索引](https://lanx-x.github.io/xa-buddy/version.json) 和官方技能索引，每个请求限时 10 秒。版本比较使用 SemVer，仅提示优先级更高的正式版，忽略构建标识的差异。
+以下接口使用管理端鉴权。查询只读本地状态。检查时并行读取 [服务端发布索引](https://lanx-x.github.io/xa-buddy/version.json) 和技能索引，每个请求限时 10 秒。版本比较使用 SemVer，仅提示优先级更高的正式版，忽略构建标识的差异。
 
 | 请求 | 行为 |
 | --- | --- |
 | `GET /api/v1/updates` | 返回 `auto_check`、`last_checked`、`error`、`current`、`native_asset`、`latest`、`server_update`、`skills`、`agents`、`jobs` |
 | `PUT /api/v1/updates` | 提交 `{"auto_check":false}` 保存自动检查设置，返回更新概览 |
 | `POST /api/v1/updates/check` | 立即检查并返回概览，部分失败时保留对应缓存并填写 `error`。`last_checked` 记录最近一次全部成功的时间 |
-| `POST /api/v1/skills/{id}/update` | 提交 `{"version":"1.0.1"}`，服务端按官方记录核对目标版本 |
+| `POST /api/v1/skills/{id}/update` | 提交 `{"version":"1.0.1"}`，服务端按记录核对目标版本 |
 | `POST /api/v1/skills/update-all` | 顺序更新检查通过的技能，跳过阻塞项，记录每项结果，单项失败时继续 |
 | `POST /api/v1/devices/{id}/update-agent` | 可提交 `{"server_url":"http://example.local:37890"}` 指定音箱可访问的服务端地址。架构和目标版本由服务端确定 |
 
-`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。`native_asset` 在支持的原生平台上给出服务端附件名，Docker 部署返回 `null`。Docker 服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的仓库技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 列出架构受支持、版本低于服务端且正在使用助手连接的在线音箱，含 `id`、`current`、`version` 和 `arch`。此处 `version` 为服务端的发布版本。检查不请求助手附件，确认更新后才获取对应程序并读取完整构建版本与 SHA-256。
+`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。`native_asset` 在支持的原生平台上给出服务端附件名，Docker 部署返回 `null`。Docker 服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的集市技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 列出架构受支持、版本低于服务端且正在使用助手连接的在线音箱，含 `id`、`current`、`version` 和 `arch`。此处 `version` 为服务端的发布版本。检查不请求助手附件，确认更新后才获取对应程序并读取完整构建版本与 SHA-256。
 
 更新任务受理后返回 `202`，目标不可用或正在执行时返回 `409`。`jobs` 记录本次服务端运行期间各目标的最近一次任务，字段为 `kind`（`skill` 或 `agent`）、`id`、`version`、`status`（`pending`、`completed`、`failed`）、`message`。实时事件 `update_available` 和 `update_checked` 通知客户端重新读取概览。`update_progress`、`update_completed`、`update_failed` 携带任务标识、版本和消息。助手 ACK 只表示已安排重启，服务端继续等待同一音箱的 `hello`，90 秒内收到匹配的完整版本和架构才确认成功。
 
@@ -307,11 +309,11 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 技能条目与包内 `skill.toml` 共用可选的顶层 `runtime` 字段。原生技能省略，Python 技能统一声明 `runtime = "python"`。平台匹配与运行环境独立，`any` 不代表已安装解释器。目录与已安装技能接口返回 `runtime` 和 `runtime_error`，后者为空表示运行环境检查通过。安装或更新 ZIP 时，服务端在覆盖现有技能前检查包内要求，缺少工具或不支持声明的运行环境时拒绝安装。
 
-技能仓库索引（默认官方源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
+技能集市索引（默认源：`https://lanx-x.github.io/xa-buddy-registry/index.json`）返回如下结构的 JSON 文档（资产 `url` 与图片 `icon` 均支持相对路径，自动基于索引 URL 解析）：
 ```json
 {
   "schema_version": 1,
-  "name": "xa-buddy 官方技能仓库",
+  "name": "技能集市",
   "description": "面向 xa-buddy 的社区与扩展技能集合",
   "updated_at": "2026-12-15T14:00:00Z",
   "skills": [

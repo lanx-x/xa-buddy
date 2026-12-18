@@ -40,8 +40,7 @@ keywords = ["{name}"]
         port = sock.getsockname()[1]
     addr = f"127.0.0.1:{port}"
     base = "http://" + addr
-    grants = {"denied": ["proactive"]}
-    env = dict(PATH=os.environ["PATH"], HOME=str(root), NO_PROXY="*", XA_SKILL_GRANTS=json.dumps(grants))
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), NO_PROXY="*")
     server = subprocess.Popen([ROOT / "target/debug/xa-server", "--bind", addr, "--skills-dir", "skills"],
                               cwd=root, env=env)
     connection = None
@@ -55,6 +54,9 @@ keywords = ["{name}"]
                 except URLError:
                     pass
                 await asyncio.sleep(.1)
+        granted = await asyncio.to_thread(request, base + "/api/v1/skills/denied/permissions",
+                                          {"version": "1", "permissions": ["proactive"]}, "PUT")
+        assert granted["granted_permissions"] == ["proactive"]
         agent = MockAgentState("fixture")
         connection = asyncio.create_task(agent.connect(port))
         await asyncio.wait_for(agent.connected.wait(), 5)

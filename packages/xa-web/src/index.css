@@ -413,9 +413,28 @@ aside.xa-sidebar > div { border-color: var(--divider); }
 .xa-skill-card > .border-t { border-color: var(--divider); }
 .xa-skill-card { container-type: inline-size; }
 .xa-skill-card button { white-space: nowrap; }
+/* Keep the common actions together and the primary panel/delete action aligned
+   to the card's trailing edge, regardless of optional permissions. */
+.xa-skill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+}
+.xa-skill-actions-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: inherit;
+}
+.xa-skill-action-end { margin-inline-start: auto; flex: none; }
+
 @container (max-width: 335px) {
-  .xa-skill-card > .border-t { gap: 6px; }
-  .xa-skill-card > .border-t button.xa-action { padding-inline: 6px; }
+  .xa-skill-card > .border-t, .xa-skill-actions { gap: 6px; }
+  .xa-skill-card > .border-t button.xa-action, .xa-skill-actions button.xa-action { padding-inline: 6px; }
 }
 html[data-theme="dark"] .xa-skill-card {
   background: #1b2127;
@@ -456,6 +475,8 @@ html[data-theme="dark"] .xa-skill-frame { background-color: #111519; color-schem
 .xa-dialog-device { --limit: 720px; }
 .xa-dialog-install { --limit: 840px; }
 .xa-dialog-config { --limit: 960px; }
+.xa-dialog-permissions { --limit: 560px; }
+html[data-theme="dark"] .xa-dialog-permissions .divide-slate-200 > :not(:last-child) { border-color: var(--divider); }
 .xa-dialog-logs { --limit: 1160px; }
 .xa-dialog::backdrop { background: rgb(12 21 33 / 44%); backdrop-filter: blur(2px); }
 html[data-theme="dark"] .xa-dialog::backdrop { background: rgb(0 0 0 / 62%); }

@@ -2,6 +2,7 @@ import { useUpdates, UpdateSettings, UpdateDialog } from './Updates'
 import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
 import Modal from './Modal'
+import SkillPermissions, { PermissionButton, PermissionStatus, missingPermissions } from './SkillPermissions'
 import NavIcon, { hasArtwork } from './PanelIcon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SkillFrame from './SkillFrame'
@@ -63,10 +64,10 @@ function routeToPath(tab: NavTab): string {
   return `/${tab}`
 }
 
-const activityLabels: Record<string,string> = {
+const activityLabels: Record<string, string> = {
   processing: '正在处理', answering: '正在回答', awaiting_follow_up: '等待你继续说话', announcing: '正在播报',
 }
-const capNames: Record<string,string> = {
+const capNames: Record<string, string> = {
   native_tts: '文字播报', media_url: '网络音频', pcm_stream: '实时音频', send_udp: '局域网发包', reopen_mic: '免唤醒连续对话',
 }
 
@@ -346,6 +347,7 @@ export default function App() {
   }, [disabledOpen])
 
   // Skill config & trigger editor modal state
+  const [permissionSkill, setPermissionSkill] = useState<SkillSummary | null>(null)
   const [editingSkill, setEditingSkill] = useState<SkillSummary | null>(null)
   const [configObj, setConfigObj] = useState<Record<string, unknown>>({})
   const [configText, setConfigText] = useState('')
@@ -450,10 +452,10 @@ export default function App() {
           setRegistryHostPlatform(data.host_platform)
         }
       } else {
-        showToast('error', (await res.json()).error || '无法读取技能仓库')
+        showToast('error', (await res.json()).error || '无法读取技能集市')
       }
     } catch {
-      showToast('error', '无法读取技能仓库')
+      showToast('error', '无法读取技能集市')
     } finally {
       setLoadingCatalog(false)
       reloadUpdates()
@@ -571,8 +573,8 @@ export default function App() {
       const data = JSON.parse((e as MessageEvent).data)
       const label = data.stage === 'suppressed' ? '已接管小爱对话'
         : data.stage === 'hook_ready' ? '语音拦截已就绪'
-        : data.stage === 'wake_detected' ? '检测到唤醒词'
-        : '语音拦截异常'
+          : data.stage === 'wake_detected' ? '检测到唤醒词'
+            : '语音拦截异常'
       const detail = data.stage === 'wake_detected' && data.detail ? `（${data.detail}）` : ''
       push('preempt_event', `[${data.device_id}] ${label}${detail}`, data)
     })
@@ -966,6 +968,16 @@ export default function App() {
       })
       if (res.ok) {
         showToast('success', `已安装技能包： ${file.name}`)
+        const installed: SkillSummary[] = await res.json()
+        setSkills(installed)
+        const needsReview = installed.find(s => missingPermissions(s).length &&
+          !skills.some(old => old.id === s.id && old.version === s.version &&
+            missingPermissions(old).join() === missingPermissions(s).join()))
+        if (needsReview) {
+          setShowAddSkillModal(false)
+          setSkillView('installed')
+          setPermissionSkill(needsReview)
+        }
         loadSkills()
         reloadUpdates()
       } else {
@@ -1019,6 +1031,13 @@ export default function App() {
       })
       if (res.ok) {
         showToast('success', `已安装技能：${item.name} (v${item.version})`)
+        const result: { skills: SkillSummary[] } = await res.json()
+        setSkills(result.skills)
+        const installed = result.skills.find(s => s.id === item.id)
+        if (installed && missingPermissions(installed).length) {
+          setSkillView('installed')
+          setPermissionSkill(installed)
+        }
         await loadSkills()
         await loadRemoteCatalog()
       } else {
@@ -1383,30 +1402,30 @@ export default function App() {
                 技能面板
               </div>
               {panelSkills.map((s) => {
-                  const isPanelActive = tab === `panel:${s.id}`
-                  return (
-                    <button
-                      key={s.id}
-                      onClick={() => {
-                        setDrawerSkill(null)
-                        navigate(`panel:${s.id}`)
-                      }}
-                      aria-current={isPanelActive ? 'page' : undefined}
-                      className={`w-full flex items-center justify-between px-3.5 py-2 rounded-md text-sm font-semibold transition cursor-pointer ${isPanelActive
-                        ? 'xa-nav-active'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                        }`}
-                    >
-                      <NavIcon name={s.id} />
-                      <span className="truncate">{s.name}</span>
-                      {(!s.enabled || s.status !== 'running') && (
-                        <span className="ml-auto shrink-0 text-[11px] text-slate-500">
-                          {!s.enabled ? '已停用' : s.status === 'error' ? '异常' : s.status === 'installing' ? '安装中' : '启动中'}
-                        </span>
-                      )}
-                    </button>
-                  )
-                })}
+                const isPanelActive = tab === `panel:${s.id}`
+                return (
+                  <button
+                    key={s.id}
+                    onClick={() => {
+                      setDrawerSkill(null)
+                      navigate(`panel:${s.id}`)
+                    }}
+                    aria-current={isPanelActive ? 'page' : undefined}
+                    className={`w-full flex items-center justify-between px-3.5 py-2 rounded-md text-sm font-semibold transition cursor-pointer ${isPanelActive
+                      ? 'xa-nav-active'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                  >
+                    <NavIcon name={s.id} />
+                    <span className="truncate">{s.name}</span>
+                    {(!s.enabled || s.status !== 'running') && (
+                      <span className="ml-auto shrink-0 text-[11px] text-slate-500">
+                        {!s.enabled ? '已停用' : s.status === 'error' ? '异常' : s.status === 'installing' ? '安装中' : '启动中'}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
             </div>
           )}
 
@@ -1426,9 +1445,6 @@ export default function App() {
               </span>
               <span className="text-[11px] text-slate-400">↗</span>
             </a>
-            <div className="px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              界面风格
-            </div>
             <div className="grid grid-cols-3 gap-1.5 bg-slate-100/80 p-1 rounded-md">
               {THEMES.map((t) => (
                 <button
@@ -2018,7 +2034,7 @@ export default function App() {
                           aria-pressed={skillView === 'registry'}
                           onClick={() => setSkillView('registry')}
                         >
-                          技能仓库
+                          技能集市
                         </button>
                       </div>
                       {skillView === 'installed' ? (
@@ -2036,7 +2052,7 @@ export default function App() {
                         </div>
                       ) : (
                         <button onClick={() => loadRemoteCatalog(true)} disabled={loadingCatalog} className="xa-action secondary">
-                          {loadingCatalog ? '刷新中...' : '刷新仓库'}
+                          {loadingCatalog ? '刷新中...' : '刷新集市'}
                         </button>
                       )}
                     </div>
@@ -2054,9 +2070,9 @@ export default function App() {
                                 <p>暂无已启用的技能，可从下方「已停用」中选择启用。</p>
                               ) : (
                                 <>
-                                  <p>尚未安装技能，可从仓库安装或添加本地技能。</p>
+                                  <p>尚未安装技能，可从集市安装或添加本地技能。</p>
                                   <button className="xa-action secondary" onClick={() => setSkillView('registry')}>
-                                    浏览技能仓库
+                                    浏览技能集市
                                   </button>
                                 </>
                               )}
@@ -2079,7 +2095,7 @@ export default function App() {
                                               v{s.version}
                                             </span>
                                           </div>
-                                          <div className="flex items-center gap-1.5 mt-0.5">
+                                          <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                                             <span
                                               className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${s.status === 'running'
                                                 ? 'bg-emerald-100 text-emerald-700'
@@ -2102,6 +2118,7 @@ export default function App() {
                                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">预置</span>
                                             )}
                                             <RuntimeBadge runtime={s.runtime} />
+                                            <PermissionStatus skill={s} />
                                             {s.triggers_customized && (
                                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-100 text-accent-700 font-medium">
                                                 已自定义关键词
@@ -2142,36 +2159,41 @@ export default function App() {
                                     )}
                                   </div>
 
-                                  <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
-                                    <button
-                                      onClick={() => toggleSkill(s)}
-                                      className="xa-action danger"
-                                    >
-                                      停用
-                                    </button>
-                                    <button
-                                      onClick={() => openSkillConfig(s)}
-                                      className="xa-action secondary"
-                                    >
-                                      配置与关键词
-                                    </button>
-                                    <button
-                                      onClick={() => {
-                                        setSkillLogsAutoRefresh(true)
-                                        setLogModalSkill(s)
-                                      }}
-                                      className="xa-action secondary"
-                                    >
-                                      日志
-                                    </button>
+                                  <div className="xa-skill-actions">
+                                    <div className="xa-skill-actions-main">
+                                      <button
+                                        onClick={() => toggleSkill(s)}
+                                        className="xa-action danger"
+                                      >
+                                        停用
+                                      </button>
+                                      <button
+                                        onClick={() => openSkillConfig(s)}
+                                        className="xa-action secondary"
+                                        title="配置与关键词"
+                                        aria-label="配置与关键词"
+                                      >
+                                        配置
+                                      </button>
+                                      <button
+                                        onClick={() => {
+                                          setSkillLogsAutoRefresh(true)
+                                          setLogModalSkill(s)
+                                        }}
+                                        className="xa-action secondary"
+                                      >
+                                        日志
+                                      </button>
+                                      <PermissionButton skill={s} onClick={() => setPermissionSkill(s)} />
+                                    </div>
                                     {s.ui_mount && s.status === 'running' && (
                                       <button
                                         aria-expanded={drawerSkill?.id === s.id}
                                         aria-controls="skill-side-panel"
                                         onClick={() => setDrawerSkill(current => current?.id === s.id ? null : s)}
-                                        className="xa-action ml-auto"
+                                        className="xa-action xa-skill-action-end"
                                       >
-                                        {drawerSkill?.id === s.id ? '收起面板' : '打开面板 ↗'}
+                                        {drawerSkill?.id === s.id ? '收起面板' : '打开面板'}
                                       </button>
                                     )}
                                   </div>
@@ -2223,6 +2245,7 @@ export default function App() {
                                                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">预置</span>
                                               )}
                                               <RuntimeBadge runtime={s.runtime} />
+                                              <PermissionStatus skill={s} />
                                               {s.triggers_customized && (
                                                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-accent-50 text-accent-600 font-medium">
                                                   已自定义关键词
@@ -2258,24 +2281,27 @@ export default function App() {
                                       )}
                                     </div>
 
-                                    <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100">
-                                      <button
-                                        onClick={() => toggleSkill(s)}
-                                        disabled={!!s.runtime_error}
-                                        className="xa-action"
-                                      >
-                                        启用
-                                      </button>
-                                      <button
-                                        onClick={() => openSkillConfig(s)}
-                                        className="xa-action secondary"
-                                      >
-                                        配置
-                                      </button>
+                                    <div className="xa-skill-actions">
+                                      <div className="xa-skill-actions-main">
+                                        <button
+                                          onClick={() => toggleSkill(s)}
+                                          disabled={!!s.runtime_error}
+                                          className="xa-action"
+                                        >
+                                          启用
+                                        </button>
+                                        <button
+                                          onClick={() => openSkillConfig(s)}
+                                          className="xa-action secondary"
+                                        >
+                                          配置
+                                        </button>
+                                        <PermissionButton skill={s} onClick={() => setPermissionSkill(s)} />
+                                      </div>
                                       {s.source !== 'builtin' && (
                                         <button
                                           onClick={() => setDeletingSkill(s)}
-                                          className="xa-action danger"
+                                          className="xa-action danger xa-skill-action-end"
                                         >
                                           删除
                                         </button>
@@ -2289,10 +2315,10 @@ export default function App() {
                         )}
                       </div>
                     ) : (
-                      <section className="space-y-4" aria-label="技能仓库">
+                      <section className="space-y-4" aria-label="技能集市">
                         {remoteSources.length === 0 ? (
                           <div className="px-4 py-5 text-center text-xs text-slate-500">
-                            {loadingCatalog ? '正在拉取官方技能仓库...' : '暂未获取到技能仓库数据，请点击「刷新仓库」重试。'}
+                            {loadingCatalog ? '正在拉取技能集市...' : '暂未获取到技能集市数据，请点击「刷新集市」重试。'}
                           </div>
                         ) : (
                           <div className="space-y-4">
@@ -2440,8 +2466,8 @@ export default function App() {
                             ) : (
                               <div className="px-4 py-5 text-center text-xs text-slate-500">
                                 {remoteSources.some((src) => src.ok)
-                                  ? '仓库暂无可用技能。'
-                                  : '无法连接技能仓库，请稍后刷新重试。'}
+                                  ? '集市暂无可用技能。'
+                                  : '无法连接技能集市，请稍后刷新重试。'}
                               </div>
                             )}
                           </div>
@@ -3126,7 +3152,7 @@ export default function App() {
                   <div className={activityView === 'events' ? 'space-y-3' : 'flex-1 min-h-0 flex flex-col gap-3'}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="inline-flex rounded-md bg-slate-100 p-1">
-                        {([['dialogs','对话记录'],['server_logs','系统日志'],['events','实时事件']] as const).map(([key,label]) =>
+                        {([['dialogs', '对话记录'], ['server_logs', '系统日志'], ['events', '实时事件']] as const).map(([key, label]) =>
                           <button key={key} onClick={() => setActivityView(key)} aria-pressed={activityView === key} className="xa-option">{label}</button>
                         )}
                       </div>
@@ -3594,6 +3620,17 @@ export default function App() {
           )
         })()}
 
+        {permissionSkill && (
+          <SkillPermissions skill={permissionSkill} onDismiss={() => setPermissionSkill(null)}
+            onHostChange={setDialogHost} onSaved={updated => {
+              setSkills(previous => previous.map(s => s.id === updated.id ? updated : s))
+              setPermissionSkill(null)
+              showToast('success', updated.pending_permissions && !missingPermissions(updated).length
+                ? '授权已保存，可重新发起技能更新' : '技能权限已保存')
+              loadSkills()
+            }} />
+        )}
+
         {/* Skill Config & Editable Triggers Modal */}
         {editingSkill && (
           <Modal size="config" onDismiss={() => setEditingSkill(null)} onHostChange={setDialogHost}>
@@ -3971,7 +4008,7 @@ curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
                   aria-pressed={skillLogStream === st}
                   className="xa-option xa-filter"
                 >
-                  {{all:'全部',stdout:'标准输出',stderr:'标准错误',system:'服务端'}[st]}
+                  {{ all: '全部', stdout: '标准输出', stderr: '标准错误', system: '服务端' }[st]}
                 </button>
               ))}
               <input

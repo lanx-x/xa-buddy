@@ -116,6 +116,10 @@ pub fn build_router(state: AppState) -> Router {
             put(api_deploy_skill_binary).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/v1/skills/{id}/enable", post(api_enable_skill))
+        .route(
+            "/api/v1/skills/{id}/permissions",
+            put(api_put_skill_permissions),
+        )
         .route("/api/v1/skills/{id}/disable", post(api_disable_skill))
         .route("/api/v1/skills/{id}/restart", post(api_restart_skill))
         .route(
@@ -750,6 +754,37 @@ async fn api_rescan_skills(State(state): State<AppState>, headers: HeaderMap) ->
     }
 }
 
+#[derive(Deserialize)]
+struct SkillPermissionsRequest {
+    version: String,
+    pending_version: Option<String>,
+    permissions: std::collections::HashSet<String>,
+}
+
+async fn api_put_skill_permissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SkillPermissionsRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    match state
+        .skills
+        .update_permissions(
+            &id,
+            &req.version,
+            req.pending_version.as_deref(),
+            req.permissions,
+        )
+        .await
+    {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
 async fn api_enable_skill(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1294,6 +1329,9 @@ async fn internal_action(
     {
         for (index, action) in req.actions.iter().enumerate() {
             if let VoiceAction::SendUdp { packet, .. } = action {
+                if !access.allows("proactive") || !access.allows("send_udp") {
+                    return json_error(StatusCode::FORBIDDEN, "skill permission revoked");
+                }
                 if let Err(e) = crate::speaker::server_udp(packet).await {
                     return json_error(
                         StatusCode::BAD_GATEWAY,
@@ -1519,7 +1557,7 @@ async fn api_upsert_skill_source(
     }
     json_error(
         StatusCode::FORBIDDEN,
-        "当前版本仅支持内置官方技能仓库，暂不支持新增或修改技能源",
+        "当前版本仅支持内置技能集市，暂不支持新增或修改技能源",
     )
 }
 
@@ -1533,7 +1571,7 @@ async fn api_delete_skill_source(
     }
     json_error(
         StatusCode::FORBIDDEN,
-        "当前版本仅支持内置官方技能仓库，暂不支持删除或禁用技能源",
+        "当前版本仅支持内置技能集市，暂不支持删除或禁用技能源",
     )
 }
 
@@ -1575,7 +1613,7 @@ async fn api_install_remote_skill(
         .flat_map(|s| s.skills)
         .find(|s| s.id == req.id && s.version == req.version && !s.installed)
     else {
-        return json_error(StatusCode::CONFLICT, "请刷新仓库并选择未安装的技能");
+        return json_error(StatusCode::CONFLICT, "请刷新集市并选择未安装的技能");
     };
     match tokio::spawn(async move { state.skills.install_catalog(&item, false).await })
         .await

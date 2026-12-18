@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { loadDemoPanels } from './scripts/demoPanels'
 import { loadDemoRegistry } from './scripts/demoRegistry'
 import { renderSkillGuideHtml } from './scripts/renderSkillGuide'
 
@@ -52,14 +53,28 @@ export default defineConfig(async () => {
   const isDemo = process.env.VITE_DEMO_MODE === 'true'
   const base = process.env.VITE_BASE_PATH || '/'
 
+  const registry = isDemo ? await loadDemoRegistry() : undefined
+  const panels = registry ? await loadDemoPanels(registry, base) : undefined
+  const demoAssets: Plugin = {
+    name: 'xa-demo-panels',
+    generateBundle() {
+      for (const [fileName, source] of panels?.assets ?? []) {
+        this.emitFile({ type: 'asset', fileName, source })
+      }
+    },
+  }
+
   return {
     base,
-    define: isDemo ? { __DEMO_REGISTRY__: JSON.stringify(await loadDemoRegistry()) } : {},
+    define: registry && panels ? {
+      __DEMO_REGISTRY__: JSON.stringify(registry),
+      __DEMO_INSTALLED__: JSON.stringify(panels.installed),
+    } : {},
     plugins: [
       react(),
       tailwindcss(),
       skillGuideMarkdownPlugin(),
-      ...(isDemo ? [demoFallbackPlugin()] : []),
+      ...(isDemo ? [demoAssets, demoFallbackPlugin()] : []),
     ],
     server: {
       port: 5173,

@@ -535,7 +535,9 @@ impl SpeakerRuntime {
         let total = prepared.len();
         for (index, (step, audio, udp_target)) in prepared.into_iter().enumerate() {
             async {
+                access.check(&step)?;
                 if source == TriggerSource::Proactive {
+                    anyhow::ensure!(access.allows("proactive"), "missing proactive permission");
                     anyhow::ensure!(
                         !is_in_dnd_window(&self.get_dnd(), Local::now().time()),
                         "dnd_active"

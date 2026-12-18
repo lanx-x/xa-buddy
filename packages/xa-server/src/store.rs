@@ -203,7 +203,7 @@ impl Default for VoiceEngineSettings {
 }
 
 pub const OFFICIAL_REGISTRY_ID: &str = "official";
-pub const OFFICIAL_REGISTRY_NAME: &str = "xa-buddy 官方技能仓库";
+pub const OFFICIAL_REGISTRY_NAME: &str = "技能集市";
 pub const OFFICIAL_REGISTRY_URL: &str = "https://lanx-x.github.io/xa-buddy-registry/index.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -250,6 +250,11 @@ pub struct SkillsStateRecord {
     /// User-customized voice/event triggers overriding `skill.toml` defaults per `skill_id`.
     #[serde(default)]
     pub trigger_overrides: HashMap<String, SkillTriggers>,
+    /// Explicit skill permissions granted by the administrator.
+    #[serde(default)]
+    pub grants: HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    pub pending_permissions: HashMap<String, crate::skills::PendingPermissions>,
 }
 
 #[derive(Debug, Clone)]

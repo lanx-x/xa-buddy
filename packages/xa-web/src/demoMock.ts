@@ -1,3 +1,4 @@
+import { createDemoPanelApi } from './demoPanelApi'
 import type {
   DeviceSummary,
   DndPolicy,
@@ -10,6 +11,7 @@ import type {
 } from './types'
 
 declare const __DEMO_REGISTRY__: RemoteSourceCatalog
+declare const __DEMO_INSTALLED__: SkillSummary[]
 
 declare global {
   interface Window {
@@ -60,6 +62,7 @@ class DemoEventSource extends EventTarget {
       this.onopen?.call(this as unknown as EventSource, ev)
       if (this.readyState === this.CLOSED) return
       this.dispatchEvent(ev)
+      if (this.url.includes('/skills/')) return
       const device_id = 'lx06-demo001'
       const turn = { device_id, session_id: 'demo-chat', dialog_id: 'demo-turn-1', text: '这瓜保熟吗' }
       const emit = (event_type: string, data: object) =>
@@ -267,11 +270,14 @@ export function installDemoMock() {
     },
   ]
 
-  const skills: SkillSummary[] = __DEMO_REGISTRY__.skills.filter(s => s.compatible && !s.runtime_error && !s.blocked_reason && s.version !== '0.0.0').slice(0, 2)
-    .map(({ id, name, description, icon, keywords }, i) => ({
-      id, name, description, icon, version: '0.0.0', source: 'registry', enabled: !i, status: i ? 'stopped' : 'running',
-      api_mount: '/skills/' + id + '/api/', triggers: { priority: 50, keywords, regex: [], events: [] },
-    }))
+  // Synthetic declarations for the demo's known skill types (not registry authorization).
+  const demoPermissions = (id: string): string[] => ({
+    schedule: ['proactive'], radio: ['proactive', 'play_media', 'media_control'],
+    wol: ['proactive', 'send_udp'], rules: ['media_control', 'set_volume', 'play_media', 'send_udp'],
+    music: ['proactive', 'play_media', 'media_control'], llm: ['proactive'],
+  } as Record<string, string[]>)[id] ?? []
+  const presets = new Map(__DEMO_INSTALLED__.map(skill => [skill.id, skill]))
+  const skills: SkillSummary[] = structuredClone(__DEMO_INSTALLED__)
   let autoCheck = true
   let checked = new Date(now - 3600000).toISOString()
   type DemoJob = { id: string; kind: string; version: string; status: string; message: string }
@@ -280,9 +286,10 @@ export function installDemoMock() {
     stream.dispatchEvent(new MessageEvent(event_type, { data: JSON.stringify({ event_type, ...job }) })))
   const catalog = () => __DEMO_REGISTRY__.skills.map(entry => {
     const installed = skills.find(s => s.id === entry.id)
-    return { ...entry, installed: !!installed, installed_version: installed?.version,
-      has_update: installed?.source === 'registry' && installed.version === '0.0.0' && entry.version !== '0.0.0',
-      blocked_reason: entry.blocked_reason || entry.runtime_error || (!entry.compatible ? '当前平台没有安装包' : null) }
+    return { ...entry, runtime_error: presets.has(entry.id) ? null : entry.runtime_error,
+      installed: !!installed, installed_version: installed?.version,
+      has_update: installed?.source === 'registry' && installed.version !== entry.version,
+      blocked_reason: entry.blocked_reason || (!presets.has(entry.id) && entry.runtime_error) || (!entry.compatible ? '当前平台没有安装包' : null) }
   })
   const overview = () => ({
     current: '0.1.7', native_asset: null, auto_check: autoCheck, last_checked: checked, error: null, server_update: true,
@@ -389,20 +396,35 @@ export function installDemoMock() {
   demoTurn(2,9510,'conversation','dialog.finished','本轮处理结束',{handled:true})
   pushLog('connection','xa_backend::cloud','连接中断，正在重试','WARN',{device_id:'l05b-demo002',backend:'cloud',ts_ms:now-30000})
 
+  const panelApi = createDemoPanelApi(devices, (id, event, data) => {
+    for (const stream of streams) {
+      if (stream instanceof DemoEventSource && stream.url === `/skills/${id}/api/events`) {
+        stream.dispatchEvent(new MessageEvent(event, { data: JSON.stringify(data) }))
+      }
+    }
+  })
+
   const demoFetch: typeof window.fetch = async (input, init) => {
     const rawUrl =
       typeof input === 'string'
         ? input
-        : input instanceof URL
-          ? input.toString()
+        : 'href' in input
+          ? input.href
           : input.url
     const parsed = new URL(rawUrl, window.location.origin)
     const path = parsed.pathname
-    const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase()
+    const method = (init?.method || (typeof input !== 'string' && 'method' in input ? input.method : 'GET')).toUpperCase()
 
     // Let non-API static assets pass through to real fetch
     if (!path.startsWith('/api/') && !path.startsWith('/skills/')) {
       return realFetch(input, init)
+    }
+
+    const panel = path.match(/^\/skills\/([^/]+)\/api(?:\/(.*))?$/)
+    if (panel) {
+      const skill = skills.find(s => s.id === panel[1] && s.enabled && s.status === 'running')
+      if (!skill) return jsonResp({ error: '技能未启用' }, 404)
+      return panelApi(skill.id, panel[2] || '', method, parsed.searchParams, await readJsonBody(init))
     }
 
     // ---- Core API ----
@@ -477,6 +499,7 @@ export function installDemoMock() {
           enabled: true,
           status: 'running',
           ui_mount: null,
+          permissions: ['proactive', 'set_volume'], granted_permissions: [],
           api_mount: '/skills/local-demo/api',
           triggers: {
             priority: 50,
@@ -487,7 +510,7 @@ export function installDemoMock() {
         })
       }
       pushLog('skill', 'xa_server::skills', 'installed custom skill zip local-demo (Demo)')
-      return jsonResp({ ok: true, id: 'local-demo' })
+      return jsonResp(skills)
     }
     if (path === '/api/v1/cloud/xiaomi/status' && method === 'GET') {
       return jsonResp({
@@ -588,7 +611,19 @@ export function installDemoMock() {
           if (agent) devices.find(d => d.device_id === id)!.agent_version = version
           else {
             const skill = skills.find(s => s.id === id)
-            if (skill) skill.version = version
+            if (skill) {
+              const declared = presets.get(id)?.permissions ?? demoPermissions(id)
+              const added = declared.filter(p => !skill.permissions.includes(p))
+              if (added.some(p => !skill.granted_permissions.includes(p))) {
+                skill.pending_permissions = { version, permissions: added }
+                Object.assign(job, { status: 'failed', message: '新版需要新增权限，请在技能中心授权后重试更新' })
+                emitUpdate('update_failed', job)
+                return
+              }
+              skill.version = version
+              skill.permissions = declared
+              skill.pending_permissions = null
+            }
           }
           Object.assign(job, { status: 'completed', message: '更新成功' })
           emitUpdate('update_completed', job)
@@ -602,7 +637,7 @@ export function installDemoMock() {
     if (path === '/api/v1/skill-sources/install' && method === 'POST') {
       const request = await readJsonBody(init)
       const entry = __DEMO_REGISTRY__.skills.find(s => s.id === request.id && s.version === request.version)
-      if (!entry?.compatible || entry.runtime_error || entry.blocked_reason) {
+      if (!entry?.compatible || (!presets.has(entry.id) && entry.runtime_error) || entry.blocked_reason) {
         return jsonResp({ error: entry?.blocked_reason || entry?.runtime_error || '没有可用的安装包' }, 400)
       }
       const { id, name, version, icon, description, keywords } = entry
@@ -610,8 +645,10 @@ export function installDemoMock() {
       if (existing) {
         return jsonResp({ error: '技能已安装' }, 409)
       } else {
-        skills.push({
+        const preset = presets.get(id)
+        skills.push(preset ? { ...structuredClone(preset), granted_permissions: [] } : {
           id, name, version, icon, description, source: 'registry', enabled: true, status: 'running',
+          permissions: demoPermissions(id), granted_permissions: [],
           api_mount: `/skills/${id}/api/`, triggers: { priority: 50, keywords, regex: [], events: [] },
         })
       }
@@ -695,12 +732,22 @@ export function installDemoMock() {
     }
 
     // Skill lifecycle & logs
-    const skillActionMatch = path.match(/^\/api\/v1\/skills\/([^/]+)\/(enable|disable|restart|logs|triggers|config)$/)
+    const skillActionMatch = path.match(/^\/api\/v1\/skills\/([^/]+)\/(enable|disable|restart|logs|triggers|config|permissions)$/)
     if (skillActionMatch) {
       const sid = decodeURIComponent(skillActionMatch[1])
       const op = skillActionMatch[2]
       const skill = skills.find((s) => s.id === sid)
       if (!skill) return jsonResp({ error: 'skill not found' }, 404)
+      if (op === 'permissions' && method === 'PUT') {
+        const body = await readJsonBody(init)
+        const declared = [...skill.permissions, ...(skill.pending_permissions?.permissions ?? [])]
+        if (body.version !== skill.version || body.pending_version !== skill.pending_permissions?.version ||
+            !Array.isArray(body.permissions) || body.permissions.some((p: string) => !declared.includes(p))) {
+          return jsonResp({ error: '权限或技能版本已变化，请刷新后重试' }, 400)
+        }
+        skill.granted_permissions = [...new Set<string>(body.permissions)]
+        return jsonResp(skill)
+      }
       if (op === 'enable') {
         skill.enabled = true
         skill.status = 'running'
