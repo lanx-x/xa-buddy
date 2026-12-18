@@ -341,7 +341,7 @@ mod tests {
             }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let p = AudioProxy::new(addr, None).unwrap();
+        let p = AudioProxy::new(addr, Some(format!("http://{addr}"))).unwrap();
         let (url, lease) = p
             .register(
                 Source::Remote(validate(&format!("http://{addr}/clip")).unwrap(), false),
