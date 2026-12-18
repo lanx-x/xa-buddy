@@ -5,7 +5,7 @@ import type { RemoteSourceCatalog, SkillSummary } from '../src/types'
 
 // Only these skill IDs are preinstalled. New catalog entries remain installable
 // examples in the repository tab but never change the initial installed set.
-const presetIds = ['llm', 'music', 'radio', 'rules', 'schedule', 'wol', 'gua-skill']
+const presetIds = ['llm', 'music', 'radio', 'rules', 'schedule', 'wol', 'gua-rust']
 
 interface PackageManifest {
   id: string

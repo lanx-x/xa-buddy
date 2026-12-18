@@ -3915,12 +3915,12 @@ curl -s ${serverOrigin}/api/v1/skills/deploy/info
 # 2. 首次部署 .zip 技能包（自动解压、校验架构并热启动）
 curl -X POST ${serverOrigin}/api/v1/skills/deploy \\
   -H "Content-Type: application/zip" \\
-  --data-binary @gua-skill.zip
+  --data-binary @gua-rust.zip
 
 # 3. 迭代更新：直接替换单个可执行二进制并热重启
-curl -X PUT ${serverOrigin}/api/v1/skills/gua-skill/binary \\
+curl -X PUT ${serverOrigin}/api/v1/skills/gua-rust/binary \\
   -H "Content-Type: application/octet-stream" \\
-  --data-binary @gua-skill/bin/gua-skill`
+  --data-binary @gua-rust/bin/gua-rust`
 
           const dockerMountSnippet = `-v ./my-skills:/app/data/custom-skills`
           return (
