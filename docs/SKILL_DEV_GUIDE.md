@@ -125,7 +125,7 @@ gua-skill/
     └── index.html
 ```
 
-> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RT=py`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，同 ID 技能会覆盖内置版本。
+> **关于构建与优先级**：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 `.env` 中设置 `XA_RT=py`。原生二进制技能需编译为 **Linux musl 静态二进制**（Rust `musl` / Go `CGO_ENABLED=0`），Python 脚本技能可直接跨平台运行。`data/custom-skills` 优先级高于内置 `skills/` 目录，扫描时同 ID 的本地目录优先。仓库安装不会覆盖现有技能。
 
 ## 2. `skill.toml` 规范
 
@@ -137,7 +137,7 @@ description = "测试自定义语音回复技能"
 permissions = []
 icon = "🍉"                           # Emoji、相对路径（如 icon.svg）或 URL
 # runtime = "python"               # Python 技能必填，原生技能省略
-# setup = "uv sync --frozen"          # 可选：首次安装或版本升级时在技能目录异步执行的初始化命令（最长 300s）
+# setup = "uv sync --frozen"          # 可选，在技能目录执行的初始化命令（最长 300s）
 entrypoint = "bin/gua-skill"          # 相对技能目录的可执行入口路径
 # ui_dir = "ui"                       # 可选：独立管理面板静态目录
 
@@ -525,7 +525,7 @@ if __name__ == "__main__":
 
 #### 方式 2：使用 `setup` + `uv sync` 管理第三方依赖（推荐）
 
-若技能需要第三方包（如 `starlette`、`uvicorn`、`httpx` 等），在 `skill.toml` 中声明可选的 `setup` 命令。底座会在首次启用或版本升级时异步执行 `setup`（最长 300 秒，期间控制台显示「安装依赖中...」且可实时查看日志），安装成功后写入 `.setup_stamp` 并立即以正常 6 秒健康探测启动 `entrypoint`；后续重启自动跳过 `setup` 实现秒启：
+若技能需要第三方包（如 `starlette`、`uvicorn`、`httpx` 等），在 `skill.toml` 中声明可选的 `setup` 命令。启用中的技能更新时会等待 `setup` 完成（最长 300 秒）并执行 6 秒健康检查。停用中的技能在下次启用时安装依赖。成功后写入 `.setup_stamp`，后续重启可跳过初始化。
 
 ```toml
 # skill.toml
@@ -793,7 +793,10 @@ print(json.dumps({
 
 - 每个平台的 `.zip` 解压后根目录（或一级子目录）需包含 `skill.toml`、可执行文件（与 `entrypoint` 一致且保留 `+x`）及可选的 `ui/`。
 - 单个 `.zip` 不超过 `64 MiB`（解压后不超过 `128 MiB`）。
-- 推荐在 GitHub Release 中同时上传 `checksums.txt`（`sha256sum *.zip > checksums.txt`），Registry 构建脚本会自动读取校验和。
+- 每次发布提高 `version` 的 SemVer 优先级，索引、ZIP 内 `skill.toml` 的 `id` 和 `version` 必须一致。可声明 `min_server_version = "0.1.7"`，同时写入仓库索引和包内清单。
+- 每个资产必须有 SHA-256。建议在 GitHub Release 中同时上传 `checksums.txt`（`sha256sum *.zip > checksums.txt`），Registry 构建脚本会自动读取校验和。
+
+更新前，服务端会比较新旧包的 `permissions`。新增权限必须已在 `XA_SKILL_GRANTS` 中显式授权，否则保持原程序运行并报告所缺权限。持久化数据请放在 `XA_DATA_DIR` 指向的技能数据目录中，避免写入会被整体替换的程序目录。安装或启动失败只恢复程序，`setup` 和新进程对持久化数据的写入会保留。
 
 ### 3) 提交清单到 `xa-buddy-registry`
 

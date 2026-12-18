@@ -89,9 +89,17 @@ docker compose pull && docker compose up -d
    - 或选择「安装音箱助手」，复制一行安装命令在已开启 SSH 的小爱音箱上执行即可自动连接服务器。
 2. 如需给音箱开启 SSH，可参考 [open-xiaoai 刷机教程](https://github.com/idootop/open-xiaoai/blob/main/docs/flash.md)。
 
+## 检查和安装更新
+
+打开「设置 → 更新」查看版本，或点击「检查更新」。默认在启动 30 秒后检查一次，此后每天检查。可关闭自动检查。检查只读取版本信息，安装由你确认。网络异常时保留上一次成功获取的结果。
+
+- **服务端和语音引擎**　在「查看新版」中阅读发布说明并复制命令，在部署目录执行。若使用固定版本，请先调整 `XA_VERSION`，保留 `XA_RT`。启用了独立语音引擎时勾选「同时更新独立语音引擎」，对应命令为 `docker compose --profile all pull && docker compose --profile all up -d`。服务端不操作宿主机 Docker。
+- **技能**　在「技能中心 → 已安装」单独更新，或选择「全部更新」。只更新有官方仓库安装记录的技能。手动上传、挂载目录和镜像预置的技能由部署者维护。停用的技能保持停用，启动失败会恢复原程序。更新不会还原技能写入的数据，重要数据请先备份。
+- **音箱助手**　先更新服务端。在线音箱使用助手连接、并且服务端有适用的新版程序时，「音箱管理」会显示更新按钮。助手会短暂重启，重新连接并报告目标版本后才显示成功。未上报处理器类型的助手可通过「添加音箱」中的安装命令重新部署。
+
 ## 本地开发
 
-`npm --prefix packages/xa-web run build:demo` 在构建时读取[官方技能索引](https://lanx-x.github.io/xa-buddy-registry/index.json)。Demo 在浏览器内模拟安装和启停，刷新页面会重置操作。重新构建 Demo 即可更新技能列表。正式前端使用 `npm --prefix packages/xa-web run build`，无需连接技能仓库。
+`npm --prefix packages/xa-web run build:demo` 在构建时读取[官方技能索引](https://lanx-x.github.io/xa-buddy-registry/index.json)。Demo 在浏览器内模拟版本检查、更新、安装和启停，刷新页面会重置操作。重新构建 Demo 即可更新技能列表。正式前端使用 `npm --prefix packages/xa-web run build`，无需连接技能仓库。
 
 开发命令使用 [docker-compose.dev.yml](docker-compose.dev.yml)。请安装 Docker Compose、Rust（rustup）、Zig、cargo-zigbuild、Python 3.11+、uv（可选，推荐）、Node.js、npm 和 curl，在仓库根目录运行。
 

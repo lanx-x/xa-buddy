@@ -7,6 +7,7 @@ on:
       - "packages/xa-web/**"
       - "docs/SKILL_DEV_GUIDE.md"
       - ".github/workflows/pages.yml"
+      - "scripts/version_index.py"
   workflow_dispatch:
 
 permissions:
@@ -40,6 +41,14 @@ jobs:
           VITE_DEMO_MODE: "true"
           VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
         run: npm --prefix packages/xa-web run build:demo
+
+      - name: Generate update index from published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            python3 scripts/version_index.py packages/xa-web/dist/version.json
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

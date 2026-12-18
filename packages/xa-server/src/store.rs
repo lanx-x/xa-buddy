@@ -385,7 +385,10 @@ impl PersistentStore {
         self.save_json_atomic(&path, value)
     }
 
-    fn load_json_or_default<T: DeserializeOwned + Default>(&self, path: &Path) -> Result<T> {
+    pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(
+        &self,
+        path: &Path,
+    ) -> Result<T> {
         if !path.exists() {
             return Ok(T::default());
         }
@@ -397,7 +400,7 @@ impl PersistentStore {
         serde_json::from_str(&raw).with_context(|| format!("failed to parse {path:?}"))
     }
 
-    fn save_json_atomic<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {
+    pub(crate) fn save_json_atomic<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

@@ -79,7 +79,7 @@ export interface SkillSummary {
   version: string
   description: string
   icon?: string | null
-  source?: 'builtin' | 'custom' | string
+  source?: 'builtin' | 'registry' | 'custom' | string
   enabled: boolean
   status: 'installing' | 'running' | 'stopped' | 'error'
   error?: string | null
@@ -160,6 +160,7 @@ export interface ActivityEntry {
 }
 
 export interface RemoteCatalogSkill {
+  blocked_reason?: string | null
   runtime?: string | null
   runtime_error?: string | null
   id: string

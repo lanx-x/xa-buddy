@@ -1,3 +1,4 @@
+import { useUpdates, UpdateSettings, UpdateDialog } from './Updates'
 import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
 import Modal from './Modal'
@@ -11,7 +12,6 @@ import type {
   ActivityEntry,
   DeviceSummary,
   DndPolicy,
-  HostedAgentInfo,
   HttpApiConfig,
   InputProviderDesc,
   QrStartResponse,
@@ -290,11 +290,9 @@ export default function App() {
   // Add speaker modal (cloud multi-account + local auto-scan & deploy)
   const [showAddModal, setShowAddModal] = useState(false)
   const [addModalTab, setAddModalTab] = useState<'cloud' | 'local'>('cloud')
-  const [agentInfo, setAgentInfo] = useState<HostedAgentInfo | null>(null)
   const [agentServerUrl, setAgentServerUrl] = useState<string>(() => {
     return localStorage.getItem('xa-agent-server-url') || window.location.origin
   })
-  const [updatingDeviceId, setUpdatingDeviceId] = useState<string | null>(null)
   const [switchingVoiceDeviceId, setSwitchingVoiceDeviceId] = useState<string | null>(null)
   const [switchingModeDeviceId, setSwitchingModeDeviceId] = useState<string | null>(null)
   const [showHiddenDevices, setShowHiddenDevices] = useState(false)
@@ -439,26 +437,32 @@ export default function App() {
     }
   }, [theme])
 
-  const loadRemoteCatalog = useCallback(async () => {
+  const updates = useUpdates(showToast)
+  const { reload: reloadUpdates } = updates
+  const loadRemoteCatalog = useCallback(async (refresh = false) => {
     setLoadingCatalog(true)
     try {
-      const res = await fetch('/api/v1/skill-sources/catalog')
+      const res = await fetch('/api/v1/skill-sources/catalog' + (refresh ? '?refresh=true' : ''))
       if (res.ok) {
         const data = await res.json()
         setRemoteSources(data.sources ?? [])
         if (typeof data.host_platform === 'string') {
           setRegistryHostPlatform(data.host_platform)
         }
+      } else {
+        showToast('error', (await res.json()).error || '无法读取技能仓库')
       }
+    } catch {
+      showToast('error', '无法读取技能仓库')
     } finally {
       setLoadingCatalog(false)
+      reloadUpdates()
     }
-  }, [])
+  }, [reloadUpdates, showToast])
 
-  const loadAgentInfo = useCallback(async () => {
-    const res = await fetch('/api/v1/agent/info')
-    if (res.ok) setAgentInfo(await res.json())
-  }, [])
+  useEffect(() => {
+    if (tab === 'skills' && skillView === 'registry') loadRemoteCatalog()
+  }, [tab, skillView, loadRemoteCatalog])
 
   const loadXiaomiCloud = useCallback(async () => {
     const res = await fetch('/api/v1/cloud/xiaomi/status')
@@ -469,10 +473,9 @@ export default function App() {
     loadDevices()
     loadSkills()
     loadSystem()
-    loadRemoteCatalog()
-    loadAgentInfo()
+    reloadUpdates()
     loadXiaomiCloud()
-  }, [loadDevices, loadSkills, loadSystem, loadRemoteCatalog, loadAgentInfo, loadXiaomiCloud])
+  }, [loadDevices, loadSkills, loadSystem, reloadUpdates, loadXiaomiCloud])
 
   useEffect(() => {
     return () => {
@@ -499,7 +502,19 @@ export default function App() {
     }
 
     const playback = new Map<string, string>()
-    es.addEventListener('open', () => playback.clear())
+    es.addEventListener('open', () => { playback.clear(); reloadUpdates(); loadSkills() })
+    for (const type of ['update_checked', 'update_available', 'update_progress', 'update_completed', 'update_failed']) {
+      es.addEventListener(type, e => {
+        const event = JSON.parse((e as MessageEvent).data)
+        reloadUpdates()
+        if (type === 'update_completed' || type === 'update_failed') {
+          showToast(type === 'update_completed' ? 'success' : 'error', event.id + ' · ' + event.message)
+          loadSkills()
+          loadDevices()
+          if (event.kind === 'skill') loadRemoteCatalog()
+        }
+      })
+    }
     es.addEventListener('device_status', (e) => {
       const data = JSON.parse((e as MessageEvent).data)
       const nextOnline = Boolean(data.online)
@@ -510,6 +525,7 @@ export default function App() {
         idle: '播放空闲',
       }
 
+      if (data.change !== 'playback') reloadUpdates()
       if (data.change === 'connection') {
         push(
           'device_online',
@@ -572,7 +588,7 @@ export default function App() {
     })
 
     return () => es.close()
-  }, [loadDevices, loadSkills])
+  }, [loadDevices, loadSkills, reloadUpdates, loadRemoteCatalog, showToast])
 
   // Bridge postMessage toasts from embedded Skill drawer iframes
   useEffect(() => {
@@ -801,32 +817,6 @@ export default function App() {
     }
   }
 
-  const updateDeviceAgent = async (dev: DeviceSummary) => {
-    setUpdatingDeviceId(dev.device_id)
-    try {
-      const cleanUrl = agentServerUrl.trim().replace(/\/+$/, '')
-      const res = await fetch(`/api/v1/devices/${encodeURIComponent(dev.device_id)}/update-agent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          server_url: cleanUrl || undefined,
-        }),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (res.ok) {
-        showToast(
-          'success',
-          `${dev.name} 已接收更新指令 (v${data.version ?? ''})，音箱端正在重启并自动重连`,
-        )
-        setTimeout(() => loadDevices(), 2500)
-      } else {
-        showToast('error', `更新失败: ${data.error ?? res.status}`)
-      }
-    } finally {
-      setUpdatingDeviceId(null)
-    }
-  }
-
   const copyCommand = async (cmd: string, label = '安装命令') => {
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -977,7 +967,7 @@ export default function App() {
       if (res.ok) {
         showToast('success', `已安装技能包： ${file.name}`)
         loadSkills()
-        loadRemoteCatalog()
+        reloadUpdates()
       } else {
         const err = await res.json().catch(() => ({}))
         showToast('error', `安装失败: ${err.error ?? res.status}`)
@@ -1003,7 +993,7 @@ export default function App() {
         if (logModalSkill?.id === target.id) setLogModalSkill(null)
         setDeletingSkill(null)
         await loadSkills()
-        await loadRemoteCatalog()
+        await reloadUpdates()
       } else {
         const err = await res.json().catch(() => ({}))
         showToast('error', `删除失败: ${err.error ?? res.status}`)
@@ -1024,8 +1014,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          download_url: item.download_url,
-          sha256: item.sha256 ?? undefined,
+          id: item.id, version: item.version,
         }),
       })
       if (res.ok) {
@@ -1374,7 +1363,7 @@ export default function App() {
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                   }`}
               >
-                <span className="flex items-center gap-1.5"><NavIcon name={item.key} />{item.label}</span>
+                <span className="flex items-center gap-1.5"><NavIcon name={item.key} />{item.label}{updates.dot(item.key)}</span>
                 {item.badge && (
                   <span
                     className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${active ? 'text-accent-700' : 'text-slate-500'
@@ -1562,7 +1551,7 @@ export default function App() {
                         <button
                           onClick={() => {
                             loadXiaomiCloud()
-                            loadAgentInfo()
+                            reloadUpdates()
                             setAddModalTab('cloud')
                             setShowAddModal(true)
                           }}
@@ -1617,11 +1606,6 @@ export default function App() {
                               const caps = dev.speaker_caps
                               const features = [...(caps?.outputs ?? []), ...(caps?.reopen_mic ? ['reopen_mic'] : []), ...(caps?.send_udp ? ['send_udp'] : [])]
                               const ttsVal = ttsInputs[dev.device_id] ?? ''
-                              const agentUpToDate =
-                                Boolean(dev.agent_version) &&
-                                Boolean(agentInfo?.available) &&
-                                dev.agent_version === agentInfo?.version
-
                               return (
                                 <div
                                   key={dev.device_id}
@@ -1720,20 +1704,7 @@ export default function App() {
                                       >
                                         ⏸ 暂停
                                       </button>
-                                      {dev.agent_connected && !agentUpToDate && (
-                                        <button
-                                          onClick={() => updateDeviceAgent(dev)}
-                                          disabled={!dev.agent_connected || updatingDeviceId === dev.device_id}
-                                          title={
-                                            agentInfo?.available
-                                              ? `推送服务端托管的 xa-agent (v${agentInfo.version}) 并自动重启`
-                                              : '服务端尚未就绪 xa-agent 二进制（请先执行 ./scripts/xa.py build agent）'
-                                          }
-                                          className="xa-action secondary"
-                                        >
-                                          {updatingDeviceId === dev.device_id ? '更新中...' : '↑ 更新音箱助手'}
-                                        </button>
-                                      )}
+                                      {updates.action('agent', dev.device_id, dev.name)}
                                       <button
                                         onClick={() => toggleHideDevice(dev, true)}
                                         title="隐藏此音箱（小米云端下同时停止后台轮询）"
@@ -2051,17 +2022,20 @@ export default function App() {
                         </button>
                       </div>
                       {skillView === 'installed' ? (
-                        <button
-                          onClick={() => {
-                            loadSkillPathsMeta()
-                            setShowAddSkillModal(true)
-                          }}
-                          className="xa-action"
-                        >
-                          + 添加本地技能
-                        </button>
+                        <div className="flex flex-wrap gap-2">
+                          {updates.ready.length > 0 && <button className="xa-action secondary" disabled={updates.busy} onClick={() => updates.open('all')}>全部更新 ({updates.ready.length})</button>}
+                          <button
+                            onClick={() => {
+                              loadSkillPathsMeta()
+                              setShowAddSkillModal(true)
+                            }}
+                            className="xa-action"
+                          >
+                            + 添加本地技能
+                          </button>
+                        </div>
                       ) : (
-                        <button onClick={loadRemoteCatalog} disabled={loadingCatalog} className="xa-action secondary">
+                        <button onClick={() => loadRemoteCatalog(true)} disabled={loadingCatalog} className="xa-action secondary">
                           {loadingCatalog ? '刷新中...' : '刷新仓库'}
                         </button>
                       )}
@@ -2141,6 +2115,7 @@ export default function App() {
                                     <p className="text-xs text-slate-500 mt-3 leading-relaxed">
                                       {s.description}
                                     </p>
+                                    {updates.action('skill', s.id, s.name)}
                                     <RuntimeHint message={s.runtime_error} />
 
                                     {s.triggers.keywords.length > 0 && (
@@ -2262,6 +2237,7 @@ export default function App() {
                                       <p className="text-xs text-slate-500 mt-3 leading-relaxed">
                                         {s.description}
                                       </p>
+                                      {updates.action('skill', s.id, s.name)}
                                       <RuntimeHint message={s.runtime_error} />
 
                                       {s.triggers.keywords.length > 0 && (
@@ -2420,7 +2396,7 @@ export default function App() {
                                             </p>
                                           )}
 
-                                          <RuntimeHint message={item.runtime_error} />
+                                          <RuntimeHint message={item.blocked_reason || item.runtime_error} />
                                           {item.keywords.length > 0 && (
                                             <div className="flex flex-wrap gap-1.5 mt-2.5">
                                               {item.keywords.slice(0, 5).map((kw) => (
@@ -2450,27 +2426,12 @@ export default function App() {
                                               {item.id}
                                             </span>
                                           )}
-                                          <button
-                                            onClick={() => installRemoteSkill(item)}
-                                            disabled={busy || !item.compatible || !item.download_url || !!item.runtime_error}
-                                            className={
-                                              item.runtime_error || !item.compatible || (item.installed && !item.has_update)
-                                                ? 'xa-action secondary'
-                                                : 'xa-action'
-                                            }
-                                          >
-                                            {busy
-                                              ? '安装中...'
-                                              : !item.compatible
-                                                ? '暂不支持'
-                                                : item.runtime_error
-                                                ? '缺少运行环境'
-                                                : item.has_update
-                                                  ? `更新至 v${item.version}`
-                                                  : item.installed
-                                                    ? '重装'
-                                                    : '安装'}
-                                          </button>
+                                          {item.has_update && !item.blocked_reason ? updates.action('skill', item.id, item.name) :
+                                            <button className={item.installed || item.blocked_reason ? 'xa-action secondary' : 'xa-action'}
+                                              onClick={() => installRemoteSkill(item)}
+                                              disabled={busy || item.installed || !!item.blocked_reason || !item.compatible || !item.download_url || !!item.runtime_error}>
+                                              {busy ? '安装中…' : item.installed ? '已安装' : item.runtime_error ? '缺少运行环境' : item.blocked_reason || !item.compatible ? '暂不支持' : '安装'}
+                                            </button>}
                                         </div>
                                       </div>
                                     )
@@ -2500,6 +2461,7 @@ export default function App() {
                       </p>
                     </div>
 
+                    <UpdateSettings model={updates} go={next => { setSkillView('installed'); navigate(next) }} />
                     {/* Independent xa-voice Engine Card */}
                     <div className="xa-card border bg-white space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3311,13 +3273,13 @@ export default function App() {
                   }`}
               >
                 <NavIcon name={item.key} />
-                <span>{item.label}</span>
+                <span>{item.label}{updates.dot(item.key)}</span>
               </button>
             )
           })}
         </nav>
 
-        {/* Add Speaker Modal (One-Line Agent Deploy + Manual Bind) */}
+        {updates.prompt && <UpdateDialog model={updates} voice={!!voiceEngineSnap?.settings?.enabled} host={setDialogHost} copy={copyCommand} serverUrl={agentServerUrl} toast={showToast} />}
         {/* Add Speaker Modal (Cloud Accounts & Agent Setup) */}
         {showAddModal && (() => {
           const scriptUrl = buildInstallScriptUrl()

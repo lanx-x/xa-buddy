@@ -103,6 +103,7 @@ async fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let state = AppState {
+        updates: Arc::new(api::updates::Updates::new(&store, &config.data_dir)),
         audio_proxy: audio_proxy::AudioProxy::new(
             local_addr,
             std::env::var("XA_AUDIO_BASE_URL").ok(),
@@ -121,6 +122,7 @@ async fn main() -> Result<()> {
         sse_tx: sse_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
     };
+    tokio::spawn(api::updates::scheduler(state.clone()));
     let app_context = Arc::new(state.clone());
     let _ = skills.app.set(Arc::downgrade(&app_context));
     let cron_worker = tokio::spawn(skills.clone().run_crons(shutdown_rx.clone()));

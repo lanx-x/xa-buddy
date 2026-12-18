@@ -29,6 +29,11 @@ jobs:
             image_suffix: "-voice"
     steps:
       - uses: actions/checkout@v4
+      - name: Check image tag matches the embedded version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          test "$GITHUB_REF_NAME" = "v$version"
       - name: Validate preset versions and checksums
         if: matrix.name == 'xa-buddy'
         run: python3 scripts/presets.py --check
@@ -80,3 +85,20 @@ jobs:
           push: true
           tags: ${{ steps.python-meta.outputs.tags }}
           labels: ${{ steps.python-meta.outputs.labels }}
+  publish-version:
+    needs: publish-docker
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish stable release and refresh the update index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh workflow run pages.yml --ref main

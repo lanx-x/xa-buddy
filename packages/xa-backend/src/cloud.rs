@@ -829,6 +829,7 @@ impl XiaomiCloudBackend {
             model: self.cloud_dev.hardware.clone(),
             hostname: self.cloud_dev.name.clone(),
 
+            agent_arch: String::new(),
             agent_version: "cloud-api".to_string(),
             speaker_caps: SpeakerCapabilities {
                 reopen_mic: false,

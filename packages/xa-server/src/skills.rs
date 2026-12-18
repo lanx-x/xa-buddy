@@ -116,9 +116,6 @@ pub struct RemoteSkillEntry {
     pub author: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
-    /// Legacy single-URL format (equivalent to `assets["any"]`).
-    #[serde(default)]
-    pub download_url: Option<String>,
     /// v1 multi-platform asset map keyed by platform (`linux-x86_64-musl`, `any`, etc.).
     #[serde(default)]
     pub assets: HashMap<String, RemoteSkillAsset>,
@@ -132,21 +129,19 @@ pub struct RemoteSkillEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RemoteSourceIndex {
-    #[serde(default)]
-    #[allow(dead_code)]
-    schema_version: Option<u32>,
+    schema_version: u32,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     updated_at: Option<String>,
-    #[serde(default)]
     skills: Vec<RemoteSkillEntry>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteCatalogSkill {
+    pub blocked_reason: Option<String>,
     pub runtime: Option<String>,
     pub runtime_error: Option<String>,
     pub id: String,
@@ -171,7 +166,7 @@ pub struct RemoteCatalogSkill {
     pub has_update: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSourceCatalog {
     pub id: String,
     pub name: String,
@@ -273,7 +268,8 @@ impl SkillManager {
             .build()
             .context("failed to build SkillManager proxy HTTP client")?;
 
-        let _ = std::fs::create_dir_all(&custom_skills_dir);
+        std::fs::create_dir_all(&custom_skills_dir)?;
+        install::recover(&custom_skills_dir)?;
         let saved = store.load_skills_state().unwrap_or_default();
 
         Ok(Arc::new(Self {
@@ -368,7 +364,7 @@ impl SkillManager {
     /// (skipping tombstoned uninstalled skills), and starts enabled skills.
     pub async fn scan_and_start(self: &Arc<Self>) -> Result<Vec<SkillSummary>> {
         let _guard = self.lifecycle_lock.lock().await;
-        self.scan_and_start_locked(false).await
+        self.scan_and_start_locked(false, None).await
     }
 
     /// Explicitly installs/reinstalls skills found in `skills_dir`, clearing tombstones
@@ -386,7 +382,7 @@ impl SkillManager {
                 tombstones.clear();
             }
         }
-        let res = self.scan_and_start_locked(false).await?;
+        let res = self.scan_and_start_locked(false, None).await?;
         self.persist_state().await?;
         Ok(res)
     }
@@ -397,113 +393,7 @@ impl SkillManager {
         self: &Arc<Self>,
         zip_bytes: &[u8],
     ) -> Result<Vec<SkillSummary>> {
-        let _guard = self.lifecycle_lock.lock().await;
-        let tmp_dir = std::env::temp_dir().join(format!("xa-skill-zip-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp_dir)?;
-
-        let extract_result = (|| -> Result<String> {
-            let cursor = std::io::Cursor::new(zip_bytes);
-            let mut archive = zip::ZipArchive::new(cursor).context("invalid zip archive")?;
-            if archive.len() > 2048 {
-                bail!("zip archive contains too many entries");
-            }
-
-            let mut total_bytes: u64 = 0;
-            const MAX_UNZIPPED_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
-
-            for i in 0..archive.len() {
-                let mut file = archive.by_index(i)?;
-                let Some(enclosed) = file.enclosed_name().map(|p| p.to_path_buf()) else {
-                    bail!("zip archive contains unsafe path");
-                };
-                let dest = tmp_dir.join(&enclosed);
-                if file.is_dir() {
-                    std::fs::create_dir_all(&dest)?;
-                } else {
-                    total_bytes = total_bytes.saturating_add(file.size());
-                    if total_bytes > MAX_UNZIPPED_BYTES {
-                        bail!("zip archive exceeds maximum allowed size");
-                    }
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut out = std::fs::File::create(&dest)?;
-                    std::io::copy(&mut file, &mut out)?;
-                }
-            }
-
-            // Locate skill.toml at root or one level deep
-            let pkg_root = if tmp_dir.join("skill.toml").is_file() {
-                tmp_dir.clone()
-            } else {
-                let mut found = None;
-                for entry in std::fs::read_dir(&tmp_dir)? {
-                    let p = entry?.path();
-                    if p.is_dir() && p.join("skill.toml").is_file() {
-                        found = Some(p);
-                        break;
-                    }
-                }
-                found.ok_or_else(|| anyhow::anyhow!("skill.toml not found in zip package"))?
-            };
-
-            let (manifest, _, _) = load_manifest(&pkg_root.join("skill.toml"))?;
-            check_runtime(&manifest)?;
-            let skill_id = manifest.id.clone();
-
-            let ep = pkg_root.join(&manifest.entrypoint);
-            if ep.is_file() {
-                if let Ok(head) = read_file_head(&ep, 64) {
-                    validate_binary_for_host(&head, &self.deploy_info())?;
-                }
-            }
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if ep.is_file() {
-                    let mut perms = std::fs::metadata(&ep)?.permissions();
-                    perms.set_mode(0o755);
-                    let _ = std::fs::set_permissions(&ep, perms);
-                }
-            }
-
-            std::fs::create_dir_all(&self.custom_skills_dir)?;
-            let target_dir = self.custom_skills_dir.join(&skill_id);
-            if target_dir.exists() {
-                std::fs::remove_dir_all(&target_dir)?;
-            }
-            copy_dir_recursive(&pkg_root, &target_dir)?;
-            Ok(skill_id)
-        })();
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        let skill_id = extract_result?;
-
-        {
-            let mut tombstones = self.uninstalled.write().await;
-            tombstones.remove(&skill_id);
-        }
-        // Invalidate previous setup stamp so re-uploaded packages re-run `setup` cleanly.
-        let _ = std::fs::remove_file(self.store.skill_data_dir(&skill_id).join(".setup_stamp"));
-        // If this skill was already running or installing, stop it so scan_and_start_locked relaunches the new version
-        let prev_running = {
-            let mut map = self.skills.write().await;
-            if let Some(s) = map.get_mut(&skill_id) {
-                if let Some(cancel) = s.setup_cancel.take() {
-                    let _ = cancel.send(true);
-                }
-                s.running.take()
-            } else {
-                None
-            }
-        };
-        if let Some(old) = prev_running {
-            stop_child_gracefully(&skill_id, old).await;
-        }
-        let res = self.scan_and_start_locked(false).await?;
-        self.persist_state().await?;
-        Ok(res)
+        self.apply_package(zip_bytes, None, false).await
     }
 
     /// Replaces the executable binary of an existing custom skill (`data/custom-skills/<id>`)
@@ -572,6 +462,7 @@ impl SkillManager {
             perms.set_mode(0o755);
             std::fs::set_permissions(&tmp_path, perms)?;
         }
+        install::clear_receipt(&skill_dir)?;
         std::fs::rename(&tmp_path, &target_ep)?;
 
         {
@@ -579,7 +470,7 @@ impl SkillManager {
             tombstones.remove(skill_id);
         }
 
-        let list = self.scan_and_start_locked(false).await?;
+        let list = self.scan_and_start_locked(false, None).await?;
         self.persist_state().await?;
         list.into_iter()
             .find(|s| s.id == skill_id)
@@ -589,6 +480,7 @@ impl SkillManager {
     async fn scan_and_start_locked(
         self: &Arc<Self>,
         ignore_tombstones: bool,
+        only: Option<&str>,
     ) -> Result<Vec<SkillSummary>> {
         let saved_state = self.store.load_skills_state().unwrap_or_default();
         let tombstones = self.uninstalled.read().await.clone();
@@ -612,7 +504,7 @@ impl SkillManager {
             for entry in entries {
                 let Ok(entry) = entry else { continue };
                 let path = entry.path();
-                if !path.is_dir() {
+                if !path.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
                 let manifest_path = path.join("skill.toml");
@@ -625,6 +517,19 @@ impl SkillManager {
                             debug!(skill_id = %manifest.id, "skipping uninstalled skill tombstone");
                             continue;
                         }
+                        if only.is_some_and(|id| {
+                            id != manifest.id || path != self.custom_skills_dir.join(id)
+                        }) {
+                            continue;
+                        }
+                        let source = if source == "custom"
+                            && path == self.custom_skills_dir.join(&manifest.id)
+                            && install::is_registry(&path, &manifest)
+                        {
+                            "registry"
+                        } else {
+                            source
+                        };
                         discovered_map.insert(
                             manifest.id.clone(),
                             (path, source.to_string(), manifest, compiled_regex, crons),
@@ -842,7 +747,7 @@ impl SkillManager {
             let Some(skill) = map.get(skill_id) else {
                 return Ok(false);
             };
-            if skill.source != "custom" {
+            if skill.source == "builtin" {
                 bail!("内置技能不支持删除");
             }
             if skill.enabled {
@@ -1722,15 +1627,11 @@ impl SkillManager {
     pub async fn fetch_remote_catalog(&self) -> Result<Vec<RemoteSourceCatalog>> {
         let sources = self.store.load_skill_sources()?;
         let deploy_info = self.deploy_info();
-        let installed_versions: HashMap<String, String> = {
-            let map = self.skills.read().await;
-            map.iter()
-                .map(|(id, sk)| (id.clone(), sk.manifest.version.clone()))
-                .collect()
-        };
-
         let mut results = Vec::with_capacity(sources.len());
-        for src in sources {
+        for src in sources
+            .into_iter()
+            .filter(|s| s.id == crate::store::OFFICIAL_REGISTRY_ID)
+        {
             if !src.enabled {
                 results.push(RemoteSourceCatalog {
                     id: src.id,
@@ -1750,7 +1651,7 @@ impl SkillManager {
             let fetch_res = self
                 .http
                 .get(&src.url)
-                .timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await;
 
@@ -1800,6 +1701,15 @@ impl SkillManager {
                         });
                     }
                     Ok(index) => {
+                        let mut ids = std::collections::HashSet::new();
+                        if index.schema_version != 1
+                            || index
+                                .skills
+                                .iter()
+                                .any(|s| !is_valid_skill_id(&s.id) || !ids.insert(&s.id))
+                        {
+                            bail!("无效的技能仓库索引")
+                        }
                         let base_url = reqwest::Url::parse(&src.url).ok();
                         let display_name = if src.name.is_empty() {
                             index.name.clone().unwrap_or_else(|| src.url.clone())
@@ -1824,13 +1734,8 @@ impl SkillManager {
                                         ic
                                     }
                                 });
-                                let installed_ver = installed_versions.get(&entry.id).cloned();
-                                let installed = installed_ver.is_some();
-                                let has_update = installed_ver
-                                    .as_deref()
-                                    .map(|v| v != entry.version.as_str())
-                                    .unwrap_or(false);
                                 RemoteCatalogSkill {
+                                    blocked_reason: None,
                                     runtime_error: runtime_error(entry.runtime.as_deref()),
                                     runtime: entry.runtime,
                                     id: entry.id,
@@ -1850,9 +1755,9 @@ impl SkillManager {
                                     keywords: entry.keywords,
                                     source_id: src.id.clone(),
                                     source_name: display_name.clone(),
-                                    installed,
-                                    installed_version: installed_ver,
-                                    has_update,
+                                    installed: false,
+                                    installed_version: None,
+                                    has_update: false,
                                 }
                             })
                             .collect();
@@ -1873,43 +1778,6 @@ impl SkillManager {
             }
         }
         Ok(results)
-    }
-
-    pub async fn install_from_url(
-        self: &Arc<Self>,
-        download_url: &str,
-        expected_sha256: Option<&str>,
-    ) -> Result<Vec<SkillSummary>> {
-        let url = download_url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            bail!("download_url must start with http:// or https://");
-        }
-        let resp = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .with_context(|| format!("failed to download skill archive from {url}"))?;
-        if !resp.status().is_success() {
-            bail!("download failed with HTTP {}", resp.status());
-        }
-        if let Some(len) = resp.content_length() {
-            if len > 64 * 1024 * 1024 {
-                bail!("skill archive exceeds 64 MiB limit");
-            }
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .context("failed to read downloaded skill archive")?;
-        if bytes.len() > 64 * 1024 * 1024 {
-            bail!("skill archive exceeds 64 MiB limit");
-        }
-        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-            verify_sha256_hex(&bytes, expected)?;
-        }
-        self.install_zip_package(&bytes).await
     }
 
     pub async fn shutdown_all(&self) {
@@ -2411,7 +2279,7 @@ fn executable_on_path(name: &str) -> bool {
     })
 }
 
-fn runtime_error(runtime: Option<&str>) -> Option<String> {
+pub(crate) fn runtime_error(runtime: Option<&str>) -> Option<String> {
     let runtime = runtime?;
     missing_runtime(
         runtime,
@@ -2451,6 +2319,14 @@ fn load_manifest(path: &Path) -> Result<(SkillManifest, Vec<Regex>, Vec<CronJob>
     let manifest: SkillManifest = toml::from_str(&raw)?;
     if !is_valid_skill_id(&manifest.id) {
         bail!("invalid skill id `{}`", manifest.id);
+    }
+    if let Some(min) = &manifest.min_server_version {
+        if semver::Version::parse(min)?
+            .cmp_precedence(&semver::Version::parse(env!("CARGO_PKG_VERSION"))?)
+            .is_gt()
+        {
+            bail!("需要服务端 {min} 或更高版本")
+        }
     }
     let compiled = compile_trigger_regexes(&manifest.id, &manifest.triggers.regex)?;
     let crons = callbacks::compile_crons(&manifest.crons)?;
@@ -2618,25 +2494,6 @@ fn select_compatible_asset(
         }
     }
 
-    if let Some(legacy_url) = entry
-        .download_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if supported.is_empty() {
-            supported.push("any".to_string());
-        }
-        return MatchedRemoteAsset {
-            compatible: true,
-            matched_platform: Some("any".to_string()),
-            supported_platforms: supported,
-            download_url: Some(resolve_maybe_relative_url(base_url, legacy_url)),
-            sha256: None,
-            size: None,
-        };
-    }
-
     MatchedRemoteAsset {
         compatible: false,
         matched_platform: None,
@@ -2707,21 +2564,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let dst_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
-        } else if ty.is_file() {
-            std::fs::copy(entry.path(), &dst_path)?;
-        }
-    }
-    Ok(())
 }
 
 fn strip_ansi_codes(input: &str) -> String {
@@ -2833,29 +2675,7 @@ async fn run_skill_setup_then_start(
     stamp_path: PathBuf,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let mut cmd = {
-        #[cfg(windows)]
-        {
-            let mut c = Command::new("cmd");
-            c.args(["/C", &setup_cmd]);
-            c
-        }
-        #[cfg(not(windows))]
-        {
-            let mut c = Command::new("sh");
-            c.args(["-c", &setup_cmd]);
-            c
-        }
-    };
-    cmd.current_dir(&skill_dir)
-        .env(env_vars::SKILL_ID, &skill_id)
-        .env(env_vars::DATA_DIR, &data_dir)
-        .env(env_vars::CONFIG_PATH, &config_path)
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
+    let mut cmd = setup_command(&skill_dir, &skill_id, &data_dir, &config_path, &setup_cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -3027,7 +2847,6 @@ mod tests {
             description: String::new(),
             author: None,
             icon: None,
-            download_url: None,
             assets,
             homepage: None,
             keywords: Vec::new(),
@@ -3061,13 +2880,19 @@ mod tests {
             assert_eq!(matched.matched_platform, Some(format!("darwin-{arch}")));
         }
 
-        // Legacy download_url falls back to `any`
-        let mut legacy = entry.clone();
-        legacy.assets.clear();
-        legacy.download_url = Some("skills/demo.zip".to_string());
+        let mut portable = entry.clone();
+        portable.assets.clear();
+        portable.assets.insert(
+            "any".into(),
+            RemoteSkillAsset {
+                url: "skills/demo.zip".into(),
+                sha256: None,
+                size: None,
+            },
+        );
         let base =
             reqwest::Url::parse("https://lanx-x.github.io/xa-buddy-registry/index.json").ok();
-        let m4 = select_compatible_asset("macos", "aarch64", "darwin", &legacy, base.as_ref());
+        let m4 = select_compatible_asset("macos", "aarch64", "darwin", &portable, base.as_ref());
         assert!(m4.compatible);
         assert_eq!(m4.matched_platform.as_deref(), Some("any"));
         assert_eq!(
@@ -3093,6 +2918,7 @@ mod tests {
             dir: PathBuf::new(),
             source: "builtin".into(),
             manifest: SkillManifest {
+                min_server_version: None,
                 runtime: None,
                 permissions: vec![],
                 id: "radio".into(),
@@ -3292,4 +3118,38 @@ fn validate_binary_for_host(bytes: &[u8], info: &SkillDeployInfo) -> Result<()> 
         _ => {}
     }
     Ok(())
+}
+
+mod install;
+fn setup_command(
+    skill_dir: &Path,
+    skill_id: &str,
+    data_dir: &Path,
+    config_path: &Path,
+    setup_cmd: &str,
+) -> Command {
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", setup_cmd]);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", setup_cmd]);
+            c
+        }
+    };
+    cmd.current_dir(skill_dir)
+        .env(env_vars::SKILL_ID, skill_id)
+        .env(env_vars::DATA_DIR, data_dir)
+        .env(env_vars::CONFIG_PATH, config_path)
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    cmd
 }

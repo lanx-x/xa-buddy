@@ -5,6 +5,8 @@ pub use xa_speaker_types::*;
 /// Skill manifest parsed from `skills/<skill_id>/skill.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_server_version: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
     pub id: String,

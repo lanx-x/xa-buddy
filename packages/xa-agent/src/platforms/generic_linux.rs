@@ -349,7 +349,9 @@ impl SpeakerPlatform for GenericLinuxPlatform {
             .unwrap_or_else(|| format!("generic-{}", hostname.to_lowercase()));
 
         let speaker_caps = SpeakerCapabilities {
-                reopen_mic:false,capture_all:false,send_udp:true,
+            reopen_mic: false,
+            capture_all: false,
+            send_udp: true,
             inputs: self.voice_inputs().iter().map(|i| i.descriptor()).collect(),
             outputs: self.output.capabilities(),
         };
@@ -360,6 +362,7 @@ impl SpeakerPlatform for GenericLinuxPlatform {
             model: "Generic-Linux".to_string(),
             hostname,
 
+            agent_arch: std::env::consts::ARCH.into(),
             agent_version: env!("XA_AGENT_VERSION").to_string(),
             speaker_caps,
             sn: None,

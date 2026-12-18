@@ -47,6 +47,8 @@ pub struct DeviceInfo {
     pub vendor: String,
     pub model: String,
     pub hostname: String,
+    #[serde(default)]
+    pub agent_arch: String,
     pub agent_version: String,
     #[serde(default)]
     pub speaker_caps: SpeakerCapabilities,

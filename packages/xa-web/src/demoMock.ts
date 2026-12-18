@@ -37,6 +37,7 @@ async function readJsonBody(init?: RequestInit): Promise<Record<string, unknown>
   return {}
 }
 
+const streams = new Set<EventTarget>()
 class DemoEventSource extends EventTarget {
   static readonly CONNECTING = 0
   static readonly OPEN = 1
@@ -53,6 +54,7 @@ class DemoEventSource extends EventTarget {
 
   constructor(url: string | URL) {
     super()
+    streams.add(this)
     this.url = String(url)
     setTimeout(() => {
       const ev = new Event('open')
@@ -74,6 +76,7 @@ class DemoEventSource extends EventTarget {
   }
 
   close() {
+    streams.delete(this)
     this.readyState = 2
   }
 }
@@ -265,7 +268,31 @@ export function installDemoMock() {
     },
   ]
 
-  const skills: SkillSummary[] = []
+  const skills: SkillSummary[] = __DEMO_REGISTRY__.skills.filter(s => s.compatible && !s.runtime_error && !s.blocked_reason && s.version !== '0.0.0').slice(0, 2)
+    .map(({ id, name, description, icon, keywords }, i) => ({
+      id, name, description, icon, version: '0.0.0', source: 'registry', enabled: !i, status: i ? 'stopped' : 'running',
+      api_mount: '/skills/' + id + '/api/', triggers: { priority: 50, keywords, regex: [], events: [] },
+    }))
+  let autoCheck = true
+  let checked = new Date(now - 3600000).toISOString()
+  type DemoJob = { id: string; kind: string; version: string; status: string; message: string }
+  const jobs: DemoJob[] = []
+  const emitUpdate = (event_type: string, job: Partial<DemoJob>) => streams.forEach(stream =>
+    stream.dispatchEvent(new MessageEvent(event_type, { data: JSON.stringify({ event_type, ...job }) })))
+  const catalog = () => __DEMO_REGISTRY__.skills.map(entry => {
+    const installed = skills.find(s => s.id === entry.id)
+    return { ...entry, installed: !!installed, installed_version: installed?.version,
+      has_update: installed?.source === 'registry' && installed.version === '0.0.0' && entry.version !== '0.0.0',
+      blocked_reason: entry.blocked_reason || entry.runtime_error || (!entry.compatible ? '当前平台没有安装包' : null) }
+  })
+  const overview = () => ({
+    current: '0.1.7', auto_check: autoCheck, last_checked: checked, error: null, server_update: true,
+    latest: { version: '0.1.8', published_at: new Date(now - 86400000).toISOString(),
+      release_url: 'https://github.com/lanx-x/xa-buddy/releases', summary: ['演示版本 · 改进音箱连接稳定性和技能更新体验'] },
+    agents: devices.filter(d => d.mode === 'agent' && d.online && d.agent_connected && d.agent_version === '0.1.3')
+      .map(d => ({ id: d.device_id, current: d.agent_version, version: '0.1.7' })),
+    skills: catalog().filter(s => s.has_update), jobs,
+  })
 
   let dnd: DndPolicy = {
     enabled: true,
@@ -394,7 +421,7 @@ export function installDemoMock() {
     }
     if (path === '/api/v1/skills/deploy/info' && method === 'GET') {
       return jsonResp({
-        server_version: '0.1.3',
+        server_version: '0.1.7',
         os: 'linux',
         arch: 'x86_64',
         libc: 'musl',
@@ -417,6 +444,7 @@ export function installDemoMock() {
       const sid = decodeURIComponent(skillBinaryMatch[1])
       const skill = skills.find((s) => s.id === sid)
       if (!skill) return jsonResp({ error: `custom skill \`${sid}\` not found` }, 400)
+      skill.source = 'custom'
       pushLog('skill', 'xa_server::skills', `deployed custom skill binary skill=${sid} (Demo)`)
       return jsonResp({ ok: true, skill })
     }
@@ -466,7 +494,7 @@ export function installDemoMock() {
       const info: HostedAgentInfo = {
         available: true,
         arch: 'aarch64',
-        version: '0.1.3',
+        version: '0.1.7',
         sha256: null,
         size_bytes: 2_841_600,
         source: 'bundled',
@@ -545,30 +573,53 @@ export function installDemoMock() {
         (!q || JSON.stringify(l).toLowerCase().includes(q)))
       return jsonResp({ logs: filtered.slice(-Math.min(2000,Math.max(1,Number(params.get('tail') || 300)))) })
     }
-    if (path === '/api/v1/skill-sources/catalog' && method === 'GET') {
-      const source = __DEMO_REGISTRY__
-      const entries = source.skills.map(entry => {
-        const installed = skills.find(s => s.id === entry.id)
-        return {
-          ...entry, installed: !!installed, installed_version: installed?.version,
-          has_update: !!installed && installed.version !== entry.version,
-        }
+    if (path === '/api/v1/updates' || path === '/api/v1/updates/check') {
+      if (method === 'PUT') autoCheck = Boolean((await readJsonBody(init)).auto_check)
+      if (method === 'POST') {
+        checked = new Date().toISOString()
+        emitUpdate('update_available', { kind: 'all' })
+      }
+      return jsonResp(overview())
+    }
+    const single = path.match(/^\/api\/v1\/skills\/([^/]+)\/update$/)
+    const agent = path.match(/^\/api\/v1\/devices\/([^/]+)\/update-agent$/)
+    if (method === 'POST' && (single || agent || path === '/api/v1/skills/update-all')) {
+      const body = await readJsonBody(init)
+      const targets = agent ? overview().agents.filter(a => a.id === agent[1]) :
+        overview().skills.filter(s => !s.blocked_reason && (!single || (s.id === single[1] && s.version === body.version)))
+      if (!targets.length || targets.some(t => jobs.some(j => j.id === t.id && j.status === 'pending'))) return jsonResp({ error: '没有可用更新' }, 409)
+      targets.forEach(({ id, version }, i) => {
+        const job = { id, version, kind: agent ? 'agent' : 'skill', status: 'pending', message: agent ? '等待助手重新连接' : '正在安装' }
+        jobs.push(job)
+        emitUpdate('update_progress', job)
+        setTimeout(() => {
+          if (agent) devices.find(d => d.device_id === id)!.agent_version = version
+          else {
+            const skill = skills.find(s => s.id === id)
+            if (skill) skill.version = version
+          }
+          Object.assign(job, { status: 'completed', message: '更新成功' })
+          emitUpdate('update_completed', job)
+        }, 900 * (i + 1))
       })
-      return jsonResp({ host_platform: 'linux-x86_64-musl', sources: [{ ...source, skills: entries }] })
+      return jsonResp({}, 202)
+    }
+    if (path === '/api/v1/skill-sources/catalog' && method === 'GET') {
+      return jsonResp({ host_platform: 'linux-x86_64-musl', sources: [{ ...__DEMO_REGISTRY__, skills: catalog() }] })
     }
     if (path === '/api/v1/skill-sources/install' && method === 'POST') {
-      const { download_url } = await readJsonBody(init)
-      const entry = __DEMO_REGISTRY__.skills.find(s => s.download_url === download_url)
-      if (!entry?.compatible || entry.runtime_error) {
-        return jsonResp({ error: entry?.runtime_error || '没有可用的安装包' }, 400)
+      const request = await readJsonBody(init)
+      const entry = __DEMO_REGISTRY__.skills.find(s => s.id === request.id && s.version === request.version)
+      if (!entry?.compatible || entry.runtime_error || entry.blocked_reason) {
+        return jsonResp({ error: entry?.blocked_reason || entry?.runtime_error || '没有可用的安装包' }, 400)
       }
       const { id, name, version, icon, description, keywords } = entry
       const existing = skills.find(s => s.id === id)
       if (existing) {
-        Object.assign(existing, { name, version, icon, description })
+        return jsonResp({ error: '技能已安装' }, 409)
       } else {
         skills.push({
-          id, name, version, icon, description, source: 'custom', enabled: true, status: 'running',
+          id, name, version, icon, description, source: 'registry', enabled: true, status: 'running',
           api_mount: `/skills/${id}/api/`, triggers: { priority: 50, keywords, regex: [], events: [] },
         })
       }

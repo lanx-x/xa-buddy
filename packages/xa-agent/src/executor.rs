@@ -98,7 +98,7 @@ impl SpeakerExecutor {
 
         // Embed a discoverable marker in the binary so xa-server can read exact hosted build version
         const VERSION_MARKER: &str = concat!("XA_AGENT_VER=", env!("XA_AGENT_VERSION"), "\0");
-        let agent_version = VERSION_MARKER
+        let agent_version = std::hint::black_box(VERSION_MARKER)
             .trim_end_matches('\0')
             .strip_prefix("XA_AGENT_VER=")
             .unwrap_or(env!("XA_AGENT_VERSION"))
@@ -110,6 +110,7 @@ impl SpeakerExecutor {
             model,
             hostname,
 
+            agent_arch: std::env::consts::ARCH.into(),
             agent_version,
             speaker_caps: Default::default(),
             sn,
@@ -399,15 +400,34 @@ impl SpeakerExecutor {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(
-                "OLD_PID=\"$1\"; TMP=\"$2\"; EXE=\"$3\"; shift 3; \
-                 i=0; while [ $i -lt 30 ] && kill -0 \"$OLD_PID\" 2>/dev/null; do sleep 0.2; i=$((i+1)); done; \
-                 if kill -0 \"$OLD_PID\" 2>/dev/null; then kill -9 \"$OLD_PID\" 2>/dev/null || true; sleep 0.5; fi; \
-                 rm -f \"$EXE\"; \
-                 if cp \"$TMP\" \"$EXE\" && chmod 755 \"$EXE\"; then rm -f \"$TMP\"; \
-                 else echo \"xa-agent self_update copy failed, running from $TMP\" >>/tmp/xa-agent.log; EXE=\"$TMP\"; fi; \
-                 if command -v setsid >/dev/null 2>&1; then setsid \"$EXE\" \"$@\" </dev/null >/tmp/xa-agent.log 2>&1 & \
-                 elif command -v nohup >/dev/null 2>&1; then nohup \"$EXE\" \"$@\" </dev/null >/tmp/xa-agent.log 2>&1 & \
-                 else ( trap '' HUP; exec \"$EXE\" \"$@\" </dev/null >/tmp/xa-agent.log 2>&1 ) & fi",
+                r#"
+                OLD_PID="$1"; TMP="$2"; EXE="$3"; shift 3
+                i=0
+                while [ $i -lt 30 ] && kill -0 "$OLD_PID" 2>/dev/null; do
+                    sleep 0.2; i=$((i+1))
+                done
+                if kill -0 "$OLD_PID" 2>/dev/null; then kill -9 "$OLD_PID" 2>/dev/null || true; sleep 0.5; fi
+                trap '' HUP
+                start() {
+                    if command -v setsid >/dev/null 2>&1; then
+                        setsid "$EXE" "$@" </dev/null >>/tmp/xa-agent.log 2>&1 &
+                    else
+                        "$EXE" "$@" </dev/null >>/tmp/xa-agent.log 2>&1 &
+                    fi
+                    PID=$!
+                }
+                NEW="$EXE.new.$$"; OLD="$EXE.old.$$"
+                if ln "$EXE" "$OLD" && cp "$TMP" "$NEW" && chmod 755 "$NEW" && mv -f "$NEW" "$EXE"; then
+                    start "$@"
+                    sleep 8
+                    if ! kill -0 "$PID" 2>/dev/null; then
+                        mv -f "$OLD" "$EXE" && start "$@"
+                    fi
+                else
+                    start "$@"
+                fi
+                rm -f "$NEW" "$OLD" "$TMP"
+                "#,
             )
             .arg("_")
             .arg(&old_pid)
@@ -454,12 +474,8 @@ impl SpeakerExecutor {
 
         if let Some(ref mut child) = listener {
             if let Some(stdout) = child.stdout.take() {
-                wait_for_tts_playback_finish(
-                    stdout,
-                    start_generation,
-                    self.playback_gen.clone(),
-                )
-                .await;
+                wait_for_tts_playback_finish(stdout, start_generation, self.playback_gen.clone())
+                    .await;
             }
             let _ = child.kill().await;
             let _ = child.wait().await;

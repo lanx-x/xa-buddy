@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+semver = "1"
 tower-http = { version = "0.6", features = ["fs"] }
 xa-log.workspace = true
 xa-skill-protocol.workspace = true

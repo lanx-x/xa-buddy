@@ -47,12 +47,13 @@ pub fn resolve_agent_binary(
             "uploaded".to_string(),
         ));
     }
-    candidates.push((
-        agent_dir.join("xa-agent"),
-        arch.clone(),
-        "uploaded".to_string(),
-    ));
-
+    if requested_arch.is_none() || load_meta(data_dir).arch.as_deref() == Some(arch.as_str()) {
+        candidates.push((
+            agent_dir.join("xa-agent"),
+            arch.clone(),
+            "uploaded".to_string(),
+        ));
+    }
     // Check cargo cross-compile output directories (LX06 primary aarch64 + armv7 fallback)
     let target_order: &[(&str, &str)] = match arch.as_str() {
         "armv7" => &[
@@ -84,12 +85,14 @@ pub fn resolve_agent_binary(
                 arch.clone(),
                 "bin".to_string(),
             ));
-            candidates.push((dir.join("xa-agent"), arch.clone(), "bin".to_string()));
+            if requested_arch.is_none() || arch == "aarch64" {
+                candidates.push((dir.join("xa-agent"), arch.clone(), "bin".to_string()));
+            }
         }
     }
 
     for (path, resolved_arch, source) in candidates {
-        if path.is_file() {
+        if (requested_arch.is_none() || resolved_arch == arch) && path.is_file() {
             return Some((path, resolved_arch, source));
         }
     }
@@ -150,18 +153,48 @@ pub fn inspect_hosted_agent(data_dir: &Path, requested_arch: Option<&str>) -> Ho
 
 fn extract_embedded_agent_version(bytes: &[u8]) -> Option<String> {
     const PREFIX: &[u8] = b"XA_AGENT_VER=";
-    let pos = bytes.windows(PREFIX.len()).position(|w| w == PREFIX)?;
-    let rest = &bytes[pos + PREFIX.len()..];
-    let end = rest
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(rest.len().min(64));
-    let s = std::str::from_utf8(&rest[..end.min(64)]).ok()?.trim();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
+    bytes
+        .windows(PREFIX.len())
+        .enumerate()
+        .filter(|(_, w)| *w == PREFIX)
+        .find_map(|(i, _)| {
+            let rest = &bytes[i + PREFIX.len()..];
+            let end = rest.iter().take(96).position(|&b| b == 0)?;
+            let version = std::str::from_utf8(&rest[..end]).ok()?;
+            semver::Version::parse(version).ok()?;
+            Some(version.into())
+        })
+}
+
+pub fn update_artifact(bytes: &[u8], arch: &str) -> Option<(String, String)> {
+    if !bytes.starts_with(b"\x7fELF") || bytes.len() < 20 || bytes[5] != 1 {
+        return None;
     }
+    let actual = match u16::from_le_bytes([bytes[18], bytes[19]]) {
+        183 => "aarch64",
+        40 => "armv7",
+        62 => "x86_64",
+        _ => return None,
+    };
+    if actual != arch {
+        return None;
+    }
+    Some((
+        extract_embedded_agent_version(bytes)?,
+        xa_agent_protocol::sha256_hex(bytes),
+    ))
+}
+
+#[test]
+fn require_matching_elf_and_exact_version() {
+    let mut b = vec![0; 20];
+    b[..4].copy_from_slice(b"\x7fELF");
+    b[5] = 1;
+    b[18] = 183;
+    assert!(update_artifact(&b, "aarch64").is_none());
+    b.extend_from_slice(b"XA_AGENT_VER=bad\0XA_AGENT_VER=1.0.3+build\0");
+    assert!(update_artifact(&b, "armv7").is_none());
+    assert_eq!(update_artifact(&b, "aarch64").unwrap().0, "1.0.3+build");
 }
 
 pub fn save_uploaded_binary(

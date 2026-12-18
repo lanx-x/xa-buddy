@@ -71,6 +71,16 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 每个音箱助手通过一个 `[server]` 配置段指定连接的服务端，详见 [通信协议](PROTOCOL.md)。
 
+## 版本检查与更新
+
+`xa-server/src/api/updates.rs` 汇总三类版本来源。服务端与独立语音引擎共用发布索引，技能使用官方仓库，助手使用本机托管程序。自动检查默认开启，启动后 30 秒首次检查，随后间隔 24 小时。`data/update_settings.json` 存储开关，`data/updates_cache.json` 保存最近结果。读取时根据当前安装来源、平台、运行环境和在线音箱重新计算可用更新。
+
+发布 `vX.Y.Z` 标签前将工作区版本同步为 `X.Y.Z`。`release.yml` 等待基础版、Python 版和语音引擎镜像全部发布成功后创建 GitHub Release，并触发 `pages.yml`。每次 Pages 构建运行 `scripts/version_index.py`，选取正式 Release 中最高的语义化版本，将 `version.json` 与 Demo 一起发布。首次发布正式版前没有版本索引。Demo 使用浏览器内的模拟更新状态。
+
+`skills/install.rs` 在技能目录所在文件系统内解压并校验安装包。仓库安装写入 `.xa-install.json`，本地 ZIP 和二进制部署清除来源记录。服务端保留原目录至新程序通过检查，再删除备份。若进程在切换期间中断，下次启动会先恢复 `.rollback` 中的原目录。配置、触发词覆盖和业务数据独立保存。批量任务逐个执行，各自报告结果。
+
+助手按 `hello` 上报的架构选择 ELF 文件，校验程序内嵌版本，并随 `self_update` 下发 SHA-256。助手先在目标目录准备新文件，再替换程序，保留原文件用于启动早期退出时恢复。服务端通过同一音箱的新连接确认结果，超时后提示检查网络或重新部署。小米云端连接不参与助手更新。
+
 ## 本地验证
 
 先构建正式前端，再运行 `cargo build --workspace` 和 `cargo test --workspace`。使用 Python 3.11 及以上版本并安装 websockets 14 或更高版本。

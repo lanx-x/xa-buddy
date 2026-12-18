@@ -54,6 +54,8 @@ export async function loadDemoRegistry(): Promise<RemoteSourceCatalog> {
       supported_platforms: Object.keys(assets).sort(),
       compatible: Boolean(asset),
       download_url: asset ? new URL(asset.url, registryUrl).href : null,
+      blocked_reason: !asset ? '当前平台没有安装包' :
+        !/^[0-9a-f]{64}$/i.test(asset.sha256 ?? '') ? '缺少有效的安装包校验值' : null,
       sha256: asset?.sha256,
       size: asset?.size,
       installed: false,

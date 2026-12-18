@@ -15,7 +15,7 @@
 
 ### 1.2 待机和激活
 
-建立连接后上报 `hello`，初始保持待机。服务器选择音箱助手时发送 `activate`，成功后同步语音输入方式与技能触发词。切换小米云端时发送 `enter_standby`，助手停止采集和轮询、卸载 Hook，回复 ACK，保留管理连接。断线后待机并退避重连。协议类型见 `packages/xa-agent-protocol`。
+建立连接后上报 `hello`，其中 `agent_arch` 为程序目标架构（`aarch64`、`arm` 或 `x86_64`），`agent_version` 为含构建标识的完整版本号。初始保持待机。服务器选择音箱助手时发送 `activate`，成功后同步语音输入方式与技能触发词。切换小米云端时发送 `enter_standby`，助手停止采集和轮询、卸载 Hook，回复 ACK，保留管理连接。断线后待机并退避重连。协议类型见 `packages/xa-agent-protocol`。
 
 ### 1.3 WebSocket Text 帧（JSON 控制与事件）
 
@@ -273,17 +273,33 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
   - `PUT /api/v1/devices/{id}/mode` 选择接入方式，提交 `{"mode":"agent"}` 或 `{"mode":"cloud"}`。音箱通过绑定账号或助手连接自动添加。
   - `DELETE /api/v1/devices/{id}`：解绑设备
   - `POST /api/v1/devices/{id}/test-tts`：发送测试语音
-- **技能管理与第三方技能源**
+- **技能管理与官方仓库**
   - `GET /api/v1/skills`：获取所有已安装 Skill 清单、运行状态、图标、UI 挂载路径与 `config_schema`
   - `GET /skills/{id}/icon`：读取 Skill 包内声明的本地图标静态资源
   - `POST /api/v1/skills/install`：上传 `.zip` 包或触发扫描 `skills/` 目录热安装
   - `POST /api/v1/skills/{id}/enable` / `disable`：热启停 Skill 子进程并更新路由
   - `PUT /api/v1/skills/{id}/config`：保存配置并触发 Skill 热重载
   - `DELETE /api/v1/skills/{id}?purge_data=false`：卸载 Skill（可选清理 `data/skills/{id}/`）
-  - `GET / POST /api/v1/skill-sources`：列出或新增第三方技能源地址
-  - `DELETE /api/v1/skill-sources/{id}`：移除指定第三方技能源
-  - `GET /api/v1/skill-sources/catalog`：拉取并聚合所有已配置源的远程技能清单（含已安装状态与版本更新标记）
-  - `POST /api/v1/skill-sources/install`：`{ "download_url": "https://...", "sha256": "<optional-64-hex>" }` 下载远程 `.zip` 技能包、校验 SHA-256 并热安装
+  - `GET /api/v1/skill-sources` 列出技能源，控制台仅支持官方仓库。
+  - `GET /api/v1/skill-sources/catalog` 读取仓库缓存并重新计算 `installed_version`、`has_update` 和 `blocked_reason`。无缓存时拉取，指定 `?refresh=true` 主动刷新。
+  - `POST /api/v1/skill-sources/install` 提交 `{"id":"weather","version":"1.0.0"}`，由服务端从仓库索引选择安装包。仅用于首次安装，成功返回 `201`。已安装记录的 `source` 分为 `registry`、`custom` 和 `builtin`。
+
+#### 更新管理
+
+以下接口使用管理端鉴权。查询只读本地状态。检查时并行读取 [服务端发布索引](https://lanx-x.github.io/xa-buddy/version.json) 和官方技能索引，每个请求限时 10 秒。版本比较使用 SemVer，仅提示优先级更高的正式版，忽略构建标识的差异。
+
+| 请求 | 行为 |
+| --- | --- |
+| `GET /api/v1/updates` | 返回 `auto_check`、`last_checked`、`error`、`current`、`latest`、`server_update`、`skills`、`agents`、`jobs` |
+| `PUT /api/v1/updates` | 提交 `{"auto_check":false}` 保存自动检查设置，返回更新概览 |
+| `POST /api/v1/updates/check` | 立即检查并返回概览，部分失败时保留对应缓存并填写 `error`。`last_checked` 记录最近一次全部成功的时间 |
+| `POST /api/v1/skills/{id}/update` | 提交 `{"version":"1.0.1"}`，服务端按官方记录核对目标版本 |
+| `POST /api/v1/skills/update-all` | 顺序更新检查通过的技能，跳过阻塞项，记录每项结果，单项失败时继续 |
+| `POST /api/v1/devices/{id}/update-agent` | 可提交 `{"server_url":"http://example.local:37890"}` 指定音箱可访问的服务端地址。架构和目标版本由服务端确定 |
+
+`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的仓库技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 仅列出有匹配新版程序的在线助手，含 `id`、`current`、`version`、`arch` 和 `sha256`。
+
+更新任务受理后返回 `202`，目标不可用或正在执行时返回 `409`。`jobs` 记录本次服务端运行期间各目标的最近一次任务，字段为 `kind`（`skill` 或 `agent`）、`id`、`version`、`status`（`pending`、`completed`、`failed`）、`message`。实时事件 `update_available` 和 `update_checked` 通知客户端重新读取概览。`update_progress`、`update_completed`、`update_failed` 携带任务标识、版本和消息。助手 ACK 只表示已安排重启，服务端继续等待同一音箱的 `hello`，90 秒内收到匹配的完整版本和架构才确认成功。
 
 #### Skill Registry 索引 JSON 规范（v1）
 
@@ -328,7 +344,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
   1. 精确匹配 `{os}-{arch}-{libc}`（Linux）或 `{os}-{arch}`（macOS / Windows）；
   2. Linux `glibc` 宿主回退匹配 `{os}-{arch}-musl`；
   3. 通用回退匹配 `any`。
-- **完整性校验**：当匹配资产提供 `sha256`（64 位十六进制）时，`xa-server` 下载后强制校验哈希，不匹配将拒绝安装。
+- **完整性校验**：每个资产必须提供 `sha256`（64 位十六进制）。安装和更新均校验下载内容及包内 `id`、`version`，缺失或不匹配即拒绝。
 - **全局策略**
   - `GET / PUT /api/v1/system/dnd`：读取/更新全局静音时段与插播恢复策略
   - `GET /api/v1/system/queue`：查看当前播报队列状态

@@ -1,3 +1,4 @@
+pub(crate) mod updates;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +33,7 @@ use crate::store::{DndPolicy, HttpApiConfig, PersistentStore};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub updates: Arc<updates::Updates>,
     pub audio_proxy: crate::audio_proxy::AudioProxy,
     pub config: Arc<ServerConfig>,
     pub store: Arc<PersistentStore>,
@@ -50,6 +52,13 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/api/v1/updates",
+            get(updates::get_status).put(updates::configure),
+        )
+        .route("/api/v1/updates/check", post(updates::check))
+        .route("/api/v1/skills/{id}/update", post(updates::one))
+        .route("/api/v1/skills/update-all", post(updates::batch))
         .route("/audio/reply/{token}", get(crate::audio_proxy::relay))
         // Health & Public Management REST API
         .route("/api/v1/health", get(api_health))
@@ -487,8 +496,6 @@ struct AgentBinaryQuery {
 struct UpdateAgentRequest {
     #[serde(default)]
     server_url: Option<String>,
-    #[serde(default)]
-    arch: Option<String>,
 }
 
 fn infer_server_base_url(headers: &HeaderMap, explicit: Option<&str>) -> String {
@@ -606,41 +613,8 @@ async fn api_update_device_agent(
         return resp;
     }
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let Some(backend) = state.devices.get_agent(&id) else {
-        return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
-    };
-    if !backend.is_online() {
-        return json_error(StatusCode::BAD_REQUEST, format!("device `{id}` is offline"));
-    }
-
-    let info = crate::agent_dist::inspect_hosted_agent(&state.config.data_dir, req.arch.as_deref());
-    if !info.available {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "服务端尚未托管 xa-agent 二进制文件，请先在设备中心上传或编译 xa-agent",
-        );
-    }
-
     let base = infer_server_base_url(&headers, req.server_url.as_deref());
-    let download_url = format!("{base}/api/v1/agent/binary?arch={}", info.arch);
-    match backend
-        .self_update(
-            download_url.clone(),
-            info.sha256.clone(),
-            Some(info.version.clone()),
-        )
-        .await
-    {
-        Ok(()) => Json(serde_json::json!({
-            "ok": true,
-            "device_id": id,
-            "version": info.version,
-            "sha256": info.sha256,
-            "download_url": download_url,
-        }))
-        .into_response(),
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
-    }
+    updates::agent(state, id, base).await
 }
 
 async fn api_list_skills(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -664,6 +638,13 @@ async fn api_skills_deploy_info(State(state): State<AppState>, headers: HeaderMa
     Json(state.skills.deploy_info()).into_response()
 }
 
+async fn install_local(
+    manager: Arc<SkillManager>,
+    body: Bytes,
+) -> anyhow::Result<Vec<crate::skills::SkillSummary>> {
+    tokio::spawn(async move { manager.install_zip_package(&body).await }).await?
+}
+
 async fn api_deploy_skill_zip(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -678,7 +659,7 @@ async fn api_deploy_skill_zip(
             "request body must be a .zip skill package",
         );
     }
-    match state.skills.install_zip_package(&body).await {
+    match install_local(state.skills, body).await {
         Ok(list) => Json(serde_json::json!({
             "ok": true,
             "skills": list,
@@ -786,7 +767,7 @@ async fn api_install_skills(
 
     if content_type.contains("application/zip") || content_type.contains("application/octet-stream")
     {
-        return match state.skills.install_zip_package(&body).await {
+        return match install_local(state.skills, body).await {
             Ok(list) => Json(list).into_response(),
             Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
         };
@@ -1560,9 +1541,8 @@ struct UpsertSkillSourceReq {
 
 #[derive(Debug, Deserialize)]
 struct InstallRemoteSkillReq {
-    download_url: String,
-    #[serde(default)]
-    sha256: Option<String>,
+    id: String,
+    version: String,
 }
 
 async fn api_list_skill_sources(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1603,12 +1583,21 @@ async fn api_delete_skill_source(
     )
 }
 
-async fn api_skill_sources_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct CatalogQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+async fn api_skill_sources_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CatalogQuery>,
+) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
     let host_platform = state.skills.host_platform_key();
-    match state.skills.fetch_remote_catalog().await {
+    match updates::catalog_for_ui(&state, q.refresh).await {
         Ok(catalog) => Json(serde_json::json!({
             "host_platform": host_platform,
             "sources": catalog,
@@ -1626,10 +1615,18 @@ async fn api_install_remote_skill(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    match state
-        .skills
-        .install_from_url(&req.download_url, req.sha256.as_deref())
+    let Some(item) = updates::catalog(&state)
         .await
+        .into_iter()
+        .flat_map(|s| s.skills)
+        .find(|s| s.id == req.id && s.version == req.version && !s.installed)
+    else {
+        return json_error(StatusCode::CONFLICT, "请刷新仓库并选择未安装的技能");
+    };
+    match tokio::spawn(async move { state.skills.install_catalog(&item, false).await })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|v| v)
     {
         Ok(skills) => (
             StatusCode::CREATED,
