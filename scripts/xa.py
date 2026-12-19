@@ -93,6 +93,9 @@ Commands:
   test [all|web|rust|voice]
       运行单元测试与前端构建校验（默认 all）
 
+  demo [--port 4173] [--host 127.0.0.1]
+      构建并本地预览静态 Demo（退出预览后自动恢复生产构建）
+
   clean
       清理 target/ 与 packages/xa-web/dist
 
@@ -444,6 +447,68 @@ def do_build_web() -> None:
     if not (WEB_DIR / "node_modules").is_dir():
         run(cmd("npm", "--prefix", WEB_DIR, "ci"))
     run(cmd("npm", "--prefix", WEB_DIR, "run", "build"))
+
+
+def do_build_demo() -> None:
+    print("==> Building static Demo (packages/xa-web/dist)...")
+    if not (WEB_DIR / "node_modules").is_dir():
+        run(cmd("npm", "--prefix", WEB_DIR, "ci"))
+    env = os.environ.copy()
+    env["VITE_BASE_PATH"] = "/"
+    run(cmd("npm", "--prefix", WEB_DIR, "run", "build:demo"), env=env)
+
+
+def cmd_demo(args: list[str]) -> int:
+    args = list(args)
+    host = env_or_default("XA_DEMO_HOST", "127.0.0.1")
+    port = env_or_default("XA_DEMO_PORT", "4173")
+    while args:
+        option = args.pop(0)
+        if option == "--port":
+            if not args:
+                fail("missing --port value")
+            port = args.pop(0)
+        elif option == "--host":
+            if not args:
+                fail("missing --host value")
+            host = args.pop(0)
+        elif option in ("-h", "--help"):
+            usage()
+            return 0
+        else:
+            fail(f"Unknown demo option: {option}")
+    try:
+        port_num = int(port)
+    except ValueError:
+        fail(f"Invalid port: {port}")
+    if not 1 <= port_num <= 65535:
+        fail(f"Port out of range: {port}")
+
+    do_build_demo()
+    env = os.environ.copy()
+    env["VITE_BASE_PATH"] = "/"
+    print(f"==> Previewing Demo at http://{host}:{port_num}/ (Ctrl+C to stop)")
+    try:
+        run(
+            cmd(
+                "npm",
+                "--prefix",
+                WEB_DIR,
+                "run",
+                "preview",
+                "--",
+                "--host",
+                host,
+                "--port",
+                str(port_num),
+                "--strictPort",
+            ),
+            env=env,
+        )
+    finally:
+        print("\n==> Restoring production web build...")
+        do_build_web()
+    return 0
 
 
 def do_build_rust(profile: str = "debug") -> None:
@@ -1669,6 +1734,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_release(args)
         if subcmd == "test":
             return cmd_test(args)
+        if subcmd == "demo":
+            return cmd_demo(args)
         if subcmd == "clean":
             return cmd_clean()
         if subcmd in ("-h", "--help", ""):

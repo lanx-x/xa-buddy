@@ -1,4 +1,4 @@
-.PHONY: help dev dev-all dev-voice dev-voice-runtime dev-web dev-agent log dev-shell dev-native dev-native-stop dev-runtime dev-stop web build build-voice build-agent build-docker push-docker test test-rust test-web test-voice clean
+.PHONY: help dev dev-all dev-voice dev-voice-runtime dev-web dev-agent log dev-shell dev-native dev-native-stop dev-runtime dev-stop web demo build build-voice build-agent build-docker push-docker test test-rust test-web test-voice clean
 
 help:
 	@echo "xa-buddy common commands (delegates to ./scripts/xa.py):"
@@ -14,6 +14,7 @@ help:
 	@echo "  make dev-shell    - Open a shell in the development container"
 	@echo "  make dev-native   - Run on the host instead (stop with dev-native-stop)"
 	@echo "  make web          - Type-check and build frontend (packages/xa-web/dist)"
+	@echo "  make demo         - Build and preview static Demo locally (PORT=4173)"
 	@echo "  make build        - Build all (frontend + release Rust + xa-voice + xa-agent + Docker images)"
 	@echo "  make build-voice  - Set up xa-voice Python venv, deps, compile check, and models"
 	@echo "  make build-agent  - Cross-compile static xa-agent binary for Xiaomi LX06"
@@ -35,6 +36,9 @@ dev-native-stop:
 
 web:
 	./scripts/xa.py build web
+
+demo:
+	./scripts/xa.py demo $(if $(PORT),--port $(PORT),)
 
 build:
 	./scripts/xa.py build all --release

@@ -1,6 +1,7 @@
 import { devicePlayback } from './devicePlayback'
 import { voiceEngineApplicability } from './voiceEngineApplicability'
 import { useUpdates, UpdateSettings, UpdateDialog } from './Updates'
+import Notice from './Notice'
 import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
 import Modal from './Modal'
@@ -1685,11 +1686,51 @@ export default function App() {
                               const caps = dev.speaker_caps
                               const features = [...(caps?.outputs ?? []), ...(caps?.reopen_mic ? ['reopen_mic'] : []), ...(caps?.send_udp ? ['send_udp'] : [])]
                               const ttsVal = ttsInputs[dev.device_id] ?? ''
+                              const agentApplicable = dev.mode === 'agent' && dev.has_agent !== false
+                              const agentUpdate = agentApplicable
+                                ? updates.data?.agents.find((a) => a.id === dev.device_id)
+                                : undefined
+                              const agentJob = agentApplicable
+                                ? updates.data?.jobs.find((j) => j.kind === 'agent' && j.id === dev.device_id)
+                                : undefined
+                              const agentUpdating = agentJob?.status === 'pending'
                               return (
                                 <div
                                   key={dev.device_id}
                                   className="xa-card xa-fade-in rounded-lg border border-slate-200/80 bg-white p-4 sm:p-6 shadow-sm hover:border-slate-300 transition-all duration-200 space-y-5"
                                 >
+                                  {(agentUpdate || agentUpdating) && (
+                                    <Notice
+                                      tone="warning"
+                                      title={agentUpdating ? '正在更新音箱助手' : '音箱助手版本过旧，建议更新'}
+                                      action={
+                                        agentUpdate && !agentUpdating ? (
+                                          <button
+                                            type="button"
+                                            className="xa-action secondary shrink-0 w-full sm:w-auto"
+                                            onClick={() =>
+                                              updates.open({
+                                                agent: dev.device_id,
+                                                name: dev.name,
+                                                version: agentUpdate.version,
+                                              })
+                                            }
+                                          >
+                                            更新助手
+                                          </button>
+                                        ) : undefined
+                                      }
+                                    >
+                                      {agentUpdating
+                                        ? `${agentJob?.message ?? '正在升级'}…`
+                                        : agentUpdate && (
+                                          <>
+                                            当前版本 v{agentUpdate.current}，最新版本 v{agentUpdate.version.split('+')[0]}。
+                                            {agentJob?.status === 'failed' && ` 上次更新失败：${agentJob.message}`}
+                                          </>
+                                        )}
+                                    </Notice>
+                                  )}
                                   {/* Card Header with Official Speaker Silhouette Illustration */}
                                   <div className="flex flex-wrap items-center justify-between gap-4">
                                     <div className="flex items-center gap-4">
@@ -1767,7 +1808,6 @@ export default function App() {
                                       >
                                         ⏸ 暂停
                                       </button>
-                                      {updates.action('agent', dev.device_id, dev.name)}
                                       <button
                                         onClick={() => toggleHideDevice(dev, true)}
                                         title="隐藏此音箱（小米云端下同时停止后台轮询）"
@@ -2582,26 +2622,23 @@ export default function App() {
                       </div>
 
                       {devicesLoaded && (voiceEngineDevices.applicable !== voiceEngineDevices.total || voiceEngineDevices.total === 0) && (
-                        <div
-                          role="status"
-                          className={`flex flex-col items-start gap-2 rounded-md border px-3.5 py-2.5 text-xs leading-relaxed sm:flex-row sm:flex-wrap sm:items-center sm:justify-between ${voiceEngineDevices.applicable === 0
-                            ? 'bg-amber-50 border-amber-200 text-amber-800'
-                            : 'bg-slate-50 border-slate-200 text-slate-600'}`}
+                        <Notice
+                          tone={voiceEngineDevices.applicable === 0 ? 'warning' : 'muted'}
+                          title={
+                            voiceEngineDevices.total === 0
+                              ? '尚未添加音箱，配置暂不生效'
+                              : voiceEngineDevices.applicable === 0
+                                ? '当前没有在线音箱使用独立语音识别，配置暂不生效'
+                                : `当前配置仅适用于 ${voiceEngineDevices.applicable} / ${voiceEngineDevices.total} 台音箱`
+                          }
+                          action={
+                            <button type="button" className="xa-action secondary shrink-0 w-full sm:w-auto" onClick={() => navigate('devices')}>
+                              前往设备
+                            </button>
+                          }
                         >
-                          <div className="min-w-0 w-full space-y-0.5 sm:w-auto sm:flex-1 sm:basis-56">
-                            <div className="font-semibold">
-                              {voiceEngineDevices.total === 0
-                                ? '尚未添加音箱，配置暂不生效'
-                                : voiceEngineDevices.applicable === 0
-                                  ? '当前没有在线音箱使用独立语音识别，配置暂不生效'
-                                  : `当前配置仅适用于 ${voiceEngineDevices.applicable} / ${voiceEngineDevices.total} 台音箱`}
-                            </div>
-                            <div>请确认音箱在线，在设备页选择「音箱助手」与「独立语音识别」。仍可提前保存配置。</div>
-                          </div>
-                          <button type="button" className="xa-action secondary shrink-0 w-full sm:w-auto" onClick={() => navigate('devices')}>
-                            前往设备
-                          </button>
-                        </div>
+                          请确认音箱在线，在设备页选择「音箱助手」与「独立语音识别」。仍可提前保存配置。
+                        </Notice>
                       )}
 
                       <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">

@@ -228,7 +228,7 @@ export function installDemoMock() {
       playback_status: 'playing',
       volume: 42,
       hostname: 'mico-lx06-living',
-      agent_version: '0.1.3',
+      agent_version: '0.1.14',
       firmware_version: '1.94.13',
       mic_muted: false,
       sn: 'DEMO/00001',
@@ -295,11 +295,11 @@ export function installDemoMock() {
       blocked_reason: entry.blocked_reason || (!presets.has(entry.id) && entry.runtime_error) || (!entry.compatible ? '当前平台没有安装包' : null) }
   })
   const overview = () => ({
-    current: '0.1.7', native_asset: null, auto_check: autoCheck, last_checked: checked, error: null, server_update: true,
-    latest: { version: '0.1.8', published_at: new Date(now - 86400000).toISOString(),
+    current: '0.1.15', native_asset: null, auto_check: autoCheck, last_checked: checked, error: null, server_update: true,
+    latest: { version: '0.1.16', published_at: new Date(now - 86400000).toISOString(),
       release_url: 'https://github.com/lanx-x/xa-buddy/releases', summary: ['演示版本 · 改进音箱连接稳定性和技能更新体验'] },
-    agents: devices.filter(d => d.mode === 'agent' && d.online && d.agent_connected && d.agent_version === '0.1.3')
-      .map(d => ({ id: d.device_id, current: d.agent_version, version: '0.1.7', arch: 'aarch64' })),
+    agents: devices.filter(d => d.mode === 'agent' && d.online && d.agent_connected && d.agent_version && d.agent_version !== '0.1.15')
+      .map(d => ({ id: d.device_id, current: d.agent_version, version: '0.1.15', arch: 'aarch64' })),
     skills: catalog().filter(s => s.has_update), jobs,
   })
 
@@ -446,7 +446,7 @@ export function installDemoMock() {
     }
     if (path === '/api/v1/skills/deploy/info' && method === 'GET') {
       return jsonResp({
-        server_version: '0.1.7',
+        server_version: '0.1.15',
         os: 'linux',
         arch: 'x86_64',
         libc: 'musl',
