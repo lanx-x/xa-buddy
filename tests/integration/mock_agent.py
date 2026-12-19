@@ -32,6 +32,8 @@ class MockAgentState:
         self.connected = asyncio.Event()
         self.playback_id = None
         self.datagrams = []
+        self.defer_speaks = 0
+        self.deferred_speaks = []
 
     async def connect(self, port):
         async with websockets.connect(f'ws://127.0.0.1:{port}/api/v1/agent/ws',
@@ -66,6 +68,10 @@ class MockAgentState:
                         self.datagrams.append(payload)
                     elif cmd == 'speak':
                         self.speaks.append(payload['text'])
+                        if self.defer_speaks > 0:
+                            self.defer_speaks -= 1
+                            self.deferred_speaks.append((msg['msg_id'], payload))
+                            continue
                     elif cmd == 'play_url':
                         self.play_urls.append(payload['url'])
                         self.playback_id = payload.get('playback_id')

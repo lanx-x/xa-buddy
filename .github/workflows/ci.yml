@@ -69,6 +69,7 @@ jobs:
       - run: cargo build -p xa-server --locked
       - run: python tests/integration/dialog_audio.py
       - run: python tests/integration/skill_callbacks.py
+      - run: python tests/integration/media_interruption.py
 
   xa-voice:
     name: xa-voice Python Tests
