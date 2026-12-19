@@ -150,138 +150,141 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
     if not agent_assets:
         fail("--agent-assets is required for server image smoke tests")
     assets_dir = Path(agent_assets)
-    with tempfile.TemporaryDirectory(prefix="xa-release-smoke-", ignore_cleanup_errors=True) as work:
-        temp = Path(work)
-        data_dir = temp / "agent-data"
-        agent_cache = data_dir / "agent" / VERSION
-        agent_cache.mkdir(parents=True)
-        for agent_arch in AGENT_MACHINES:
-            asset_name = f"xa-agent-linux-{agent_arch}"
-            source = assets_dir / asset_name
-            if not source.is_file():
-                fail(f"missing agent artifact: {source}")
-            target = agent_cache / asset_name
-            shutil.copy2(source, target)
-            (agent_cache / f"{asset_name}.sha256").write_text(
-                hashlib.sha256(target.read_bytes()).hexdigest(), encoding="utf-8"
-            )
-
-        name = f"xa-server-smoke-{candidate_tag}-{runtime}-{arch}"
-        started = False
-        agent_proc = None
-        try:
-            run(
-                [
-                    "docker", "run", "-d", "--name", name,
-                    "-p", "127.0.0.1:37890:37890",
-                    "-v", f"{data_dir}:/app/data",
-                    image,
-                ]
-            )
-            started = True
-
-            health_ok = False
-            for _ in range(30):
-                try:
-                    body = fetch_json("http://127.0.0.1:37890/api/v1/health")
-                    if body.get("status") == "ok":
-                        print(json.dumps(body, ensure_ascii=False))
-                        health_ok = True
-                        break
-                except Exception:
-                    pass
-                inspected = run(
-                    ["docker", "inspect", "--format", "{{.State.Running}}", name],
-                    check=False,
-                    capture=True,
-                )
-                if inspected.stdout.strip() != "true":
-                    fail("Container exited before the health check passed")
-                time.sleep(2)
-            if not health_ok:
-                fail("Timed out waiting for /api/v1/health")
-
-            downloaded = {}
+    work = tempfile.mkdtemp(prefix="xa-release-smoke-")
+    try:
+            temp = Path(work)
+            data_dir = temp / "agent-data"
+            agent_cache = data_dir / "agent" / VERSION
+            agent_cache.mkdir(parents=True)
             for agent_arch in AGENT_MACHINES:
-                data = fetch_bytes(
-                    f"http://127.0.0.1:37890/api/v1/agent/binary?arch={agent_arch}"
+                asset_name = f"xa-agent-linux-{agent_arch}"
+                source = assets_dir / asset_name
+                if not source.is_file():
+                    fail(f"missing agent artifact: {source}")
+                target = agent_cache / asset_name
+                shutil.copy2(source, target)
+                (agent_cache / f"{asset_name}.sha256").write_text(
+                    hashlib.sha256(target.read_bytes()).hexdigest(), encoding="utf-8"
                 )
-                embedded = verify_agent_payload(data, agent_arch, VERSION)
-                print(f"verified xa-agent {agent_arch}: {embedded}")
-                path = temp / f"xa-agent-{agent_arch}"
-                path.write_bytes(data)
-                path.chmod(0o755)
-                downloaded[agent_arch] = path
 
-            if arch == "amd64":
-                native_arches = ["x86_64"]
-                if runtime == "basic":
-                    native_arches.append("armv7")
-            elif arch == "arm64":
-                native_arches = ["aarch64"]
-            else:
-                fail(f"Unsupported arch: {arch}")
-
-            for native_arch in native_arches:
-                device_id = f"release-smoke-{candidate_tag}-{runtime}-{arch}-{native_arch}"
-                config = temp / f"xa-agent-{native_arch}-smoke.toml"
-                agent_log = temp / f"xa-agent-{native_arch}-smoke.log"
-                instruction_log = temp / f"xa-agent-{native_arch}-instructions.log"
-                config.write_text(
-                    f"device_id = {json.dumps(device_id)}\n\n"
-                    "[watcher]\n"
-                    "enable_aivs_hook = false\n"
-                    f"instruction_log_path = {json.dumps(str(instruction_log))}\n\n"
-                    "[server]\n"
-                    'url = "ws://127.0.0.1:37890/api/v1/agent/ws"\n'
-                    "allow_insecure_ws = true\n",
-                    encoding="utf-8",
+            name = f"xa-server-smoke-{candidate_tag}-{runtime}-{arch}"
+            started = False
+            agent_proc = None
+            try:
+                run(
+                    [
+                        "docker", "run", "-d", "--name", name,
+                        "-p", "127.0.0.1:37890:37890",
+                        "-v", f"{data_dir}:/app/data",
+                        image,
+                    ]
                 )
-                with agent_log.open("wb") as log_file:
-                    agent_proc = subprocess.Popen(
-                        [str(downloaded[native_arch]), "--config", str(config)],
-                        stdout=log_file,
-                        stderr=subprocess.STDOUT,
+                started = True
+
+                health_ok = False
+                for _ in range(30):
+                    try:
+                        body = fetch_json("http://127.0.0.1:37890/api/v1/health")
+                        if body.get("status") == "ok":
+                            print(json.dumps(body, ensure_ascii=False))
+                            health_ok = True
+                            break
+                    except Exception:
+                        pass
+                    inspected = run(
+                        ["docker", "inspect", "--format", "{{.State.Running}}", name],
+                        check=False,
+                        capture=True,
                     )
-                try:
-                    connected = False
-                    timeout = 60 if native_arch == "armv7" else 30
-                    for _ in range(timeout):
-                        try:
-                            devices = fetch_json("http://127.0.0.1:37890/api/v1/devices", timeout=3)
-                            match = next(
-                                (
-                                    device for device in devices
-                                    if device.get("device_id") == device_id
-                                    and device.get("agent_connected") is True
-                                    and str(device.get("agent_version") or "").startswith(VERSION + "+")
-                                ),
-                                None,
-                            )
-                            if match is not None:
-                                print(json.dumps(match, ensure_ascii=False, separators=(",", ":")))
-                                connected = True
-                                break
-                        except Exception:
-                            pass
-                        if agent_proc.poll() is not None:
+                    if inspected.stdout.strip() != "true":
+                        fail("Container exited before the health check passed")
+                    time.sleep(2)
+                if not health_ok:
+                    fail("Timed out waiting for /api/v1/health")
+
+                downloaded = {}
+                for agent_arch in AGENT_MACHINES:
+                    data = fetch_bytes(
+                        f"http://127.0.0.1:37890/api/v1/agent/binary?arch={agent_arch}"
+                    )
+                    embedded = verify_agent_payload(data, agent_arch, VERSION)
+                    print(f"verified xa-agent {agent_arch}: {embedded}")
+                    path = temp / f"xa-agent-{agent_arch}"
+                    path.write_bytes(data)
+                    path.chmod(0o755)
+                    downloaded[agent_arch] = path
+
+                if arch == "amd64":
+                    native_arches = ["x86_64"]
+                    if runtime == "basic":
+                        native_arches.append("armv7")
+                elif arch == "arm64":
+                    native_arches = ["aarch64"]
+                else:
+                    fail(f"Unsupported arch: {arch}")
+
+                for native_arch in native_arches:
+                    device_id = f"release-smoke-{candidate_tag}-{runtime}-{arch}-{native_arch}"
+                    config = temp / f"xa-agent-{native_arch}-smoke.toml"
+                    agent_log = temp / f"xa-agent-{native_arch}-smoke.log"
+                    instruction_log = temp / f"xa-agent-{native_arch}-instructions.log"
+                    config.write_text(
+                        f"device_id = {json.dumps(device_id)}\n\n"
+                        "[watcher]\n"
+                        "enable_aivs_hook = false\n"
+                        f"instruction_log_path = {json.dumps(str(instruction_log))}\n\n"
+                        "[server]\n"
+                        'url = "ws://127.0.0.1:37890/api/v1/agent/ws"\n'
+                        "allow_insecure_ws = true\n",
+                        encoding="utf-8",
+                    )
+                    with agent_log.open("wb") as log_file:
+                        agent_proc = subprocess.Popen(
+                            [str(downloaded[native_arch]), "--config", str(config)],
+                            stdout=log_file,
+                            stderr=subprocess.STDOUT,
+                        )
+                    try:
+                        connected = False
+                        timeout = 60 if native_arch == "armv7" else 30
+                        for _ in range(timeout):
+                            try:
+                                devices = fetch_json("http://127.0.0.1:37890/api/v1/devices", timeout=3)
+                                match = next(
+                                    (
+                                        device for device in devices
+                                        if device.get("device_id") == device_id
+                                        and device.get("agent_connected") is True
+                                        and str(device.get("agent_version") or "").startswith(VERSION + "+")
+                                    ),
+                                    None,
+                                )
+                                if match is not None:
+                                    print(json.dumps(match, ensure_ascii=False, separators=(",", ":")))
+                                    connected = True
+                                    break
+                            except Exception:
+                                pass
+                            if agent_proc.poll() is not None:
+                                print(agent_log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+                                fail(f"xa-agent ({native_arch}) exited before connecting to xa-server")
+                            time.sleep(1)
+                        if not connected:
                             print(agent_log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
-                            fail(f"xa-agent ({native_arch}) exited before connecting to xa-server")
-                        time.sleep(1)
-                    if not connected:
-                        print(agent_log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
-                        fail(f"xa-agent ({native_arch}) did not register with xa-server")
-                finally:
-                    terminate_process(agent_proc)
-                    agent_proc = None
-        except BaseException:
-            terminate_process(agent_proc)
-            if started:
-                run(["docker", "logs", name], check=False)
-            raise
-        finally:
-            if started:
-                run(["docker", "rm", "-f", name], check=False, capture=True)
+                            fail(f"xa-agent ({native_arch}) did not register with xa-server")
+                    finally:
+                        terminate_process(agent_proc)
+                        agent_proc = None
+            except BaseException:
+                terminate_process(agent_proc)
+                if started:
+                    run(["docker", "logs", name], check=False)
+                raise
+            finally:
+                if started:
+                    run(["docker", "rm", "-f", name], check=False, capture=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def verify_image(args):
