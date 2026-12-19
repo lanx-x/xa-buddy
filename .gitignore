@@ -29,6 +29,8 @@ packages/xa-web/node_modules/
 packages/xa-web/dist/
 packages/xa-web/.vite/
 packages/xa-web/*.tsbuildinfo
+packages/xa-web/test-results/
+packages/xa-web/playwright-report/
 npm-debug.log*
 
 # Python & xa-voice

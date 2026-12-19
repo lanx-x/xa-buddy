@@ -50,6 +50,19 @@ jobs:
           VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
         run: npm --prefix packages/xa-web run build:demo
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('packages/xa-web/package-lock.json') }}
+
+      - name: Install Playwright Chromium
+        run: cd packages/xa-web && npx playwright install --with-deps chromium
+
+      - name: Smoke test Demo bundle
+        env:
+          VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
+        run: npm --prefix packages/xa-web run test:demo:smoke
+
       - name: Generate update index from published releases
         env:
           GH_TOKEN: ${{ github.token }}
