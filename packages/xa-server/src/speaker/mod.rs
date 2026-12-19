@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use chrono::{Datelike, Local, NaiveTime, Weekday};
+use futures_util::StreamExt;
 use serde::Serialize;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 use xa_agent_protocol::RoutingMeta;
-use xa_backend::{PlayUrlCmd, SpeakCmd, SpeakerBackend};
+use xa_backend::{PcmStreamParams, PlayUrlCmd, SpeakCmd, SpeakerBackend};
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArbiterOutcome {
     pub accepted: bool,
@@ -21,6 +22,7 @@ use crate::playback::PlaybackCoordinator;
 use crate::store::{DndDaySlot, DndPolicy, PersistentStore};
 
 const MAX_QUEUE_DEPTH: usize = 32;
+const MAX_PCM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerSource {
@@ -38,6 +40,11 @@ pub enum Invocation<'a> {
 pub enum Clip {
     Direct(String),
     Skill(crate::audio_proxy::AudioProxy, crate::audio_proxy::Source),
+}
+
+enum PreparedClip {
+    Url(String, Option<crate::audio_proxy::Lease>),
+    Pcm(crate::audio_proxy::AudioProxy, crate::audio_proxy::Source),
 }
 
 pub enum AudioAction {
@@ -97,6 +104,133 @@ fn estimate_tts_duration(text: &str) -> Duration {
     Duration::from_millis(ms)
 }
 
+async fn play_dialog_pcm(
+    device_id: &str,
+    item: &QueuedItem,
+    dialog_id: &str,
+    playback_id: &str,
+    proxy: &crate::audio_proxy::AudioProxy,
+    source: &crate::audio_proxy::Source,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    let crate::audio_proxy::Source::PcmStream {
+        sample_rate,
+        channels,
+        format,
+        ..
+    } = source
+    else {
+        bail!("expected PCM stream source");
+    };
+    let sample_rate = *sample_rate;
+    let channels = *channels;
+    let format = format.clone();
+    let started = std::time::Instant::now();
+
+    let response = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => Err(anyhow::anyhow!("audio reply dialog interrupted")),
+        res = proxy.open_pcm_stream(source) => res,
+    }?;
+    let handle = item
+        .backend
+        .open_pcm_stream(PcmStreamParams {
+            sample_rate,
+            channels,
+            format: format.clone(),
+            meta: RoutingMeta {
+                dialog_id: Some(dialog_id.to_string()),
+                playback_id: Some(playback_id.to_string()),
+                priority: item.priority,
+            },
+            interrupt_first: false,
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    info!(
+        event_name = "pcm.stream.started",
+        %device_id,
+        sample_rate,
+        channels,
+        format = %format,
+        "开始实时 PCM 音频推送"
+    );
+
+    let mut stream = Box::pin(response.bytes_stream());
+    let mut total_bytes = 0usize;
+    let mut saw_chunk = false;
+    let stream_res: Result<()> = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    bail!("audio reply dialog interrupted");
+                }
+                next = stream.next() => match next {
+                    Some(Ok(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        if !saw_chunk {
+                            saw_chunk = true;
+                            info!(
+                                event_name = "pcm.first_chunk",
+                                %device_id,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                bytes = bytes.len(),
+                                "收到技能首段 PCM 音频"
+                            );
+                        }
+                        for part in bytes.chunks(MAX_PCM_CHUNK_BYTES) {
+                            tokio::select! {
+                                biased;
+                                _ = &mut cancel_rx => {
+                                    bail!("audio reply dialog interrupted");
+                                }
+                                res = handle.write_chunk(part.to_vec()) => {
+                                    res.map_err(|err| anyhow::anyhow!("{err}"))?;
+                                }
+                            }
+                            total_bytes += part.len();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        bail!("读取技能 PCM 音频流失败：{err}");
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match stream_res {
+        Ok(()) => {
+            let finish_res: Result<()> = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    Err(anyhow::anyhow!("audio reply dialog interrupted"))
+                }
+                res = handle.finish() => res.map_err(|err| anyhow::anyhow!("{err}")),
+            };
+            finish_res?;
+            info!(
+                event_name = "playback.finished",
+                %device_id,
+                bytes = total_bytes,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "回复音频 PCM 播放完成"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            let _ = handle.cancel().await;
+            Err(err)
+        }
+    }
+}
+
 async fn execute_audio_item(
     device_id: &str,
     item: &QueuedItem,
@@ -115,8 +249,16 @@ async fn execute_audio_item(
     let prepared = match &item.action {
         AudioAction::DialogAudio { clip, .. } | AudioAction::PlayUrl { clip, .. } => {
             Some(match clip {
-                Clip::Direct(url) => (url.clone(), None),
-                Clip::Skill(proxy, source) => proxy.register(source.clone(), false)?,
+                Clip::Direct(url) => PreparedClip::Url(url.clone(), None),
+                Clip::Skill(proxy, source) => match source {
+                    crate::audio_proxy::Source::PcmStream { .. } => {
+                        PreparedClip::Pcm(proxy.clone(), source.clone())
+                    }
+                    _ => {
+                        let (url, lease) = proxy.register(source.clone(), false)?;
+                        PreparedClip::Url(url, lease)
+                    }
+                },
             })
         }
         _ => None,
@@ -160,41 +302,71 @@ async fn execute_audio_item(
             result
         }
         AudioAction::DialogAudio { dialog_id, .. } => {
-            let (url, _lease) = prepared.expect("prepared clip");
             let id = playback_id;
-            let Some(finished) = playback
-                .and_then(|coord| coord.watch_dialog_audio(device_id, dialog_id, id.clone()))
-            else {
-                bail!("audio reply dialog no longer active");
-            };
-            info!(event_name="playback.requested",%device_id,"请求播放回复音频");
-            item.backend
-                .play_url(PlayUrlCmd {
-                    url: url.clone(),
-                    meta: RoutingMeta {
-                        dialog_id: Some(dialog_id.clone()),
-                        playback_id: Some(id),
-                        priority: item.priority,
-                    },
-                    interrupt_first: item.backend.mode() == xa_skill_protocol::BackendKind::Cloud,
-                    seek_ms: None,
-                })
-                .await?;
-            tracing::debug!(event_name = "playback.ack", "音箱已确认播放命令");
-            // PlayUrl ACK only confirms dispatch. Keep the queue leased through EOF.
-            match tokio::time::timeout(Duration::from_secs(300), finished).await {
-                Ok(Ok(())) => info!(event_name="playback.finished",%device_id,"回复音频播放完成"),
-                Ok(Err(_)) => bail!("audio reply dialog interrupted"),
-                Err(_) => {
-                    let _ = item
-                        .backend
-                        .playback_ctrl(xa_agent_protocol::PlaybackAction::GetStatus)
-                        .await;
-                    warn!(event_name="playback.timeout",%device_id,"等待播放结束超时");
-                    bail!("unconfirmed playback completion");
+            match prepared.expect("prepared clip") {
+                PreparedClip::Url(url, _lease) => {
+                    let Some(finished) = playback
+                        .and_then(|coord| coord.watch_dialog_audio(device_id, dialog_id, id.clone()))
+                    else {
+                        bail!("audio reply dialog no longer active");
+                    };
+                    info!(event_name="playback.requested",%device_id,"请求播放回复音频");
+                    item.backend
+                        .play_url(PlayUrlCmd {
+                            url: url.clone(),
+                            meta: RoutingMeta {
+                                dialog_id: Some(dialog_id.clone()),
+                                playback_id: Some(id),
+                                priority: item.priority,
+                            },
+                            interrupt_first: item.backend.mode()
+                                == xa_skill_protocol::BackendKind::Cloud,
+                            seek_ms: None,
+                        })
+                        .await?;
+                    tracing::debug!(event_name = "playback.ack", "音箱已确认播放命令");
+                    // PlayUrl ACK only confirms dispatch. Keep the queue leased through EOF.
+                    match tokio::time::timeout(Duration::from_secs(300), finished).await {
+                        Ok(Ok(())) => {
+                            info!(event_name="playback.finished",%device_id,"回复音频播放完成")
+                        }
+                        Ok(Err(_)) => bail!("audio reply dialog interrupted"),
+                        Err(_) => {
+                            let _ = item
+                                .backend
+                                .playback_ctrl(xa_agent_protocol::PlaybackAction::GetStatus)
+                                .await;
+                            warn!(event_name="playback.timeout",%device_id,"等待播放结束超时");
+                            bail!("unconfirmed playback completion");
+                        }
+                    }
+                    Ok(())
+                }
+                PreparedClip::Pcm(proxy, source) => {
+                    let Some(cancel_rx) = playback.and_then(|coord| {
+                        coord.watch_dialog_pcm(device_id, dialog_id, id.clone())
+                    }) else {
+                        bail!("audio reply dialog no longer active");
+                    };
+                    info!(event_name="playback.requested",%device_id,"请求播放回复音频");
+                    let result = play_dialog_pcm(
+                        device_id,
+                        item,
+                        dialog_id,
+                        &id,
+                        &proxy,
+                        &source,
+                        cancel_rx,
+                    )
+                    .await;
+                    if let Some(coord) = playback {
+                        coord.clear_dialog_pcm(device_id, dialog_id, &id);
+                    }
+                    result.map_err(|err| {
+                        xa_backend::BackendError::CommandFailed(format!("{err:#}"))
+                    })
                 }
             }
-            Ok(())
         }
         AudioAction::PlayUrl {
             dialog_id,
@@ -202,7 +374,12 @@ async fn execute_audio_item(
             ..
         } => {
             let id = playback_id;
-            let (url, lease) = prepared.expect("prepared clip");
+            let (url, lease) = match prepared.expect("prepared clip") {
+                PreparedClip::Url(url, lease) => (url, lease),
+                PreparedClip::Pcm(_, _) => {
+                    bail!("PCM stream audio is only supported for voice dialog replies")
+                }
+            };
             if let Some(coord) = playback {
                 coord.start_clip(id.clone(), lease);
             }
@@ -506,6 +683,11 @@ impl SpeakerRuntime {
             access.check(&step)?;
             let mut udp_target = backend.clone();
             let audio = match &step {
+                Step::PlayMedia { source, .. }
+                    if matches!(source, xa_skill_protocol::AudioSource::PcmStream { .. }) =>
+                {
+                    bail!("PCM stream audio is only supported for play_audio")
+                }
                 Step::Audio { source, .. } | Step::PlayMedia { source, .. } => {
                     Some(Source::bind(source, access)?)
                 }

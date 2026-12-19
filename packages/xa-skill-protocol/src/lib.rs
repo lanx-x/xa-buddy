@@ -92,6 +92,14 @@ pub enum AudioSource {
     Stream {
         id: String,
     },
+    /// Raw PCM bytes from the skill's private audio listener, streamed directly to the speaker.
+    PcmStream {
+        id: String,
+        sample_rate: u32,
+        channels: u8,
+        /// Sample format understood by the speaker's PCM player (currently `S16_LE`).
+        format: String,
+    },
 }
 impl AudioSource {
     pub fn url(url: impl Into<String>) -> Self {
@@ -105,6 +113,19 @@ impl AudioSource {
     }
     pub fn stream(id: impl Into<String>) -> Self {
         Self::Stream { id: id.into() }
+    }
+    pub fn pcm_stream(
+        id: impl Into<String>,
+        sample_rate: u32,
+        channels: u8,
+        format: impl Into<String>,
+    ) -> Self {
+        Self::PcmStream {
+            id: id.into(),
+            sample_rate,
+            channels,
+            format: format.into(),
+        }
     }
 }
 
@@ -443,6 +464,26 @@ mod tests {
             serde_json::from_value::<VoiceInvokeResponse>(serde_json::to_value(&resp).unwrap())
                 .unwrap(),
             resp
+        );
+    }
+
+    #[test]
+    fn pcm_stream_audio_source_wire_contract() {
+        let source = AudioSource::pcm_stream("sdk_1", 24_000, 1, "S16_LE");
+        let json = serde_json::to_value(&source).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "pcm_stream",
+                "id": "sdk_1",
+                "sample_rate": 24000,
+                "channels": 1,
+                "format": "S16_LE"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AudioSource>(json).unwrap(),
+            source
         );
     }
 

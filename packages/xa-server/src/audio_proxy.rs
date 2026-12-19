@@ -1,7 +1,7 @@
 //! A short-lived speaker URL names one validated, server-bound source.
 use crate::api::AppState;
 use crate::skills::SkillAccess;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -24,6 +24,13 @@ pub enum Source {
     Remote(Url, bool),
     File(PathBuf),
     Stream(Url, String),
+    PcmStream {
+        url: Url,
+        secret: String,
+        sample_rate: u32,
+        channels: u8,
+        format: String,
+    },
 }
 impl Source {
     pub fn bind(source: &AudioSource, access: &SkillAccess) -> Result<Self> {
@@ -69,6 +76,37 @@ impl Source {
                     Url::parse(&format!("http://{}/audio/{id}", access.addr))?,
                     access.secret.clone(),
                 ))
+            }
+            AudioSource::PcmStream {
+                id,
+                sample_rate,
+                channels,
+                format,
+            } => {
+                ensure!(
+                    !id.is_empty()
+                        && id.len() <= 256
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+                    "invalid audio stream id"
+                );
+                ensure!(
+                    matches!(*sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000),
+                    "unsupported PCM sample rate {sample_rate}"
+                );
+                ensure!(
+                    matches!(*channels, 1 | 2),
+                    "unsupported PCM channel count {channels}"
+                );
+                ensure!(format == "S16_LE", "unsupported PCM format {format}");
+                Ok(Self::PcmStream {
+                    url: Url::parse(&format!("http://{}/audio/{id}", access.addr))?,
+                    secret: access.secret.clone(),
+                    sample_rate: *sample_rate,
+                    channels: *channels,
+                    format: format.clone(),
+                })
             }
         }
     }
@@ -181,6 +219,25 @@ impl AudioProxy {
         Ok(())
     }
 
+    pub async fn open_pcm_stream(&self, source: &Source) -> Result<reqwest::Response> {
+        let Source::PcmStream { url, secret, .. } = source else {
+            anyhow::bail!("expected PCM stream source");
+        };
+        let response = self
+            .client
+            .get(url.clone())
+            .bearer_auth(secret)
+            .send()
+            .await
+            .context("打开技能 PCM 音频流失败")?;
+        ensure!(
+            response.status().is_success(),
+            "技能 PCM 音频流返回 HTTP {}",
+            response.status()
+        );
+        Ok(response)
+    }
+
     async fn serve(
         &self,
         token: &str,
@@ -238,6 +295,7 @@ impl AudioProxy {
         let mut req = match source {
             Source::Remote(url, _) => self.client.request(method, url),
             Source::Stream(url, secret) => self.client.request(method, url).bearer_auth(secret),
+            Source::PcmStream { .. } => return Err(StatusCode::NOT_IMPLEMENTED),
             Source::File(file) => {
                 // The skill may have been updated between issuing and fetching the URL.
                 if tokio::fs::canonicalize(&file).await.as_ref().ok() != Some(&file) {
@@ -325,6 +383,42 @@ pub async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn opens_pcm_stream_with_skill_bearer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/audio/sdk_pcm",
+            axum::routing::get(|h: HeaderMap| async move {
+                if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer secret") {
+                    return (StatusCode::UNAUTHORIZED, Vec::new());
+                }
+                (StatusCode::OK, vec![1u8, 2, 3, 4])
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let proxy = AudioProxy::new(addr, Some(format!("http://{addr}"))).unwrap();
+        let source = Source::PcmStream {
+            url: Url::parse(&format!("http://{addr}/audio/sdk_pcm")).unwrap(),
+            secret: "secret".into(),
+            sample_rate: 24_000,
+            channels: 1,
+            format: "S16_LE".into(),
+        };
+        let resp = proxy.open_pcm_stream(&source).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), &[1, 2, 3, 4]);
+        let wrong = Source::PcmStream {
+            url: Url::parse(&format!("http://{addr}/audio/sdk_pcm")).unwrap(),
+            secret: "wrong".into(),
+            sample_rate: 24_000,
+            channels: 1,
+            format: "S16_LE".into(),
+        };
+        assert!(proxy.open_pcm_stream(&wrong).await.is_err());
+        task.abort();
+    }
+
     #[tokio::test]
     async fn range_head_and_revocation() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

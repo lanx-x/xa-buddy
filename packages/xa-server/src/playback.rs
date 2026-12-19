@@ -107,6 +107,8 @@ enum ForegroundState {
         factory_media_started: bool,
         // Dropping this sender cancels the wait on stop, disconnect or preemption.
         audio_reply: Option<oneshot::Sender<()>>,
+        // Dropping this sender cancels an active server-pushed PCM reply.
+        pcm_cancel: Option<oneshot::Sender<()>>,
     },
     Announcement {
         seq: u64,
@@ -333,9 +335,12 @@ impl PlaybackCoordinator {
         }
         match &dev.foreground {
             ForegroundState::Dialog {
-                audio_reply: Some(_),
+                audio_reply,
+                pcm_cancel,
                 ..
-            } => id.is_some() && id == dev.playback_id.as_deref(),
+            } if audio_reply.is_some() || pcm_cancel.is_some() => {
+                id.is_some() && id == dev.playback_id.as_deref()
+            }
             _ => id.is_none() || id == dev.playback_id.as_deref(),
         }
     }
@@ -740,6 +745,7 @@ impl PlaybackCoordinator {
                 stage: DialogStage::Active,
                 factory_media_started: false,
                 audio_reply: None,
+                pcm_cancel: None,
             };
             pause_drv
         };
@@ -779,6 +785,55 @@ impl PlaybackCoordinator {
                 Some(rx)
             }
             _ => None,
+        }
+    }
+
+    /// Register a server-pushed PCM reply for the active dialog. Dropping the
+    /// returned cancellation sender (on preemption, stop or disconnect) cancels the
+    /// PCM writer loop and sends `StreamCancel` to the speaker.
+    pub fn watch_dialog_pcm(
+        &self,
+        _device_id: &str,
+        dialog_id: &str,
+        playback_id: String,
+    ) -> Option<oneshot::Receiver<()>> {
+        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = map.as_mut()?;
+        match &mut dev.foreground {
+            ForegroundState::Dialog {
+                dialog_id: current,
+                is_factory: false,
+                stage: DialogStage::Active,
+                pcm_cancel,
+                ..
+            } if current == dialog_id => {
+                let (tx, rx) = oneshot::channel();
+                dev.clip_lease = None;
+                dev.playback_id = Some(playback_id);
+                *pcm_cancel = Some(tx);
+                Some(rx)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn clear_dialog_pcm(&self, _device_id: &str, dialog_id: &str, playback_id: &str) {
+        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev) = map.as_mut() else {
+            return;
+        };
+        if dev.playback_id.as_deref() != Some(playback_id) {
+            return;
+        }
+        if let ForegroundState::Dialog {
+            dialog_id: current,
+            pcm_cancel,
+            ..
+        } = &mut dev.foreground
+        {
+            if current == dialog_id {
+                *pcm_cancel = None;
+            }
         }
     }
 
@@ -2822,5 +2877,31 @@ mod tests {
             evs[0].1.kind,
             MediaEventKind::ResumeRequested { position_ms: Some(ms) } if ms >= 50_000
         ));
+    }
+
+    #[tokio::test]
+    async fn dialog_pcm_cancel_fires_on_stop_and_respects_playback_id() {
+        let sink = Arc::new(MockMediaSink::default());
+        let coord = PlaybackCoordinator::new(sink);
+        coord
+            .begin_foreground_dialog("dev-1", "dlg-1".into(), false, None)
+            .await;
+        let mut cancel = coord
+            .watch_dialog_pcm("dev-1", "dlg-1", "reply-pcm".into())
+            .expect("register pcm dialog");
+        assert!(coord.accepts_event("dev-1", Some("reply-pcm")));
+        assert!(!coord.accepts_event("dev-1", None));
+        assert!(!coord.accepts_event("dev-1", Some("reply-other")));
+
+        coord.clear_dialog_pcm("dev-1", "dlg-1", "reply-pcm");
+        assert!(coord.accepts_event("dev-1", None));
+
+        let mut cancel_after_stop = coord
+            .watch_dialog_pcm("dev-1", "dlg-1", "reply-pcm-2".into())
+            .expect("re-register pcm dialog");
+        coord.on_global_stop("dev-1", None).await;
+        assert!((&mut cancel_after_stop).await.is_err());
+        // The earlier receiver was cancelled when the registration was cleared.
+        assert!((&mut cancel).await.is_err());
     }
 }

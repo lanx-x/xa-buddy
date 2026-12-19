@@ -454,7 +454,11 @@ impl SpeakerBackend for AgentBackend {
             )
             .await?;
 
-        Ok(PcmStreamHandle::new(stream_id, sess.out_tx))
+        Ok(PcmStreamHandle::new(
+            stream_id,
+            sess.out_tx,
+            sess.pending_acks.clone(),
+        ))
     }
 
     fn shutdown(&self) {

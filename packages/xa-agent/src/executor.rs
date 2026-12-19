@@ -772,11 +772,24 @@ impl PcmStreamManager {
     }
 
     pub async fn end(&self, owner_session_id: u64, stream_id: u32) -> Result<()> {
-        let mut guard = self.active.lock().await;
-        if let Some(h) = guard.as_mut() {
-            if h.owner_session_id == owner_session_id && h.stream_id == stream_id {
-                // Closing chunk_tx moves the player task into the cancellable Draining state.
-                h.chunk_tx = None;
+        let mut done_rx = {
+            let mut guard = self.active.lock().await;
+            let Some(h) = guard.as_mut() else {
+                return Ok(());
+            };
+            if h.owner_session_id != owner_session_id || h.stream_id != stream_id {
+                return Ok(());
+            }
+            // Closing chunk_tx moves the player task into the cancellable Draining state.
+            h.chunk_tx = None;
+            h.done_rx.clone()
+        };
+        if *done_rx.borrow() {
+            return Ok(());
+        }
+        while done_rx.changed().await.is_ok() {
+            if *done_rx.borrow() {
+                break;
             }
         }
         Ok(())
@@ -1365,6 +1378,45 @@ mod tests {
         assert!(validate_pcm_params(100, 1, "S16_LE").is_err());
         assert!(validate_pcm_params(24_000, 0, "S16_LE").is_err());
         assert!(validate_pcm_params(24_000, 1, "--bad-flag").is_err());
+    }
+
+    #[tokio::test]
+    async fn pcm_stream_end_waits_for_drain_completion() {
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, oneshot, watch, Mutex};
+
+        let manager = PcmStreamManager {
+            alsa_device: None,
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            active: Arc::new(Mutex::new(None)),
+        };
+        let (chunk_tx, _chunk_rx) = mpsc::channel(4);
+        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        *manager.active.lock().await = Some(ActiveStreamHandle {
+            instance_id: 1,
+            owner_session_id: 11,
+            stream_id: 22,
+            chunk_tx: Some(chunk_tx),
+            cancel_tx: Some(cancel_tx),
+            done_rx,
+        });
+        let end = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.end(11, 22).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!end.is_finished(), "end returned before aplay drained");
+        assert!(manager
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .expect("active handle")
+            .chunk_tx
+            .is_none());
+        done_tx.send(true).unwrap();
+        end.await.unwrap().unwrap();
     }
 
     #[test]

@@ -752,13 +752,13 @@ async fn handle_incoming_text(
             send_ack(out_tx, reply_to, Ok(()))
         }
         ServerMessage::StreamEnd { stream_id } => {
-            let res = runtime
-                .platform
-                .audio_output()
-                .pcm_streams()
-                .end(session_id, stream_id)
-                .await;
-            send_ack(out_tx, reply_to, res)
+            let pcm_streams = runtime.platform.audio_output().pcm_streams().clone();
+            let ack_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let res = pcm_streams.end(session_id, stream_id).await;
+                let _ = send_ack(&ack_tx, reply_to, res);
+            });
+            true
         }
         ServerMessage::StreamCancel { stream_id } => {
             let res = runtime

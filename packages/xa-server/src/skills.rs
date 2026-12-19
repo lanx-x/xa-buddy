@@ -2933,6 +2933,29 @@ mod tests {
             assert!(bind(AudioSource::stream(key)).is_err());
         }
         assert!(bind(AudioSource::stream("clip-1_2")).is_ok());
+        for key in ["", "../api", "abc?x=1", "%2f"] {
+            assert!(bind(AudioSource::pcm_stream(key, 24_000, 1, "S16_LE")).is_err());
+        }
+        for (rate, channels, format) in [
+            (44_100, 1, "S16_LE"),
+            (24_000, 3, "S16_LE"),
+            (24_000, 1, "FLOAT_LE"),
+        ] {
+            assert!(bind(AudioSource::pcm_stream(
+                "pcm-1", rate, channels, format
+            ))
+            .is_err());
+        }
+        let bound = bind(AudioSource::pcm_stream("pcm-1_2", 24_000, 1, "S16_LE")).unwrap();
+        assert!(matches!(
+            bound,
+            Source::PcmStream {
+                sample_rate: 24_000,
+                channels: 1,
+                ref format,
+                ..
+            } if format == "S16_LE"
+        ));
         std::fs::remove_dir_all(temp).unwrap();
     }
 

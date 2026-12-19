@@ -219,13 +219,15 @@ expr = "0 * * * * *"
 
 UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，端口非零。服务端直发还支持回环地址。音箱代发需要 `speaker_caps.send_udp`，小米云端不支持代发。
 
-两种播放动作共用以下三种 `source`。
+两种播放动作共用以下四种 `source`。
 
 - `{"type":"url","url":"https://example.local/news.mp3"}` 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 `"direct":true` 直连。Webhook 的远端响应仅允许中转的 URL 来源。
 - `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
 - `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `#[audio("/{id}")]` 注册取流方法，或注入 `AudioStore` 托管临时音频，SDK 负责鉴权。
+- `{"type":"pcm_stream","id":"sdk_pcm","sample_rate":24000,"channels":1,"format":"S16_LE"}` 从技能私有音频接口读取原始 PCM 字节，由服务端通过音箱助手的实时 PCM 通道直推播放，不经过媒体播放器的 URL 预缓冲。采样率限 8000/12000/16000/24000/48000，声道限 1 或 2，格式目前仅 `S16_LE`。只支持音箱助手模式和语音回调中的 `play_audio`；小米云端模式不支持。Rust SDK 使用 `AudioStore::stream_pcm`。
 
-中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。请在系统设置中填写音箱可访问的服务器地址。
+- 普通 `url`、`file`、`stream` 对话音频中转时音箱访问 `/audio/reply/{token}`，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。请在系统设置中填写音箱可访问的服务器地址。
+- `pcm_stream` 不由音箱直接访问，服务端带技能 Bearer 凭据拉取后实时转发给 agent 的 `aplay`；播放完成后才结束本轮并进入追问/开麦。
 
 #### 语音规则的远端响应（Webhook）
 

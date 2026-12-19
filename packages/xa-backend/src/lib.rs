@@ -1,9 +1,13 @@
 pub mod agent;
 pub mod cloud;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use async_trait::async_trait;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use xa_agent_protocol::{
     DeviceInfo, DialogPhase, InterruptMode, PcmFrame, PlaybackAction, PlaybackEvent,
     PlaybackStatus, RoutingMeta, ServerMessage,
@@ -133,18 +137,43 @@ pub(crate) enum OutboundFrame {
     Binary(Vec<u8>),
 }
 
+const PCM_STREAM_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
+
+type PendingAcks = Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>;
+
+struct StreamAckGuard {
+    pending_acks: PendingAcks,
+    msg_id: String,
+}
+
+impl Drop for StreamAckGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .pending_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.remove(&self.msg_id);
+    }
+}
+
 /// Active PCM audio stream handle writing raw PCM chunks to a speaker backend.
 pub struct PcmStreamHandle {
     stream_id: u32,
     out_tx: mpsc::Sender<OutboundFrame>,
+    pending_acks: PendingAcks,
     closed: bool,
 }
 
 impl PcmStreamHandle {
-    pub(crate) fn new(stream_id: u32, out_tx: mpsc::Sender<OutboundFrame>) -> Self {
+    pub(crate) fn new(
+        stream_id: u32,
+        out_tx: mpsc::Sender<OutboundFrame>,
+        pending_acks: PendingAcks,
+    ) -> Self {
         Self {
             stream_id,
             out_tx,
+            pending_acks,
             closed: false,
         }
     }
@@ -161,6 +190,7 @@ impl PcmStreamHandle {
             .map_err(|_| BackendError::Transport("stream session closed".into()))
     }
 
+    /// Ends the stream and waits for the agent to confirm that playback drained.
     pub async fn finish(mut self) -> BackendResult<()> {
         let env = xa_agent_protocol::Envelope::new(
             ServerMessage::StreamEnd {
@@ -168,14 +198,35 @@ impl PcmStreamHandle {
             },
             xa_agent_protocol::now_ms(),
         );
+        let msg_id = env.msg_id.clone();
         let json = serde_json::to_string(&env)
             .map_err(|e| BackendError::Transport(format!("serialize StreamEnd: {e}")))?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.pending_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(msg_id.clone(), ack_tx);
+        let _guard = StreamAckGuard {
+            pending_acks: self.pending_acks.clone(),
+            msg_id,
+        };
         self.out_tx
             .send(OutboundFrame::Text(json))
             .await
             .map_err(|_| BackendError::Transport("stream session closed".into()))?;
-        self.closed = true;
-        Ok(())
+        let result = match tokio::time::timeout(PCM_STREAM_FINISH_TIMEOUT, ack_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(BackendError::Transport(
+                "stream completion waiter dropped".into(),
+            )),
+            Err(_) => Err(BackendError::Timeout(
+                PCM_STREAM_FINISH_TIMEOUT.as_millis() as u64,
+            )),
+        };
+        if result.is_ok() {
+            self.closed = true;
+        }
+        result
     }
 
     pub async fn cancel(mut self) -> BackendResult<()> {
@@ -286,4 +337,54 @@ pub trait SpeakerBackend: Send + Sync {
         Ok(())
     }
     fn shutdown(&self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pcm_stream_finish_waits_for_agent_ack() {
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let pending_acks: PendingAcks = Arc::new(Mutex::new(HashMap::new()));
+        let handle = PcmStreamHandle::new(7, out_tx, pending_acks.clone());
+        let finish = tokio::spawn(handle.finish());
+
+        let frame = out_rx.recv().await.expect("stream_end frame");
+        let OutboundFrame::Text(json) = frame else {
+            panic!("expected text stream_end frame");
+        };
+        let env: xa_agent_protocol::Envelope<ServerMessage> = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            env.body,
+            ServerMessage::StreamEnd { stream_id: 7 }
+        ));
+        tokio::task::yield_now().await;
+        assert!(!finish.is_finished(), "finish returned before ack");
+
+        let ack = pending_acks
+            .lock()
+            .unwrap()
+            .remove(&env.msg_id)
+            .expect("pending ack waiter");
+        ack.send(Ok(())).unwrap();
+        finish.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_unfinished_pcm_stream_sends_cancel() {
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let pending_acks: PendingAcks = Arc::new(Mutex::new(HashMap::new()));
+        let handle = PcmStreamHandle::new(9, out_tx, pending_acks);
+        drop(handle);
+        let frame = out_rx.recv().await.expect("stream_cancel frame");
+        let OutboundFrame::Text(json) = frame else {
+            panic!("expected text stream_cancel frame");
+        };
+        let env: xa_agent_protocol::Envelope<ServerMessage> = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            env.body,
+            ServerMessage::StreamCancel { stream_id: 9 }
+        ));
+    }
 }
