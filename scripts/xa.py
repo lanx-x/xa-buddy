@@ -87,7 +87,8 @@ Commands:
     Arguments:
       version                目标版本（x.y.z）或 patch|minor|major（默认 patch）
     Options:
-      --agent <spec>         同时升级 xa-agent 版本（x.y.z 或 patch|minor|major）
+      --agent <spec>         xa-agent 版本策略：auto（默认，按上次发布标签后的变更自动判断）、
+                             none、patch|minor|major 或 x.y.z
       --remote <name>        Git 远端（默认 origin）
       --no-push              仅本地修改版本、提交并打标签，不推送
       --dry-run              仅显示将要执行的变更，不修改文件
@@ -1499,6 +1500,13 @@ RELEASE_FILES = (
 )
 AGENT_CARGO_FILE = "packages/xa-agent/Cargo.toml"
 AGENT_CARGO_PATH = ROOT_DIR / AGENT_CARGO_FILE
+AGENT_TRACKED_PATHS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "packages/xa-agent",
+    "packages/xa-agent-protocol",
+    "packages/xa-speaker-types",
+)
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
@@ -1563,6 +1571,67 @@ def read_agent_version() -> str:
     if not isinstance(version, str):
         fail(f"Error: [package] version not found as a string in {AGENT_CARGO_FILE}.")
     return version
+
+
+def previous_release_tag() -> str | None:
+    tags = capture(cmd("git", "tag", "--merged", "HEAD", "--list", "v*", "--sort=-version:refname"))
+    if tags.returncode != 0:
+        return None
+    for line in tags.stdout.splitlines():
+        tag = line.strip()
+        if re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+            return tag
+    return None
+
+
+def read_agent_version_at(tag: str) -> str | None:
+    shown = capture(cmd("git", "show", f"{tag}:{AGENT_CARGO_FILE}"))
+    if shown.returncode != 0:
+        return None
+    try:
+        info = tomllib.loads(shown.stdout)
+    except tomllib.TOMLDecodeError:
+        return None
+    version = info.get("package", {}).get("version")
+    return version if isinstance(version, str) else None
+
+
+def agent_changes_since(tag: str) -> list[str]:
+    diff = capture(cmd("git", "diff", "--name-only", tag, "--", *AGENT_TRACKED_PATHS))
+    if diff.returncode != 0:
+        fail(f"Error: failed to inspect xa-agent changes since {tag}.")
+    return [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+
+
+def resolve_agent_version(agent_current: str, agent_spec: str | None) -> tuple[str, str, bool]:
+    if agent_spec == "none":
+        return agent_current, "已通过 --agent none 跳过", False
+    if agent_spec not in (None, "auto"):
+        return (
+            next_release_version(agent_current, agent_spec),
+            f"手动指定 --agent {agent_spec}",
+            True,
+        )
+    previous = previous_release_tag()
+    if previous is None:
+        return agent_current, "未找到可比较的历史发布标签，保持当前版本", False
+    changed = agent_changes_since(previous)
+    if not changed:
+        return agent_current, f"自 {previous} 以来未修改助手相关文件", False
+    previous_version = read_agent_version_at(previous)
+    if previous_version is not None and previous_version != agent_current:
+        return (
+            agent_current,
+            f"自 {previous} 以来助手相关文件有变更，但版本已从 {previous_version} 升级到 {agent_current}",
+            False,
+        )
+    new_version = next_release_version(agent_current, "patch")
+    sample = ", ".join(changed[:3]) + (" 等" if len(changed) > 3 else "")
+    return (
+        new_version,
+        f"自 {previous} 以来助手相关文件有变更（{sample}），{agent_current} -> {new_version}",
+        True,
+    )
 
 
 def bump_cargo_toml(new_version: str) -> None:
@@ -1721,10 +1790,8 @@ def cmd_release(args: list[str]) -> int:
     current = read_current_version()
     new_version = next_release_version(current, spec)
     agent_current = read_agent_version()
-    new_agent_version = (
-        next_release_version(agent_current, agent_spec)
-        if agent_spec is not None
-        else agent_current
+    new_agent_version, agent_reason, bump_agent = resolve_agent_version(
+        agent_current, agent_spec
     )
     tag = f"v{new_version}"
 
@@ -1736,18 +1803,18 @@ def cmd_release(args: list[str]) -> int:
         fail("Error: cannot push from a detached HEAD; check out a branch first.")
 
     release_files = list(RELEASE_FILES)
-    if agent_spec is not None:
+    if bump_agent:
         release_files.append(AGENT_CARGO_FILE)
 
     if dry_run:
         print(f"==> Dry run: {current} -> {new_version} (tag {tag})")
         for rel in RELEASE_FILES:
             print(f"  update {rel}")
-        if agent_spec is not None:
-            print(f"==> xa-agent: {agent_current} -> {new_agent_version}")
+        if bump_agent:
+            print(f"==> xa-agent: {agent_current} -> {new_agent_version} ({agent_reason})")
             print(f"  update {AGENT_CARGO_FILE}")
         else:
-            print(f"==> xa-agent remains {agent_current} (use --agent to bump)")
+            print(f"==> xa-agent remains {agent_current} ({agent_reason})")
         print(f"  git add {' '.join(release_files)}")
         print(f"  git commit -m \"chore: release {tag}\"")
         print(f"  git tag {tag}")
@@ -1763,8 +1830,11 @@ def cmd_release(args: list[str]) -> int:
     bump_cargo_lock(new_version)
     bump_package_json(new_version)
     bump_package_lock(new_version)
-    if agent_spec is not None:
-        print(f"==> Bumping xa-agent version {agent_current} -> {new_agent_version}...")
+    if bump_agent:
+        print(
+            f"==> Bumping xa-agent version {agent_current} -> {new_agent_version} "
+            f"({agent_reason})..."
+        )
         bump_agent_cargo_toml(new_agent_version)
         bump_agent_cargo_lock(new_agent_version)
 

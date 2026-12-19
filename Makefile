@@ -71,4 +71,4 @@ test-voice:
 clean:
 	./scripts/xa.py clean
 release:
-	./scripts/xa.py release
+	./scripts/xa.py release $(ARGS)
