@@ -375,7 +375,8 @@ export default function App() {
     default_tts_speed: 1.0,
   })
   const [serverSettings, setServerSettings] = useState<ServerSettings>({ speaker_server_url: '' })
-  const agentServerUrl = serverSettings.speaker_server_url.trim() || window.location.origin
+  const speakerServerUrl = serverSettings.speaker_server_url ?? ''
+  const agentServerUrl = speakerServerUrl.trim() || window.location.origin
   const [voiceGlobalWakeText, setVoiceGlobalWakeText] = useState('贾维斯')
   const [voiceExtraHotwordsText, setVoiceExtraHotwordsText] = useState('')
 
@@ -427,7 +428,10 @@ export default function App() {
     if (dRes.ok) setDnd(await dRes.json())
     if (qRes.ok) setQueue(await qRes.json())
     if (hRes.ok) setHttpApi(await hRes.json())
-    if (sRes.ok) setServerSettings(await sRes.json())
+    if (sRes.ok) {
+      const data = (await sRes.json()) as Partial<ServerSettings>
+      setServerSettings({ speaker_server_url: typeof data.speaker_server_url === 'string' ? data.speaker_server_url : '' })
+    }
     if (vRes.ok) {
       const snap: VoiceEngineSnapshot = await vRes.json()
       setVoiceEngineSnap(snap)
@@ -1520,7 +1524,7 @@ export default function App() {
                 : 'overflow-y-auto'
               }`}
           >
-            {!IS_DEMO_MODE && voiceEngineSnap && !serverSettings.speaker_server_url.trim() && (
+            {!IS_DEMO_MODE && voiceEngineSnap && !speakerServerUrl.trim() && (
               <div
                 role="status"
                 className="mx-4 mt-3 flex flex-col items-start gap-2 rounded-md border px-3.5 py-2.5 text-xs leading-relaxed sm:flex-row sm:flex-wrap sm:items-center sm:justify-between bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/50 dark:border-amber-800 dark:text-amber-200"
@@ -2537,7 +2541,7 @@ export default function App() {
                         <h3 className="text-base font-semibold text-slate-900">音箱访问服务器地址</h3>
                         <p className="text-xs text-slate-500 mt-1">用于音频中转和音箱助手安装。请填写音箱可以访问的服务器地址。</p>
                       </div>
-                      <input type="url" value={serverSettings.speaker_server_url} onChange={e => setServerSettings({ speaker_server_url: e.target.value })} placeholder="http://192.168.1.10:37890" className="w-full" />
+                      <input type="url" value={speakerServerUrl} onChange={e => setServerSettings({ speaker_server_url: e.target.value })} placeholder="http://192.168.1.10:37890" className="w-full" />
                       <div className="flex justify-end">
                         <button type="button" className="xa-action primary" onClick={saveServerSettings}>保存地址</button>
                       </div>

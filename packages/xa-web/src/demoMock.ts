@@ -6,6 +6,7 @@ import type {
   HttpApiConfig,
   QueueSnapshot,
   ServerLogEntry,
+  ServerSettings,
   SkillSummary,
   RemoteSourceCatalog,
   VoiceEngineSnapshot,
@@ -323,6 +324,7 @@ export function installDemoMock() {
     token: 'demo-example-token-0000',
     default_device_id: 'lx06-demo001',
   }
+  let serverSettings: ServerSettings = { speaker_server_url: 'http://192.168.1.10:37890' }
   let voiceEngineSnap: VoiceEngineSnapshot = {
     settings: {
       enabled: false,
@@ -565,6 +567,15 @@ export function installDemoMock() {
         httpApiCfg = { ...httpApiCfg, ...(body as Partial<HttpApiConfig>) }
       }
       return jsonResp(httpApiCfg)
+    }
+    if (path === '/api/v1/system/server') {
+      if (method === 'PUT') {
+        const body = await readJsonBody(init)
+        if (typeof body.speaker_server_url === 'string') {
+          serverSettings = { speaker_server_url: body.speaker_server_url.trim().replace(/\/+$/, '') }
+        }
+      }
+      return jsonResp(serverSettings)
     }
     if (path === '/api/v1/push' && method === 'POST') {
       pushLog('playback', 'xa_server::api', '请求文字播报')
