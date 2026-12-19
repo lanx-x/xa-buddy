@@ -1,0 +1,195 @@
+/* Shared by the console and the standalone built-in skill documents. */
+:root {
+  --control-h: 32px;
+  --control-h-sm: 28px;
+  --field-bg: #f5f6f7;
+  --field-focus: #fff;
+  --field-text: #414b55;
+  --field-label: #4b5865;
+  --field-border: #dce0e5;
+  --field-hint: #657381;
+  --field-ring: #057feb;
+  --button-bg: #f0f3f5;
+  --button-text: #34404c;
+  --button-hover: #dce0e5;
+  --danger-bg: #fff1f2;
+  --danger-text: #c51640;
+  --danger-border: #ffe4e6;
+}
+html[data-theme="dark"] {
+  --field-bg: #18212b;
+  --field-focus: #18212b;
+  --field-text: #f0f3f5;
+  --field-label: #cbd5e1;
+  --field-border: #34404c;
+  --field-hint: #94a3b8;
+  --field-ring: #8dbfff;
+  --button-bg: #252f39;
+  --button-text: #dce0e5;
+  --button-hover: #34404c;
+  --danger-bg: rgb(244 63 94 / 16%);
+  --danger-text: #fda4af;
+  --danger-border: rgb(244 63 94 / 30%);
+}
+:is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select, textarea) {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--field-border);
+  border-radius: 3px;
+  background-color: var(--field-bg);
+  color: var(--field-text);
+  font: 400 13px/1.4 Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+  transition: border-color .18s, background-color .18s, box-shadow .18s;
+}
+:is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select) {
+  height: var(--control-h);
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: calc(var(--control-h) - 2px);
+}
+:is(.panel, .xa-shell) :is(input, textarea)::placeholder { color: var(--field-hint); opacity: 1; }
+:is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select, textarea):hover:not(:disabled):not(:focus) {
+  border-color: color-mix(in srgb, var(--field-ring) 42%, var(--field-border));
+}
+:is(.panel, .xa-shell) :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]), select, textarea):focus {
+  outline: none;
+  background-color: var(--field-focus);
+  border-color: var(--field-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--field-ring) 16%, transparent);
+}
+:is(.panel, .xa-shell) :is(input,select,textarea).font-mono,
+.panel :is(textarea.code, input.mono) { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+:is(.panel, .xa-shell) select:not([multiple]) {
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+  padding-right: 30px;
+  background-color: var(--field-bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237d90a6' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 14px 14px;
+}
+:is(.panel, .xa-shell) input:is([type=checkbox],[type=radio]) {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  vertical-align: middle;
+  accent-color: #057feb;
+}
+input[type=range] { accent-color: #057feb; }
+.panel :is(.field label, label.field), .xa-shell label.block {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--field-label);
+}
+.panel button, .xa-action {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-h);
+  max-width: 100%;
+  padding: 0 12px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: #057feb;
+  color: #fff;
+  font: 400 13px/1 Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .18s, border-color .18s;
+}
+:is(.panel button, .xa-action).sm {
+  height: var(--control-h-sm);
+  padding: 0 10px;
+  font-size: 12px;
+}
+label.xa-action { display: inline-flex; align-items: center; }
+label.xa-action:has(:disabled) { opacity: .5; cursor: not-allowed; }
+label.xa-action:focus-within { outline: 2px solid var(--field-ring); outline-offset: 3px; }
+a.xa-action:hover,
+label.xa-action:not(:has(:disabled)):hover,
+:is(.panel button, button.xa-action):enabled:hover { background: #0075db; }
+:is(.panel button, button.xa-action).secondary {
+  background: var(--button-bg);
+  color: var(--button-text);
+  border-color: var(--field-border);
+}
+:is(.panel button, button.xa-action).secondary:enabled:hover { background: var(--button-hover); }
+:is(.panel button, button.xa-action).danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+:is(.panel button, button.xa-action).danger:enabled:hover { background: var(--danger-border); }
+:is(.panel, .xa-shell) :is(button, input, select, textarea):disabled { opacity: .5; cursor: not-allowed; }
+:is(.panel, .xa-shell) :is(button, a, summary, input[type=checkbox], input[type=radio], input[type=range]):focus-visible {
+  outline: 2px solid var(--field-ring);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.panel, .xa-shell) :is(button, input, select, textarea) { transition: none; }
+}
+
+.xa-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.xa-actions > button { min-width: 80px; }
+@media (max-width: 640px) {
+  .xa-actions > button:only-child,
+  .xa-actions > .xa-action:only-child {
+    width: 100%;
+  }
+}
+.xa-shell button.xa-toggle[aria-pressed=true] {
+  color: var(--field-ring);
+  border-color: var(--field-ring);
+}
+.xa-shell button.xa-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  border-radius: 3px;
+  height: var(--control-h-sm);
+  font-size: 13px;
+  line-height: 1;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+  color: var(--field-label);
+}
+.xa-shell button.xa-option:hover { background: var(--button-hover); }
+.xa-shell button.xa-option[aria-pressed=true] {
+  background: var(--field-focus);
+  color: var(--field-ring);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 9%);
+}
+.xa-shell button.xa-filter { background: var(--button-bg); }
+.xa-shell button.xa-filter[aria-pressed=true] { background: #057feb; color: white; }
+.panel-dialog {
+  box-sizing: border-box;
+  width: min(480px, 100% - 24px);
+  max-height: calc(100dvh - 24px);
+  padding: 16px;
+  border: 1px solid var(--field-border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--field-text);
+  overflow-wrap: anywhere;
+}
+.panel-dialog::backdrop { background: rgb(12 21 33 / 48%); }
+.panel-dialog header { display: flex; align-items: center; justify-content: space-between; }
+.panel-dialog h3 { margin: 0; }
+.panel-dialog input { width: 100%; }
+.panel-dialog .xa-actions { margin-top: 16px; }

@@ -1,0 +1,758 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+    <title>xa-buddy 自定义技能开发指南</title>
+    <script>
+      (function () {
+        var saved = localStorage.getItem('xa-theme') || 'system';
+        var dark = saved === 'dark' || (saved === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      })();
+    </script>
+    <style>
+      :root {
+        --bg: #f5f6f7;
+        --card: #ffffff;
+        --card-subtle: #f8fafc;
+        --border: #d9e3ec;
+        --text: #30343b;
+        --text-strong: #252f39;
+        --muted: #657381;
+        --accent: #057feb;
+        --accent-soft: #edf5ff;
+        --accent-border: #b8d7ff;
+        --accent-text: #0b426f;
+        --inline-code-bg: #eceef0;
+        --inline-code-text: #252f39;
+        --code-bg: #171c21;
+        --code-text: #e2e8f0;
+        --code-border: #262e36;
+      }
+      html[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #111519;
+        --card: #1b2127;
+        --card-subtle: #20272e;
+        --border: #2b343d;
+        --text: #e2e8f0;
+        --text-strong: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #3686e6;
+        --accent-soft: rgba(5, 127, 235, 0.14);
+        --accent-border: rgba(54, 134, 230, 0.35);
+        --accent-text: #b8d7ff;
+        --inline-code-bg: #262e36;
+        --inline-code-text: #e2e8f0;
+        --code-bg: #0d1115;
+        --code-text: #e2e8f0;
+        --code-border: #262e36;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Verdana, Arial, "Microsoft YaHei", "PingFang SC", sans-serif;
+        font-size: 13.5px;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.75;
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      .wrap {
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 36px clamp(20px, 4vw, 48px) 84px;
+      }
+      header {
+        padding: 0 0 22px;
+        margin-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+      .header-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 8px;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .brand img { width: 24px; height: 24px; display: block; }
+      header h1 { margin: 0; font-size: 20px; font-weight: 600; color: var(--text-strong); line-height: 1.3; }
+      header p { margin: 0; color: var(--muted); font-size: 13px; }
+      .theme-btn {
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font-size: 12px;
+        font-family: inherit;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
+      section {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 24px 28px;
+        margin-bottom: 20px;
+      }
+      h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: var(--text-strong); }
+      h3 { margin: 16px 0 8px; font-size: 13px; font-weight: 600; color: var(--text-strong); }
+      h4 { margin: 14px 0 6px; font-size: 12.5px; font-weight: 600; color: var(--text-strong); }
+      p, li { font-size: 13px; color: var(--muted); }
+      ul, ol { padding-left: 20px; margin: 8px 0; }
+      li { margin-bottom: 6px; }
+      strong { color: var(--text-strong); }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12px;
+        background: var(--inline-code-bg);
+        color: var(--inline-code-text);
+        padding: 1px 5px;
+        border-radius: 4px;
+      }
+      pre {
+        position: relative;
+        background: var(--code-bg);
+        color: var(--code-text);
+        border: 1px solid var(--code-border);
+        padding: 14px 16px;
+        border-radius: 6px;
+        overflow-x: auto;
+        font-size: 12px;
+        line-height: 1.6;
+        margin: 8px 0 12px;
+      }
+      pre code { background: transparent; color: inherit; padding: 0; }
+      .code-copy {
+        position: absolute;
+        top: 8px;
+        right: 8px;
+        height: 24px;
+        padding: 0 8px;
+        border-radius: 4px;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        background: rgba(15, 23, 42, 0.72);
+        color: #cbd5e1;
+        font-size: 11px;
+        font-family: inherit;
+        cursor: pointer;
+        opacity: 0.75;
+      }
+      .code-copy:hover { opacity: 1; border-color: #38bdf8; color: #fff; }
+      table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin: 8px 0 12px; }
+      th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+      th { background: var(--card-subtle); color: var(--text-strong); font-weight: 600; }
+      td { color: var(--muted); }
+      .tip {
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-border);
+        border-left: 3px solid var(--accent);
+        padding: 10px 14px;
+        border-radius: 6px;
+        font-size: 12.5px;
+        color: var(--accent-text);
+        margin: 12px 0 6px;
+      }
+      .tip strong { color: var(--accent-text); }
+      .hl-kw  { color: #7dd3fc; }
+      .hl-ty  { color: #fcd34d; }
+      .hl-str { color: #86efac; }
+      .hl-num { color: #f9a8d4; }
+      .hl-cmt { color: #64748b; font-style: italic; }
+      .hl-key { color: #93c5fd; }
+      .hl-sec { color: #c4b5fd; font-weight: 600; }
+      .hl-pre { color: #f472b6; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div class="header-row">
+          <div class="brand">
+            <img src="../favicon.svg" alt="" />
+            <h1>xa-buddy 自定义技能开发指南</h1>
+          </div>
+          <button type="button" class="theme-btn" id="themeToggle">切换主题</button>
+        </div>
+        <p>基于微内核 HTTP 回调协议，本指南使用 Rust（xa-skill-sdk）或 Python 编写技能。</p>
+      </header>
+
+      <section id="sec-1">
+        <h2>但是, 你真的需要编写技能吗?</h2>
+<p>编写技能前先来了解&quot;语音规则&quot;这个技能, 说不定你的需求用它就能满足.</p>
+<p>安装并启用「语音规则」(<code>rules</code>)，在技能面板中填写名称、关键词或正则表达式。规则从上到下匹配，停用的规则不会同步触发词。每次只执行首条命中规则，修改顺序即可调整优先级。</p>
+<ul><li><strong>本地响应</strong> 适合固定回复、播报短音频和音量控制等操作。可以安排 1 至 16 个动作，按顺序执行，媒体播放放在最后。执行完就结束对话，本地动作不能设置 <code>expect_reply</code>。</li><li><strong>远端响应</strong> 适合动态查询、接入已有服务或连续对话。只有远端返回的最后一个播报或短音频动作带有 <code>expect_reply</code> 时才会等待下一句。</li></ul>
+<p>在「规则测试」中输入模拟语音，点击「测试」或按回车。面板按顺序匹配已保存且启用的规则，未命中时会直接提示。</p>
+<ul><li>命中本地规则时，面板显示规则名称和替换变量后的预期动作。</li><li>命中远端规则时，面板显示规则名称和 HTTP 请求预览。只有这时才会出现「发送请求」。点击并确认后，面板会发送真实请求并显示响应，外部服务可能执行实际操作。</li></ul>
+<p>测试不会在音箱上执行动作。更改模拟语音或保存规则变更后，请重新测试。</p>
+<p>配置 API 为 <code>GET /skills/rules/api/config</code> 和 <code>PUT /skills/rules/api/config</code>。保存时提交完整规则列表，每条规则只保存当前响应方式。</p>
+<pre><code class="lang-json">{
+  &quot;rules&quot;: [
+    {
+      &quot;id&quot;: &quot;morning&quot;, &quot;name&quot;: &quot;早安&quot;, &quot;enabled&quot;: true, &quot;keywords&quot;: [&quot;早上好&quot;],
+      &quot;response&quot;: {&quot;mode&quot;: &quot;local&quot;, &quot;actions&quot;: [{&quot;type&quot;:&quot;speak&quot;,&quot;text&quot;:&quot;早上好，今天也要开心！&quot;}]}
+    },
+    {
+      &quot;id&quot;: &quot;weather&quot;, &quot;name&quot;: &quot;天气&quot;, &quot;enabled&quot;: true, &quot;regex&quot;: [&quot;^查(.+)天气$&quot;],
+      &quot;response&quot;: {&quot;mode&quot;: &quot;remote&quot;, &quot;method&quot;: &quot;GET&quot;, &quot;url&quot;: &quot;https://example.local/weather?city={{match.1}}&quot;}
+    }
+  ]
+}</code></pre>
+<p>使用本地音量、媒体控制、媒体播放或 UDP 动作时，按需给 <code>rules</code> 授予 <code>set_volume</code>、<code>media_control</code>、<code>play_media</code> 或 <code>send_udp</code>。远端发送 UDP 还需在该规则中开启 <code>allow_udp</code>。规则本身不需要 <code>proactive</code>。音乐和电台的面板播放、LLM 面板播报、WoL 面板唤醒均通过 <code>Executor</code> 提交，需要 <code>proactive</code> 和具体动作权限。</p>
+<h3>Webhook 快速使用说明</h3>
+<p>选择「远端响应」，填写服务地址、请求方法和可选的请求头、请求体。默认 POST 会发送本轮语音、设备、会话、声纹和匹配结果。后续追问会送回该规则，无需重复关键词。</p>
+<ul><li><strong>模板变量</strong>：URL 与 Body 模板均支持 <code>{{text}}</code>（完整语音文本）、<code>{{device_id}}</code>、<code>{{dialog_id}}</code>、<code>{{session_id}}</code>、<code>{{in_session}}</code>、<code>{{voiceprint_name}}</code> 以及正则捕获组 <code>{{match.1}}</code>、<code>{{match.2}}</code>…（URL 内自动编码，JSON Body 内自动转义）。</li><li><strong>调用第三方接口</strong>：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 <strong>「仅触发」</strong> 并填写「兜底回复」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。</li></ul>
+<h3>远端响应格式（按 <code>Content-Type</code> 自动分发）</h3>
+<p>Webhook 的音频回复、<code>play_audio</code> 和 <code>play_media</code> 都由 xa-server 中转。远端 JSON 仅可使用 HTTP(S) 的 <code>url</code> 来源，不可指定 <code>direct:true</code>、<code>file</code> 或 <code>stream</code>。请在系统设置中填写音箱能访问的服务器地址。需要鉴权的短音频可在 <code>play_audio</code> 中提供 Webhook 专用的 <code>source.headers</code>，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。</p>
+<p>响应长度已知且不超过 32 MiB 时，技能缓存音频并支持 Range。其他响应按一次性流处理，HEAD 不消耗流，GET 仅可读取一次。持续直播可用 <code>play_media</code> 返回直播地址。需要自动切歌或处理恢复回调时，请开发媒体技能。</p>
+<table><thead><tr><th>响应 <code>Content-Type</code></th><th>行为说明</th></tr></thead><tbody><tr><td><code>text/plain</code></td><td>直接将响应纯文本交给音箱 TTS 播报</td></tr><tr><td><code>audio/*</code>、<code>application/octet-stream</code></td><td>以 <code>play_audio</code> 和私有流回复，音箱从服务端获取音频。GET 和 POST 均使用原始响应，不重新请求。</td></tr><tr><td><code>application/json</code></td><td>按下方动作协议执行单条或多条组合指令（播报、播放、媒体控制、音量或 UDP）</td></tr><tr><td><code>204 No Content</code></td><td>视为触发成功；若配置了兜底播报则播报兜底文本</td></tr></tbody></table>
+<p>单个动作直接返回对象，例如 <code>{&quot;type&quot;:&quot;speak&quot;,&quot;text&quot;:&quot;当前客厅温度 24 度&quot;}</code>。组合动作使用 <code>actions</code> 数组，例如先调音量，再播报并播放短音频。</p>
+<pre><code class="lang-json">{
+  &quot;actions&quot;: [
+    {&quot;type&quot;:&quot;set_volume&quot;,&quot;value&quot;:45},
+    {&quot;type&quot;:&quot;speak&quot;,&quot;text&quot;:&quot;为你播放早间新闻&quot;},
+    {&quot;type&quot;:&quot;play_audio&quot;,&quot;source&quot;:{&quot;type&quot;:&quot;url&quot;,&quot;url&quot;:&quot;https://example.local/news.mp3&quot;,&quot;headers&quot;:{&quot;Authorization&quot;:&quot;Bearer xxx&quot;}}}
+  ]
+}</code></pre>
+<table><thead><tr><th>动作</th><th>参数与效果</th></tr></thead><tbody><tr><td><code>speak</code></td><td><code>text</code> 为非空播报文字。</td></tr><tr><td><code>play_audio</code></td><td><code>source</code> 指定短音频，播完再继续。</td></tr><tr><td><code>play_media</code></td><td><code>source</code> 指定媒体，可带 <code>title</code>、<code>duration_sec</code>、<code>seek_ms</code>、<code>resumable</code>（默认 true）。只能放在最后。</td></tr><tr><td><code>send_udp</code></td><td><code>packet</code> 指定目标和数据，<code>via</code> 默认当前音箱，也可填音箱 ID 或 <code>server</code>。</td></tr><tr><td><code>set_volume</code></td><td><code>value</code> 为 0 到 100 的整数，设置绝对音量。</td></tr><tr><td><code>pause</code></td><td>暂停媒体，保留播放任务。</td></tr><tr><td><code>resume</code></td><td>恢复播放。音乐或电台由原技能恢复，其他情况向音箱发送播放命令。只能放在最后。</td></tr><tr><td><code>stop</code></td><td>停止播放并结束当前媒体任务，只能放在最后。</td></tr></tbody></table>
+<p>需要用户继续回答时，在最后一个 <code>speak</code> 或 <code>play_audio</code> 上设置 <code>expect_reply</code>。例如远端首次收到“播放新闻”时返回以下内容。</p>
+<pre><code class="lang-json">{&quot;type&quot;:&quot;speak&quot;,&quot;text&quot;:&quot;要听本地新闻吗？&quot;,&quot;expect_reply&quot;:{&quot;timeout_secs&quot;:30}}</code></pre>
+<p>用户回答“是”时无需重复关键词。Webhook 把回答发回原规则，默认 POST 请求体中的 <code>session_id</code> 保持不变，<code>in_session</code> 为 <code>true</code>，<code>dialog_id</code> 更新。自定义 JSON 模板可以写成 <code>{&quot;session_id&quot;:&quot;{{session_id}}&quot;,&quot;in_session&quot;:{{in_session}},&quot;text&quot;:&quot;{{text}}&quot;}</code>。远端按本轮内容返回动作，省略 <code>expect_reply</code> 即可结束。规则重载后不会继续转发旧会话。</p>
+<p>播放电台可直接返回一个媒体动作。</p>
+<pre><code class="lang-json">{&quot;type&quot;:&quot;play_media&quot;,&quot;title&quot;:&quot;电台&quot;,&quot;source&quot;:{&quot;type&quot;:&quot;url&quot;,&quot;url&quot;:&quot;https://example.local/live&quot;},&quot;resumable&quot;:false}</code></pre>
+<p>发送 UDP 数据包需要在对应规则勾选「允许远端服务发送 UDP 数据包」（<code>allow_udp</code> 默认关闭）。只对可信服务开启。下面的动作让服务器向局域网发送两个字节。小米云端无法代发，请使用 <code>via: &quot;server&quot;</code>。目标与数据长度限制见[技能协议](PROTOCOL.md)。</p>
+<pre><code class="lang-json">{&quot;type&quot;:&quot;send_udp&quot;,&quot;via&quot;:&quot;server&quot;,&quot;packet&quot;:{&quot;address&quot;:&quot;192.168.1.10&quot;,&quot;port&quot;:9000,&quot;payload&quot;:[1,2]}}</code></pre>
+<p>每组 1 到 16 个动作。整组先校验，格式不合法时整组都不执行。执行中断或失败时跳过后续动作，已完成的操作不会回滚。每段短音频等待对应的播放结束事件，最多等待 300 秒。音箱助手等待文字播报确认，小米云端在下一步前按文字估算等待时间。</p>
+      </section>
+
+      <section id="sec-2">
+        <h2>只有开发技能才能满足我的需求</h2>
+<p>如果是这样,  可以直接将下方提示词发给 AI 编程助手（Cursor / Claude Code / Codex），按规范生成代码、根据服务端平台自动构建并一键部署：</p>
+<pre><code>请使用 Rust 开发 xa-buddy 自定义技能，目录名为 gua-skill：
+1. 开发规范请严格参考：https://raw.githubusercontent.com/lanx-x/xa-buddy/main/docs/SKILL_DEV_GUIDE.md
+2. 触发关键词：[&quot;这瓜保熟吗&quot;]，优先级 50，语音命中后回复：&quot;我开水果摊的，能卖给你生瓜蛋子&quot;
+3. 编写脚本和 Makefile，调用服务器接口（未指定则使用 localhost）完成构建、打包和部署</code></pre>
+      </section>
+
+      <section id="sec-3">
+        <h2>1. 目录结构</h2>
+<p>每个自定义技能是一个独立目录，存放在相对目录 <code>data/custom-skills/&lt;skill_id&gt;/</code> 中，打包为 <code>.zip</code> 上传时同样遵循此结构：</p>
+<pre><code>gua-skill/
+├── skill.toml          # 必填：技能元信息、入口路径与语音触发规则
+├── bin/
+│   └── gua-skill       # 必填：独立可执行文件或脚本入口（chmod +x）
+├── icon.svg            # 可选：自定义图标（也可在 skill.toml 直接填 Emoji）
+└── ui/                 # 可选：独立 Web 面板静态目录（嵌入到侧边栏面板展示）
+    └── index.html</code></pre>
+<div class="tip"><strong>关于构建与优先级</strong>：两版镜像均基于 Alpine，默认基础版不带 Python。使用 Python 技能时，在 Compose 的 <code>.env</code> 中设置 <code>XA_RUNTIME=python</code>。原生二进制技能需编译为 <strong>Linux musl 静态二进制</strong>（Rust <code>musl</code>），Python 脚本技能可直接跨平台运行。<code>data/custom-skills</code> 优先级高于内置 <code>skills/</code> 目录，扫描时同 ID 的本地目录优先。集市安装不会覆盖现有技能。</div>
+      </section>
+
+      <section id="sec-4">
+        <h2>2. <code>skill.toml</code> 规范</h2>
+<pre><code class="lang-toml">id = &quot;gua-skill&quot;                      # 唯一 ID（字母/数字/-/_，最长 64 字符）
+name = &quot;买瓜技能&quot;                       # 界面展示名称
+version = &quot;0.1.0&quot;                     # 语义化版本号
+description = &quot;测试自定义语音回复技能&quot;
+permissions = []                      # 可选：向 Core 申请的额外权限，见下表
+icon = &quot;🍉&quot;                           # Emoji、相对路径（如 icon.svg）或 URL
+# runtime = &quot;python&quot;               # Python 技能必填，原生技能省略
+# setup = &quot;uv sync --frozen&quot;          # 可选，在技能目录执行的初始化命令（最长 300s）
+entrypoint = &quot;bin/gua-skill&quot;          # 相对技能目录的可执行入口路径
+# ui_dir = &quot;ui&quot;                       # 可选：独立管理面板静态目录
+
+[triggers]
+priority = 50                         # 匹配优先级（越大越先匹配）
+keywords = [&quot;这瓜保熟吗&quot;]               # 命中即触发并同步到音箱端边缘预抢占
+regex = []                            # 可选：POSIX 扩展正则表达式（多字节汉字后接 ?/+/* 须加括号如 (换)?）
+wake_words = []                       # 可选：xa-voice 独立引擎专属唤醒词</code></pre>
+      </section>
+
+      <section id="sec-5">
+        <h2>3. 运行时环境变量</h2>
+<p><code>xa-server</code> 拉起技能子进程（工作目录为该技能目录）时会自动注入以下环境变量：</p>
+<table><thead><tr><th>变量名</th><th>说明</th></tr></thead><tbody><tr><td><code>XA_SKILL_ID</code></td><td>当前技能 ID（与 <code>skill.toml</code> 一致）</td></tr><tr><td><code>XA_SKILL_LISTEN_ADDR</code></td><td>技能 HTTP 服务必须监听的回环地址（如 <code>127.0.0.1:54321</code>）</td></tr><tr><td><code>XA_CORE_API_URL</code></td><td>Core 内部能力 API 基地址（如 <code>http://127.0.0.1:37890/internal/v1</code>）</td></tr><tr><td><code>XA_SKILL_SECRET</code></td><td>双向鉴权密钥，请求头 <code>Authorization: Bearer &lt;secret&gt;</code></td></tr><tr><td><code>XA_DATA_DIR</code></td><td>该技能专属持久化数据目录</td></tr><tr><td><code>XA_CONFIG_PATH</code></td><td>该技能 JSON 配置文件路径</td></tr></tbody></table>
+      </section>
+
+      <section id="sec-6">
+        <h2>4. Core → Skill HTTP 回调协议</h2>
+<p>技能进程需在 <code>XA_SKILL_LISTEN_ADDR</code> 上提供以下 HTTP 端点。除 <code>GET /health</code> 外，所有回调均携带请求头 <code>Authorization: Bearer $XA_SKILL_SECRET</code>，建议强制校验。</p>
+<h3>4.1 <code>GET /health</code>（必填 · 健康检查与动态触发词）</h3>
+<p>启动后 <strong>6 秒内</strong>必须返回 HTTP 200，否则视为启动失败。Core 每 10 秒探测一次，连续失败 3 次将标记为异常。</p>
+<pre><code class="lang-json">// Response (200 OK)
+{
+  &quot;status&quot;: &quot;ok&quot;,
+  &quot;skill_id&quot;: &quot;gua-skill&quot;,
+  // 可选：当技能的触发规则来自用户运行时配置（而非静态 skill.toml）时返回
+  &quot;dynamic_triggers&quot;: {
+    &quot;keywords&quot;: [&quot;播放中国之声&quot;, &quot;打开新闻广播&quot;],
+    &quot;regex&quot;: [&quot;^帮我查一下(.+)$&quot;]
+  }
+}</code></pre>
+<h3>4.2 <code>POST /invoke/voice</code>（核心 · 语音指令回调）</h3>
+<p>当用户语音命中该技能的 <code>keywords</code> / <code>regex</code> / <code>wake_words</code> 或处于该技能的活跃多轮会话时调用。</p>
+<table><thead><tr><th>请求字段</th><th>类型</th><th>说明</th></tr></thead><tbody><tr><td><code>device_id</code></td><td>string</td><td>触发语音的音箱 ID（如 <code>lx06-a9zh56770</code>）</td></tr><tr><td><code>session_id</code></td><td>string</td><td>语音会话编号，同一次连续对话中的多轮请求共享此值。</td></tr><tr><td><code>backend</code></td><td>string 或 null</td><td>当前连接方式，取值 <code>agent</code> 或 <code>cloud</code>。</td></tr><tr><td><code>dialog_id</code></td><td>string</td><td>本轮语音指令的编号。服务端自动把返回动作关联到这一轮</td></tr><tr><td><code>text</code></td><td>string</td><td>语音识别最终文本</td></tr><tr><td><code>voiceprint_name</code></td><td>string</td><td>声纹识别昵称（未识别或不支持时为空字符串）</td></tr><tr><td><code>in_session</code></td><td>bool</td><td>是否为多轮会话中的追问（<code>true</code> 表示由底座活跃会话直接路由，无需重新命中关键词/正则）</td></tr></tbody></table>
+<table><thead><tr><th>响应字段</th><th>类型</th><th>必填</th><th>说明</th></tr></thead><tbody><tr><td><code>handled</code></td><td>bool</td><td>是</td><td><code>true</code> 表示已接管本次指令；<code>false</code> 表示放弃，交由下一优先级技能或官方小爱处理</td></tr><tr><td><code>actions</code></td><td>array</td><td>否</td><td>按序执行的动作，见下表</td></tr></tbody></table>
+<h3>动作与音频来源</h3>
+<p>技能通过 HTTP 返回 <code>actions</code>。服务端先检查整组权限、参数和音频来源，再按顺序执行。没有动作时可省略该字段。非空数组最多 16 项。执行失败时停止后续动作，已执行的操作不会回滚。未命中时只返回 <code>{&quot;handled&quot;:false}</code>。</p>
+<table><thead><tr><th>动作</th><th>参数和行为</th><th>需要的权限</th></tr></thead><tbody><tr><td><code>speak</code></td><td><code>text</code> 为非空文字，可带 <code>expect_reply</code></td><td>基础回复</td></tr><tr><td><code>play_audio</code></td><td><code>source</code> 指向一段前台回复，可带 <code>expect_reply</code></td><td>基础回复</td></tr><tr><td><code>play_media</code></td><td><code>source</code> 必填，可带 <code>title</code>、<code>duration_sec</code>、<code>seek_ms</code>、<code>resumable</code>（默认 true），只能放最后</td><td><code>play_media</code></td></tr><tr><td><code>pause</code>、<code>resume</code>、<code>stop</code></td><td>暂停、恢复、停止。恢复和停止只能放最后</td><td><code>media_control</code></td></tr><tr><td><code>set_volume</code></td><td><code>value</code> 为 0 到 100 的整数</td><td><code>set_volume</code></td></tr><tr><td><code>send_udp</code></td><td><code>packet</code> 包含 <code>address</code>、<code>port</code>、<code>payload</code> 字节数组。可用 <code>via</code> 指定音箱 ID 或 <code>server</code>，默认当前音箱</td><td><code>send_udp</code></td></tr></tbody></table>
+<p><strong>追问</strong>仅用于 <code>POST /invoke/voice</code> 中 <code>handled: true</code> 的最后一个动作，且动作必须为 <code>speak</code> 或 <code>play_audio</code>。省略 <code>expect_reply</code> 即结束会话。<code>&quot;expect_reply&quot;:{}</code> 默认等待 10 秒，<code>&quot;expect_reply&quot;:{&quot;timeout_secs&quot;:30}</code> 指定等待 30 秒。秒数为无符号整数，服务端限制在 5 到 300 秒之间。布尔值、空值、顶层追问字段和独立追问动作均无效。媒体、事件、定时任务回调以及主动执行均不可请求追问。</p>
+<p>回复成功后才开始计算等待时间。短音频以匹配的播放结束事件为准。支持开麦且未静音的音箱可自动开麦，小米云端需用户再次唤醒。每次追问沿用 <code>session_id</code>，生成新的 <code>dialog_id</code>。超时、停止指令或其他技能接管会结束会话。</p>
+<p>UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，端口非零。服务端直发还支持回环地址。音箱代发需要 <code>speaker_caps.send_udp</code>，小米云端不支持代发。</p>
+<p>两种播放动作共用以下四种 <code>source</code>。</p>
+<ul><li><code>{&quot;type&quot;:&quot;url&quot;,&quot;url&quot;:&quot;https://example.local/news.mp3&quot;}</code> 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 <code>&quot;direct&quot;:true</code> 直连。Webhook 的远端响应仅允许中转的 URL 来源。</li><li><code>{&quot;type&quot;:&quot;file&quot;,&quot;path&quot;:&quot;clips/intro.mp3&quot;}</code> 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。</li><li><code>{&quot;type&quot;:&quot;stream&quot;,&quot;id&quot;:&quot;clip_1&quot;}</code> 从当前技能的 <code>/audio/clip_1</code> 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 <code>#[audio(&quot;/{id}&quot;)]</code> 注册取流方法，或注入 <code>AudioStore</code> 托管临时音频，SDK 负责鉴权。</li><li><code>{&quot;type&quot;:&quot;pcm_stream&quot;,&quot;id&quot;:&quot;sdk_pcm&quot;,&quot;sample_rate&quot;:24000,&quot;channels&quot;:1,&quot;format&quot;:&quot;S16_LE&quot;}</code> 从技能私有音频接口读取原始 PCM 字节，由服务端通过音箱助手的实时 PCM 通道直推播放，不经过媒体播放器的 URL 预缓冲。采样率限 8000/12000/16000/24000/48000，声道限 1 或 2，格式目前仅 <code>S16_LE</code>。只支持音箱助手模式和语音回调中的 <code>play_audio</code>；小米云端模式不支持。Rust SDK 使用 <code>AudioStore::stream_pcm</code>。</li></ul>
+<ul><li>普通 <code>url</code>、<code>file</code>、<code>stream</code> 对话音频中转时音箱访问 <code>/audio/reply/{token}</code>，服务端转发 Range 和 HEAD。令牌绑定单一来源。对话音频播完、取消或过期后撤销，媒体令牌随曲目替换和焦点释放回收。请在系统设置中填写音箱可访问的服务器地址。</li><li><code>pcm_stream</code> 不由音箱直接访问，服务端带技能 Bearer 凭据拉取后实时转发给 agent 的 <code>aplay</code>；播放完成后才结束本轮并进入追问/开麦。</li></ul>
+<h3>4.3 <code>POST /invoke/media</code> 与连续播放</h3>
+<p>音乐技能管理队列和选曲，服务端管理音箱及播放焦点。语音开始播放时返回下面的响应。服务端在语音请求头 <code>X-XA-Media-Session</code> 中预留媒体会话编号，技能可将它与队列关联。该编号不表示音箱已经接受播放。</p>
+<pre><code class="lang-json">{&quot;handled&quot;:true,&quot;actions&quot;:[{&quot;type&quot;:&quot;play_media&quot;,&quot;source&quot;:{&quot;type&quot;:&quot;stream&quot;,&quot;id&quot;:&quot;track_1&quot;},&quot;title&quot;:&quot;第一首&quot;,&quot;duration_sec&quot;:218}]}</code></pre>
+<p>媒体回调包含 <code>device_id</code>、<code>session_id</code> 和 <code>event</code>。只更新编号匹配的队列。</p>
+<ul><li><code>track_finished</code> 可返回下一首。音箱漏报时，服务端可用已知曲长扣除偏移后加两秒兜底。</li><li><code>resume_requested</code> 可用 <code>position_ms</code> 重新生成签名地址或偏移流，返回当前曲目和 <code>seek_ms</code>。部分音箱不支持硬件定位，需在源站处理偏移。</li><li><code>focus_lost</code> 包含 <code>reason</code> 和可选的 <code>by</code>，清理对应状态，只能返回空数组。</li></ul>
+<pre><code class="lang-json">{&quot;actions&quot;:[{&quot;type&quot;:&quot;play_media&quot;,&quot;source&quot;:{&quot;type&quot;:&quot;stream&quot;,&quot;id&quot;:&quot;track_2&quot;},&quot;title&quot;:&quot;第二首&quot;}]}</code></pre>
+<p>没有下一首或放弃恢复时返回 <code>{&quot;actions&quot;:[]}</code>。服务端只接受当前会话的一次续播，用户停止或切换媒体后迟到的响应失效。</p>
+<h3>4.4 定时任务</h3>
+<p>用 <code>skill.toml</code> 声明任务，让 xa-server 负责派发。只需定时刷新缓存时，省略 <code>proactive</code>。若要播报提醒，将 <code>proactive</code> 加入清单顶层的 <code>permissions</code>，并在 server 上授予同名权限。</p>
+<pre><code class="lang-toml">[[crons]]
+id = &quot;refresh_ics&quot;
+expr = &quot;0 */30 * * * *&quot;
+
+[[crons]]
+id = &quot;check_reminders&quot;
+expr = &quot;0 * * * * *&quot;</code></pre>
+<p>上例在每小时的第 0 分和第 30 分刷新订阅，每分钟整点检查提醒。表达式第一位是秒。部署在容器内时请确认 server 的本地时区。修改任务后重启技能或重新扫描清单。修改用户的提醒时间只需更新业务配置。</p>
+<p>服务端到点发送带技能凭据的 <code>POST /invoke/cron</code>。例如：</p>
+<pre><code class="lang-json">{&quot;cron_id&quot;:&quot;check_reminders&quot;,&quot;triggered_at&quot;:&quot;2026-12-17T08:30:00+08:00&quot;}</code></pre>
+<p>同一任务执行期间的下一次触发会跳过。服务端不重试失败的回调，也不补发停机期间的任务。业务逻辑需要去重时可使用 <code>cron_id</code> 和 <code>triggered_at</code>。完整语义见[定时任务与事件响应](PROTOCOL.md#定时任务与事件响应)。</p>
+<h3>4.5 普通播放事件</h3>
+<p>在 <code>[triggers]</code> 下设置 <code>events = [&quot;playback_state_changed&quot;, &quot;playback_finished&quot;]</code>。服务端通过 <code>POST /invoke/event</code> 发送事件。</p>
+<pre><code class="lang-json">{&quot;device_id&quot;:&quot;speaker-1&quot;,&quot;event&quot;:&quot;state_changed&quot;,&quot;status&quot;:&quot;playing&quot;}</code></pre>
+<p>只记录状态时返回 <code>{&quot;actions&quot;:[]}</code>。需要操作时可返回 <code>{&quot;actions&quot;:[{&quot;type&quot;:&quot;set_volume&quot;,&quot;value&quot;:35}]}</code>，目标固定为事件音箱，不能再传 <code>device_id</code>。非空响应需要 <code>proactive</code> 和相应动作权限，此例还需要 <code>set_volume</code>。不要在每次状态变化时无条件发出会再次触发该事件的动作。歌单切换使用 <code>/invoke/media</code>，避免重复续播。</p>
+<p>事件和定时任务不接受语音接管或追问字段。Rust 用 <code>#[on_event]</code> 返回动作数组，用 <code>#[on_cron(&quot;id&quot;)]</code> 返回目标与动作。只更新缓存时定时方法可以返回 <code>()</code>，无需主动执行权限。</p>
+<h3>4.6 其他可选回调端点</h3>
+<ul><li><code>POST /config/reload</code>：用户在控制台保存技能配置后触发热重载（无请求体，返回 <code>{&quot;ok&quot;: true}</code>）。</li><li><code>ANY /api/*</code>：自动由 <code>xa-server</code> 反向代理为 <code>/skills/&lt;id&gt;/api/*</code>，供 <code>ui/index.html</code> 面板调用。</li></ul>
+      </section>
+
+      <section id="sec-7">
+        <h2>5. Skill → Core 内部能力 API</h2>
+<p>所有内部能力接口基地址均为环境变量 <code>$XA_CORE_API_URL</code>（如 <code>http://127.0.0.1:37890/internal/v1</code>），请求头必须携带 <code>Authorization: Bearer $XA_SKILL_SECRET</code>。错误统一返回非 2xx 与 <code>{&quot;error&quot;: &quot;...&quot;}</code>。<code>device_id</code> 传 <code>&quot;default&quot;</code> 时，Core 自动解析为第一台在线音箱。</p>
+<h3>5.1 <code>GET /devices</code>（获取音箱列表与实时焦点）</h3>
+<pre><code class="lang-json">// Response (200 OK)
+[
+  {
+    &quot;device_id&quot;: &quot;lx06-a9zh56770&quot;,
+    &quot;name&quot;: &quot;客厅小爱音箱 Pro&quot;,
+    &quot;model&quot;: &quot;LX06&quot;,
+    &quot;online&quot;: true,
+    &quot;mode&quot;: &quot;agent&quot;,                     // &quot;agent&quot; | &quot;cloud&quot;
+    &quot;agent_connected&quot;: true,
+    &quot;connection&quot;: &quot;online&quot;,             // online、offline、unknown
+    &quot;activity&quot;: null,
+    &quot;playback_status&quot;: &quot;playing&quot;,        // &quot;playing&quot; | &quot;paused&quot; | &quot;idle&quot;
+    &quot;volume&quot;: 35,
+    &quot;speaker_caps&quot;: {&quot;outputs&quot;:[&quot;native_tts&quot;,&quot;media_url&quot;,&quot;pcm_stream&quot;],&quot;reopen_mic&quot;:true,&quot;capture_all&quot;:true,&quot;send_udp&quot;:true},
+    &quot;active_media&quot;: {                    // 当前持久媒体焦点，空闲时为 null
+      &quot;owner_kind&quot;: &quot;skill&quot;,             // &quot;skill&quot; | &quot;factory&quot;
+      &quot;owner_id&quot;: &quot;music&quot;,               // owner_kind=&quot;factory&quot; 时为 null
+      &quot;title&quot;: &quot;孙燕姿 - 我不难过&quot;,
+      &quot;state&quot;: &quot;playing&quot;,                // playing / paused_by_user / suspended / starting / awaiting_next_track / idle
+      &quot;resumable&quot;: true                  // 是否能恢复此媒体会话
+    }
+  }
+]</code></pre>
+<h3>5.2 权限与主动操作</h3>
+<h4>权限声明与可选值</h4>
+<p><code>permissions</code> 是位于 <code>skill.toml</code> 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 <strong>Core 额外能力</strong>。省略该字段等价于 <code>permissions = []</code>。权限名称区分大小写，当前支持以下六种：</p>
+<table><thead><tr><th>权限值</th><th>含义</th><th>适用操作</th></tr></thead><tbody><tr><td><code>proactive</code></td><td>主动操作：不依赖用户语音请求即可向音箱发起操作</td><td>面板或后台调用 <code>POST /actions</code>；Cron / Event 回调返回非空动作；建立实时 PCM 通道。此权限不包含其他动作权限。</td></tr><tr><td><code>play_media</code></td><td>持久媒体播放：创建、替换或续播媒体会话</td><td><code>play_media</code> 动作，例如播放音乐、电台及媒体回调中的自动切歌。</td></tr><tr><td><code>media_control</code></td><td>播放控制：操作已有播放状态</td><td><code>pause</code>、<code>resume</code>、<code>stop</code> 动作；不包含启动新媒体播放。</td></tr><tr><td><code>set_volume</code></td><td>音量控制：修改音箱的绝对音量</td><td><code>set_volume</code> 动作，范围为 0 到 100。</td></tr><tr><td><code>send_udp</code></td><td>局域网 UDP 发包：通过服务端或支持该能力的音箱发出数据报</td><td><code>send_udp</code> 动作，例如 Wake-on-LAN；仍受 UDP 地址、端口、数据长度与设备能力限制。</td></tr><tr><td><code>pcm_stream</code></td><td>实时 PCM 播放：将技能产生的音频数据实时送往音箱</td><td><code>WS /speaker/{device_id}/stream</code>，必须同时拥有 <code>proactive</code>；不代表读取音箱麦克风的权限。</td></tr></tbody></table>
+<p>这些权限彼此独立，不能相互替代；只声明实际需要的权限，不支持通配符或隐式的权限包含关系。其他字符串不是当前 Core 定义的权限，不会使技能获得额外能力。</p>
+<p><strong>基础能力无需配置额外权限</strong>：在语音回调中返回 <code>speak</code> 或 <code>play_audio</code>、注册触发词、查询设备及读取本技能配置。因此，普通语音问答技能可以使用 <code>permissions = []</code>。声明权限并不等于获得授权；外部技能还须在 WebUI 中由用户逐项授权。</p>
+<p>Rust 回调和能力注入见 <a href="https://github.com/lanx-x/xa-buddy-skills/blob/main/docs/SKILL_SDK_PLAN.md" target="_blank" rel="noopener noreferrer">SDK 设计</a>。</p>
+<p>服务端实际允许的额外权限为技能清单声明与用户授权的交集。可信内置目录中的技能默认获得清单声明的权限，用户显式设置后也取交集。不要把不可信技能放入内置目录。</p>
+<p>在 WebUI 的「技能中心 → 已安装 → 权限管理」中选择允许的操作并保存。安装新技能后会提示授权，未选择的权限保持拒绝；授权或撤销无须重启服务，已开始的播放等操作不会因此自动停止。授权保存在服务端数据目录，由 WebUI 统一管理。</p>
+<h4>不同调用场景的权限要求</h4>
+<table><thead><tr><th>调用场景</th><th>所需权限</th></tr></thead><tbody><tr><td>语音回调 <code>/invoke/voice</code></td><td><code>speak</code>、<code>play_audio</code> 不需要额外权限；其余动作需要各自对应的权限，不需要 <code>proactive</code>。</td></tr><tr><td>媒体回调 <code>/invoke/media</code></td><td>当前媒体会话的续播、恢复只允许返回一个 <code>play_media</code> 动作（需要 <code>play_media</code>，无需 <code>proactive</code>）或空数组。焦点丢失只能返回空数组。</td></tr><tr><td>Cron / Event 回调</td><td>不执行动作（例如刷新缓存、记录事件）无需额外权限；返回非空动作需要 <code>proactive</code> 加上各动作对应的权限。</td></tr><tr><td>面板或后台调用 <code>POST /actions</code></td><td>始终需要 <code>proactive</code>，即使只执行 <code>speak</code> 或 <code>play_audio</code>；其他动作还需要各自的权限。</td></tr><tr><td>实时 PCM WebSocket</td><td>需要 <code>proactive</code> 和 <code>pcm_stream</code>；普通 HTTP 音频回复与媒体取流不需要 <code>pcm_stream</code>。</td></tr></tbody></table>
+<p>例如，语音命令“把音量调到 30”只需要 <code>set_volume</code>；同一技能如果要在面板上直接调节音量，则还需要 <code>proactive</code>。</p>
+<h4>常见技能的最小权限配置</h4>
+<table><thead><tr><th>技能用途</th><th><code>skill.toml</code> 中的权限声明</th></tr></thead><tbody><tr><td>语音问答、短音频回复</td><td><code>permissions = []</code></td></tr><tr><td>定时文字提醒</td><td><code>permissions = [&quot;proactive&quot;]</code></td></tr><tr><td>语音调整音量</td><td><code>permissions = [&quot;set_volume&quot;]</code></td></tr><tr><td>面板调整音量</td><td><code>permissions = [&quot;proactive&quot;, &quot;set_volume&quot;]</code></td></tr><tr><td>语音点播与自动连播</td><td><code>permissions = [&quot;play_media&quot;]</code></td></tr><tr><td>完整音乐面板（播放、暂停、恢复、停止）</td><td><code>permissions = [&quot;proactive&quot;, &quot;play_media&quot;, &quot;media_control&quot;]</code></td></tr><tr><td>面板发送 Wake-on-LAN</td><td><code>permissions = [&quot;proactive&quot;, &quot;send_udp&quot;]</code></td></tr><tr><td>主动实时 PCM 音频播放</td><td><code>permissions = [&quot;proactive&quot;, &quot;pcm_stream&quot;]</code></td></tr></tbody></table>
+<h4>执行约束</h4>
+<ul><li>语音、媒体、Cron 和 Event 回调直接返回动作。可用 <code>MediaSession</code> 读取预留的媒体编号。服务端在执行前检查整组动作的权限，任意一项未授权则整组不执行；执行中途失败时，已完成的操作不会回滚。</li><li>面板和后台主动操作均遵守勿扰。调用 <code>POST /actions</code>，例如 <code>{&quot;device_id&quot;:&quot;default&quot;,&quot;actions&quot;:[{&quot;type&quot;:&quot;speak&quot;,&quot;text&quot;:&quot;今日没有安排&quot;}]}</code>。成功响应含可选 <code>media_session_id</code>。未授权返回 403，勿扰返回 409。技能无法指定优先级、强制执行或对话编号。</li><li><code>PUT /triggers</code> 更新该技能的动态触发词，例如 <code>{&quot;keywords&quot;:[&quot;听新闻&quot;],&quot;regex&quot;:[]}</code>。SDK 在启动时通过健康检查上报，在配置重载后自动更新。自行保存面板配置时调用 <code>Triggers::update</code>。</li><li>权限控制只约束经 Core 执行的操作，不是操作系统沙箱。技能子进程仍能使用所在系统开放的文件与网络资源；仅安装可信技能，并按需授权。</li></ul>
+      </section>
+
+      <section id="sec-8">
+        <h2>6. 最小可运行示例（Rust / Python）</h2>
+<p>本指南提供 Rust 和 Python 两种实现：Rust 可编译为独立原生二进制，也可直接使用 <code>xa-buddy-python</code> 内置的 <strong>Python 3</strong> 编写跨平台脚本技能。</p>
+<h3>6.1 Rust 示例：<code>gua-rust</code></h3>
+<p>以下示例使用 xa-skill-sdk，实现与 Python 版相同的两段音频对话。目录中需包含 <code>seg1.mp3</code> 和 <code>seg2.mp3</code>；服务端在包内读取音频文件。</p>
+<pre><code class="lang-rust">use xa_skill_sdk::prelude::*;
+
+#[derive(Default)]
+struct GuaSkill;
+
+#[xa_skill]
+impl GuaSkill {
+    #[init]
+    fn init() -&gt; Self {
+        Self
+    }
+
+    #[on_voice]
+    fn on_voice(&amp;self, req: Voice) -&gt; Option&lt;Vec&lt;Action&gt;&gt; {
+        let text = req.text.chars().filter(|c| !c.is_whitespace()).collect::&lt;String&gt;();
+        let text = text.trim_end_matches(['。', '！', '？', '!', '?', '.']);
+
+        if req.in_session {
+            return matches!(text, &quot;我问你这瓜保熟吗&quot; | &quot;我问你,这瓜保熟吗&quot; | &quot;我问你，这瓜保熟吗&quot;)
+                .then(|| vec![Action::play_audio(Audio::file(&quot;seg2.mp3&quot;))]);
+        }
+
+        (text == &quot;这瓜保熟吗&quot;)
+            .then(|| vec![Action::play_audio(Audio::file(&quot;seg1.mp3&quot;)).expect_reply()])
+    }
+}</code></pre>
+<p><code>skill.toml</code> 使用 <code>id = &quot;gua-rust&quot;</code>、<code>entrypoint = &quot;bin/xa-skill-gua-rust&quot;</code>，触发正则可设为 <code>^[[:space:]]*这瓜保熟吗([[:space:]]|[?!.]|？|。|！)*$</code>。Rust 包依赖 <code>xa-skill-sdk</code>，使用 <code>#[xa_skill]</code> 生成 HTTP 服务入口。完整实现见 <a href="https://github.com/lanx-x/xa-buddy-skills/tree/main/skills/gua-rust" target="_blank" rel="noopener noreferrer">xa-buddy-skills 的 Gua Rust 技能</a>。</p>
+<h3>6.2 Python 3 示例：<code>gua-python</code></h3>
+<p>Python 版使用 Starlette 和 Uvicorn，复用同样的两段音频与对话语义。此示例省略应用创建和启动代码，只展示语音回调逻辑：</p>
+<pre><code class="lang-python">async def invoke_voice(request):
+    if request.headers.get(&quot;authorization&quot;) != f&quot;Bearer {os.environ['XA_SKILL_SECRET']}&quot;:
+        return JSONResponse({&quot;error&quot;: &quot;unauthorized&quot;}, status_code=401)
+
+    payload = await request.json()
+    text = &quot;&quot;.join(payload.get(&quot;text&quot;, &quot;&quot;).split()).rstrip(&quot;。！？!?.&quot;)
+
+    if payload.get(&quot;in_session&quot;, False):
+        if text not in (&quot;我问你这瓜保熟吗&quot;, &quot;我问你，这瓜保熟吗&quot;, &quot;我问你,这瓜保熟吗&quot;):
+            return JSONResponse({&quot;handled&quot;: False})
+        action = {&quot;type&quot;: &quot;play_audio&quot;, &quot;source&quot;: {&quot;type&quot;: &quot;file&quot;, &quot;path&quot;: &quot;seg2.mp3&quot;}}
+    elif text == &quot;这瓜保熟吗&quot;:
+        action = {
+            &quot;type&quot;: &quot;play_audio&quot;,
+            &quot;source&quot;: {&quot;type&quot;: &quot;file&quot;, &quot;path&quot;: &quot;seg1.mp3&quot;},
+            &quot;expect_reply&quot;: {},
+        }
+    else:
+        return JSONResponse({&quot;handled&quot;: False})
+
+    return JSONResponse({&quot;handled&quot;: True, &quot;actions&quot;: [action]})</code></pre>
+<p><code>skill.toml</code> 使用 <code>id = &quot;gua-python&quot;</code>、<code>runtime = &quot;python&quot;</code>、<code>setup = &quot;uv sync --frozen&quot;</code> 和 <code>entrypoint = &quot;bin/start.sh&quot;</code>，并随包提供 <code>seg1.mp3</code>、<code>seg2.mp3</code>。完整实现见 <a href="https://github.com/lanx-x/xa-buddy-skills/tree/main/skills/gua-python" target="_blank" rel="noopener noreferrer">xa-buddy-skills 的 Gua Python 技能</a>。</p>
+<h4>方式 2：使用 <code>setup</code> + <code>uv sync</code> 管理第三方依赖（推荐）</h4>
+<p>若技能需要第三方包（如 <code>starlette</code>、<code>uvicorn</code>、<code>httpx</code> 等），在 <code>skill.toml</code> 中声明可选的 <code>setup</code> 命令。启用中的技能更新时会等待 <code>setup</code> 完成（最长 300 秒）并执行 6 秒健康检查。停用中的技能在下次启用时安装依赖。成功后写入 <code>.setup_stamp</code>，后续重启可跳过初始化。</p>
+<pre><code class="lang-toml"># skill.toml
+id = &quot;gua-skill&quot;
+name = &quot;买瓜技能&quot;
+version = &quot;0.1.0&quot;
+runtime = &quot;python&quot;
+setup = &quot;uv sync --frozen&quot;
+entrypoint = &quot;bin/start.sh&quot;</code></pre>
+<pre><code class="lang-bash">#!/bin/sh
+# bin/start.sh（需 chmod +x）
+exec .venv/bin/python main.py</code></pre>
+<pre><code class="lang-bash">chmod +x gua-skill/bin/start.sh
+cd gua-skill &amp;&amp; zip -r ../gua-skill.zip .</code></pre>
+      </section>
+
+      <section id="sec-9">
+        <h2>7. 挂载与部署方式</h2>
+<h3>方式 A：直接运行（开发推荐）</h3>
+<pre><code class="lang-bash"># 默认自动扫描相对目录 data/custom-skills/
+xa-server
+
+# 或指定其他相对路径
+xa-server --custom-skills-dir ./my-skills
+# 或使用环境变量
+XA_CUSTOM_SKILLS_DIR=./my-skills xa-server</code></pre>
+<h3>方式 B：Docker 部署挂载</h3>
+<pre><code class="lang-bash">docker run -d --name xa-server \
+  -p 37890:37890 \
+  -v ./data:/app/data \
+  -v ./my-skills:/app/data/custom-skills \
+  ghcr.io/lanx-x/xa-buddy-python:latest</code></pre>
+<div class="tip"><strong>注意（Alpine 运行环境说明）</strong>：两版 Docker 镜像都基于 Alpine Linux，不含 <code>glibc</code>。仅 <code>xa-buddy-python</code> 内置 Python 运行环境。Rust 技能需编译为 <strong>Linux musl 静态二进制</strong>（<code>x86_64-unknown-linux-musl</code> / <code>aarch64-unknown-linux-musl</code>）；Python 脚本技能无需编译，赋予可执行权限后可直接跨平台运行。</div>
+<h3>方式 C：打包 <code>.zip</code> 上传热安装</h3>
+<pre><code class="lang-bash">cd gua-skill &amp;&amp; zip -r ../gua-skill.zip .</code></pre>
+<p>然后在 Web 控制台「技能中心 → + 添加本地技能」拖拽或点击上传 <code>gua-skill.zip</code>，服务端自动解压至 <code>data/custom-skills/</code> 并热启动。</p>
+<h3>方式 D：通过 HTTP 接口查询平台并直接部署（适合脚本 / CI / AI Agent）</h3>
+<p>服务端提供部署接口（单次上传上限 <strong>64 MiB</strong>，自动校验 ELF / Mach-O / PE 格式与 CPU 架构）。</p>
+<p><strong>鉴权说明</strong>：默认未启用管理鉴权，可直接调用。若在 <code>xa-server</code> 的 TOML 配置文件（启动参数 <code>--config &lt;path&gt;</code>）顶层设置了非空 <code>admin_token</code>，则本文涉及的部署接口（<code>GET /api/v1/skills/deploy/info</code>、<code>POST /api/v1/skills/deploy</code>、<code>POST /api/v1/skills/install</code>、<code>PUT /api/v1/skills/{id}/binary</code>、<code>POST /api/v1/skills/rescan</code> 等）均需附加请求头 <code>Authorization: Bearer &lt;token&gt;</code>（或 Cookie <code>xa_admin_token=&lt;token&gt;</code>），否则返回 <code>401</code>。<code>admin_token</code> 需手动写入配置文件，不会自动生成，也无法通过接口查看：</p>
+<pre><code class="lang-toml"># server.toml（顶层字段，不是 [server] 段）
+admin_token = &quot;replace-with-a-strong-token&quot;
+agent_reverse_secret = &quot;replace-with-agent-secret&quot;</code></pre>
+<div class="tip">同时启用 <code>admin_token</code> 时，反向连接的 <code>xa-agent</code> 必须配置 <code>agent_reverse_secret</code> 并在连接时携带该 Bearer Token，否则 <code>/api/v1/agent/ws</code> 会返回 <code>403</code>。</div>
+<p>启用鉴权后，下面各请求示例追加 <code>-H &quot;Authorization: Bearer &lt;token&gt;&quot;</code> 即可。例如：</p>
+<pre><code class="lang-bash">ADMIN_TOKEN=your-token
+curl -s -H &quot;Authorization: Bearer ${ADMIN_TOKEN}&quot; \
+  http://&lt;server&gt;:37890/api/v1/skills/deploy/info</code></pre>
+<h4>1) 查询服务端平台信息：<code>GET /api/v1/skills/deploy/info</code></h4>
+<pre><code class="lang-bash">curl -s http://&lt;server&gt;:37890/api/v1/skills/deploy/info</code></pre>
+<pre><code class="lang-json">{
+  &quot;server_version&quot;: &quot;0.1.3&quot;,
+  &quot;os&quot;: &quot;linux&quot;,
+  &quot;arch&quot;: &quot;x86_64&quot;,
+  &quot;libc&quot;: &quot;musl&quot;,
+  &quot;in_docker&quot;: true,
+  &quot;rust_target&quot;: &quot;x86_64-unknown-linux-musl&quot;,
+  &quot;go_os&quot;: &quot;linux&quot;,
+  &quot;go_arch&quot;: &quot;amd64&quot;,
+  &quot;static_binary_required&quot;: true,
+  &quot;custom_skills_dir&quot;: &quot;data/custom-skills&quot;,
+  &quot;deploy_endpoint&quot;: &quot;/api/v1/skills/deploy&quot;,
+  &quot;binary_deploy_endpoint&quot;: &quot;/api/v1/skills/{id}/binary&quot;
+}</code></pre>
+<h4>2) 首次部署或全量更新：<code>POST /api/v1/skills/deploy</code></h4>
+<pre><code class="lang-bash">curl -X POST http://&lt;server&gt;:37890/api/v1/skills/deploy \
+  -H &quot;Content-Type: application/zip&quot; \
+  --data-binary @gua-skill.zip</code></pre>
+<h4>3) 单二进制热更新：<code>PUT /api/v1/skills/{id}/binary</code></h4>
+<pre><code class="lang-bash">curl -X PUT http://&lt;server&gt;:37890/api/v1/skills/gua-skill/binary \
+  -H &quot;Content-Type: application/octet-stream&quot; \
+  --data-binary @gua-skill/bin/gua-skill</code></pre>
+      </section>
+
+      <section id="sec-10">
+        <h2>8. 调试与日志查看</h2>
+<p>在「运行日志 → 对话记录」展开一次对话，按轮查看技能调用、音频读取、播放完成和重新开麦。系统日志可以按音箱、连接方式、技能、分类、级别和关键词过滤。点击记录可查看字段，导出会保存符合当前条件的 JSON。对话记录导出包含匹配会话的完整可用上下文。</p>
+<p>「技能中心 → 日志」从同一份记录读取当前技能的输出和生命周期事件。清空该技能日志也会移除系统日志里带有该技能编号的记录。服务端在内存中保留最近 2,000 条，重启清空。开发时使用 <code>make log</code>，部署后使用 <code>docker logs -f xa-server</code>。控制台清空操作不影响 Docker 日志。</p>
+<h3>技能如何写日志</h3>
+<p>Rust SDK 在 <code>on_voice</code> 中自动附加音箱、连接方式、语音会话和本轮编号。在 <code>#[on_media]</code> 中自动附加音箱与媒体会话编号。使用固定的事件名称、简短说明和独立的数值字段。</p>
+<pre><code class="lang-rust">xa_skill_sdk::tracing::info!(event_name = &quot;catalog.matched&quot;, count = 3, &quot;已找到候选项&quot;);</code></pre>
+<p>使用 <code>tokio::spawn</code> 时，可用 <code>xa_skill_sdk::with_log_context(async move { ... })</code> 包住要提交的任务，继承当前调用的日志字段。跨请求常驻任务请自行决定是否需要继承。</p>
+<p>其他语言可向 stdout 或 stderr 每行输出一个 JSON 对象，及时刷新缓冲区。普通文本按 INFO 记录，来源保留在 <code>stream</code>。例如 Python 在处理语音请求时可写入以下记录。</p>
+<pre><code class="lang-python">print(json.dumps({
+    &quot;level&quot;: &quot;INFO&quot;, &quot;event&quot;: &quot;clip.selected&quot;, &quot;message&quot;: &quot;已选择回复片段&quot;,
+    &quot;device_id&quot;: req[&quot;device_id&quot;], &quot;backend&quot;: req.get(&quot;backend&quot;),
+    &quot;session_id&quot;: req[&quot;session_id&quot;], &quot;dialog_id&quot;: req[&quot;dialog_id&quot;],
+    &quot;fields&quot;: {&quot;segment&quot;: 2}
+}, ensure_ascii=False), flush=True)</code></pre>
+<p>服务端按启动的子进程确定 <code>skill_id</code>。普通附加字段使用字符串、布尔值或数值。媒体协议里的 <code>session_id</code> 写日志时使用 <code>media_session_id</code>，避免与连续对话混淆。字段详见[日志查询协议](PROTOCOL.md#34-运行日志)。</p>
+<p>排查“技能已处理但没声音”时，展开“技能已处理”查看 <code>fields.response</code>。检查 <code>actions</code> 中是否包含 <code>play_media</code>，服务端自动关联本轮对话。核对 <code>media.requested</code> 的曲目，再检查 <code>media.ack</code> 后是否收到 <code>media.started</code>。若出现 <code>media.early_finish</code>，可按 <code>playback_id</code> 查看后续是否恢复。仅凭结束信号无法区分缓冲、网络和解码问题。</p>
+<p>对话记录和实时事件默认显示语音识别原文。排查未命中时，先搜索识别结果，再核对触发词和标点。日志导出和 Docker 输出也会包含识别原文。服务端和 SDK 不对日志内容做脱敏。日志可能包含声纹昵称、回复、完整链接和技能自行输出的凭据，请避免在技能中记录密钥，分享前检查导出内容。</p>
+      </section>
+
+      <section id="sec-11">
+        <h2>9. 自定义技能 UI 面板规范（可选）</h2>
+<p>在 <code>skill.toml</code> 中声明 <code>ui_dir = &quot;ui&quot;</code> 并放置单文件 <code>ui/index.html</code> 后，桌面控制台会在侧边栏「技能面板」列出该技能。停用时可以从这里启用，运行后以 <code>&lt;iframe&gt;</code> 渲染该页面，并将技能自身 <code>/api/*</code> 路由代理至 <code>/skills/&lt;skill_id&gt;/api/*</code>。</p>
+<h3>布局、宽度与留白</h3>
+<table><thead><tr><th>区域</th><th>推荐样式</th><th>说明</th></tr></thead><tbody><tr><td>页面 <code>body</code></td><td><code>margin: 0; padding: 16px clamp(8px, 3%, 20px);</code></td><td>不设固定 <code>max-width</code>，铺满 iframe 宽度</td></tr><tr><td>根容器 <code>.panel</code></td><td><code>display: flex; flex-direction: column; gap: 16px;</code></td><td><strong>必须使用 <code>.panel</code> 类名</strong>，<code>/controls.css</code> 与 <code>/panel-dialog.js</code> 依赖此选择器</td></tr><tr><td>头部 <code>.panel-header</code></td><td><code>display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;</code></td><td>左侧 <code>h2</code>（18px/600）+ 12px 副标题，右侧状态徽章与操作按钮</td></tr><tr><td>卡片 <code>.card</code></td><td><code>padding: 16px; border-radius: 4px; border: 1px solid var(--border);</code></td><td>纯色卡片，卡片标题 <code>h3</code> 使用 <code>14px / 600</code></td></tr><tr><td>列表项 <code>.item</code></td><td><code>padding: 12px 14px; border-radius: 3px; background: var(--bg);</code></td><td>浅灰底色区分层次，左右 flex 布局支持 <code>flex-wrap: wrap</code></td></tr><tr><td>表单网格 <code>.grid2</code></td><td><code>grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;</code></td><td><code>@media (max-width: 640px)</code> 自动折叠为单列</td></tr></tbody></table>
+<h3>共享控件与浅色 / 暗色双主题 Token</h3>
+<ul><li>在 <code>&lt;head&gt;</code> 引入 <code>&lt;link rel=&quot;stylesheet&quot; href=&quot;/controls.css&quot; /&gt;</code> 与 <code>&lt;script src=&quot;/panel-dialog.js&quot;&gt;&lt;/script&gt;</code>，标准控件高度 <code>--control-h: 32px</code>，紧凑按钮 <code>.sm</code> 为 <code>28px</code>。</li><li>删除确认与弹窗调用 <code>await confirmRemoval('规则', name)</code> / <code>await panelDialog(...)</code>；全局 Toast 通过 <code>window.parent.postMessage({ type: 'xa:toast', level, message }, '*')</code> 通知主控制台。</li><li>所有面板必须同时支持浅色与暗色主题并监听父窗口 <code>xa:context</code> 消息：</li></ul>
+<table><thead><tr><th>CSS 变量</th><th>浅色主题（默认）</th><th>暗色主题（<code>html[data-theme=&quot;dark&quot;]</code>）</th></tr></thead><tbody><tr><td><code>--bg</code>（页面底色）</td><td><code>#f5f6f7</code></td><td><code>#111519</code></td></tr><tr><td><code>--card</code>（卡片背景）</td><td><code>#ffffff</code></td><td><code>#1b2127</code></td></tr><tr><td><code>--border</code>（边框）</td><td><code>#dce0e5</code></td><td><code>#2b343d</code></td></tr><tr><td><code>--text</code> / <code>--muted</code></td><td><code>#414b55</code> / <code>#657381</code></td><td><code>#f0f3f5</code> / <code>#94a3b8</code></td></tr><tr><td><code>--accent</code>（主题蓝）</td><td><code>#057feb</code></td><td><code>#8dbfff</code></td></tr></tbody></table>
+<h3>最小 <code>ui/index.html</code> 骨架模板</h3>
+<pre><code class="lang-html">&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+  &lt;meta charset=&quot;UTF-8&quot; /&gt;
+  &lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1.0&quot; /&gt;
+  &lt;title&gt;买瓜技能 - xa-buddy&lt;/title&gt;
+  &lt;script&gt;
+    (() =&gt; {
+      let theme;
+      try { theme = window.parent.document.documentElement.dataset.theme; } catch {}
+      if (theme !== 'light' &amp;&amp; theme !== 'dark') {
+        theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  &lt;/script&gt;
+  &lt;style&gt;
+    :root { --bg: #f5f6f7; --card: #ffffff; --border: #dce0e5; --text: #414b55; --muted: #657381; --accent: #057feb; }
+    html[data-theme=&quot;dark&quot;] { color-scheme: dark; --bg: #111519; --card: #1b2127; --border: #2b343d; --text: #f0f3f5; --muted: #94a3b8; --accent: #8dbfff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 16px clamp(8px, 3%, 20px); font: 13px/1.5 Verdana, Arial, &quot;Microsoft YaHei&quot;, &quot;PingFang SC&quot;, sans-serif; background: var(--bg); color: var(--text); }
+    .panel { display: flex; flex-direction: column; gap: 16px; }
+    .panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-header h2 { margin: 0; font-size: 18px; line-height: 24px; font-weight: 600; }
+    .panel-header p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 4px; padding: 16px; }
+    .card h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  &lt;/style&gt;
+  &lt;link rel=&quot;stylesheet&quot; href=&quot;/controls.css&quot; /&gt;
+  &lt;script src=&quot;/panel-dialog.js&quot;&gt;&lt;/script&gt;
+&lt;/head&gt;
+&lt;body&gt;
+  &lt;div class=&quot;panel&quot;&gt;
+    &lt;header class=&quot;panel-header&quot;&gt;
+      &lt;div&gt;
+        &lt;h2&gt;买瓜技能&lt;/h2&gt;
+        &lt;p&gt;一句话说明当前技能面板的用途与语音触发词。&lt;/p&gt;
+      &lt;/div&gt;
+      &lt;button class=&quot;secondary&quot; onclick=&quot;loadData()&quot;&gt;刷新&lt;/button&gt;
+    &lt;/header&gt;
+    &lt;div class=&quot;card&quot;&gt;
+      &lt;h3&gt;配置项&lt;/h3&gt;
+      &lt;div class=&quot;xa-actions&quot;&gt;
+        &lt;button onclick=&quot;saveData()&quot;&gt;保存&lt;/button&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+  &lt;/div&gt;
+  &lt;script&gt;
+    const API = '/skills/gua-skill/api';
+    window.addEventListener('message', (e) =&gt; {
+      if (e.data?.type === 'xa:context' &amp;&amp; (e.data.theme === 'light' || e.data.theme === 'dark')) {
+        document.documentElement.dataset.theme = e.data.theme;
+        document.documentElement.style.colorScheme = e.data.theme;
+      }
+    });
+    function notify(level, message) {
+      if (window.parent !== window) window.parent.postMessage({ type: 'xa:toast', level, message }, '*');
+    }
+  &lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+      </section>
+
+      <section id="sec-12">
+        <h2>10. 提交技能到技能集市（Skill Registry）</h2>
+<p>如果你开发的技能希望分享给其他用户，可以将其提交到技能集市 <a href="https://github.com/lanx-x/xa-buddy-registry" target="_blank" rel="noopener noreferrer">lanx-x/xa-buddy-registry</a>。合并后，GitHub Actions 会自动生成并发布索引至 <code>https://lanx-x.github.io/xa-buddy-registry/index.json</code>，所有用户的 <code>xa-server</code> 控制台「技能中心 → 技能集市」即可按宿主机架构自动匹配、校验 SHA-256 并一键安装。</p>
+<h3>1) 需要构建哪些平台的产物</h3>
+<table><thead><tr><th>平台键（<code>platform key</code>）</th><th>推荐度</th><th>适用环境</th><th>典型编译目标</th></tr></thead><tbody><tr><td><code>linux-x86_64-musl</code></td><td><strong>强烈推荐</strong></td><td>Linux x86_64 Docker（Alpine / Debian / Ubuntu）</td><td>Rust <code>x86_64-unknown-linux-musl</code></td></tr><tr><td><code>linux-aarch64-musl</code></td><td><strong>强烈推荐</strong></td><td>Linux ARM64 Docker（NAS / 树莓派 / Apple Silicon VM）</td><td>Rust <code>aarch64-unknown-linux-musl</code></td></tr><tr><td><code>linux-x86_64-gnu</code> / <code>linux-aarch64-gnu</code></td><td>可选</td><td>依赖 <code>glibc</code> 动态库的 Linux 技能</td><td>仅在无法构建 <code>musl</code> 静态产物时提供</td></tr><tr><td><code>darwin-aarch64</code> / <code>darwin-x86_64</code></td><td>可选</td><td>macOS 宿主机直接运行 <code>xa-server</code></td><td>Apple Silicon / Intel Mac</td></tr><tr><td><code>windows-x86_64</code></td><td>可选</td><td>Windows 宿主机直接运行 <code>xa-server</code></td><td><code>x86_64-pc-windows-msvc</code></td></tr><tr><td><code>any</code></td><td>脚本专用</td><td>平台无关的 Python 脚本技能（无需编译）</td><td>任意平台通用</td></tr></tbody></table>
+<div class="tip"><strong>宿主机自动匹配顺序</strong>：<code>xa-server</code> 按 <code>精确匹配 {os}-{arch}-{libc}</code> → <code>Linux glibc 回退 {os}-{arch}-musl</code> → <code>any</code> 的顺序选择产物。</div>
+<h3>2) 产物 <code>.zip</code> 打包与 Release 规范</h3>
+<ul><li>每个平台的 <code>.zip</code> 解压后根目录（或一级子目录）需包含 <code>skill.toml</code>、可执行文件（与 <code>entrypoint</code> 一致且保留 <code>+x</code>）及可选的 <code>ui/</code>。</li><li>单个 <code>.zip</code> 不超过 <code>64 MiB</code>（解压后不超过 <code>128 MiB</code>）。</li><li>每次发布提高 <code>version</code> 的 SemVer 优先级，索引、ZIP 内 <code>skill.toml</code> 的 <code>id</code> 和 <code>version</code> 必须一致。可声明 <code>min_server_version = &quot;0.1.7&quot;</code>，同时写入集市索引和包内清单。</li><li>每个资产必须有 SHA-256。建议在 GitHub Release 中同时上传 <code>checksums.txt</code>（<code>sha256sum *.zip &gt; checksums.txt</code>），Registry 构建脚本会自动读取校验和。</li></ul>
+<p>更新前，服务端会比较新旧包的 <code>permissions</code>。未授权的新增权限会阻止更新并保留原程序。在已安装技能的「权限管理」中确认新版申请的权限后重新发起更新。持久化数据请放在 <code>XA_DATA_DIR</code> 指向的技能数据目录中，避免写入会被整体替换的程序目录。安装或启动失败只恢复程序，<code>setup</code> 和新进程对持久化数据的写入会保留。</p>
+<h3>3) 提交清单到 <code>xa-buddy-registry</code></h3>
+<p>Fork 并克隆 <a href="https://github.com/lanx-x/xa-buddy-registry" target="_blank" rel="noopener noreferrer">lanx-x/xa-buddy-registry</a>，在 <code>skills/</code> 目录下新建 <code>&lt;skill-id&gt;.json</code>（文件名必须与 <code>id</code> 一致），推荐用 <code>release</code> 模式自动关联 GitHub Releases：</p>
+<pre><code class="lang-json">{
+  &quot;id&quot;: &quot;gua-skill&quot;,
+  &quot;runtime&quot;: &quot;python&quot;,
+  &quot;name&quot;: &quot;买瓜技能&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;description&quot;: &quot;测试自定义语音回复技能&quot;,
+  &quot;author&quot;: &quot;your-github-name&quot;,
+  &quot;icon&quot;: &quot;🍉&quot;,
+  &quot;homepage&quot;: &quot;https://github.com/your-name/xa-skill-gua&quot;,
+  &quot;keywords&quot;: [&quot;这瓜保熟吗&quot;],
+  &quot;min_server_version&quot;: &quot;0.1.3&quot;,
+  &quot;release&quot;: {
+    &quot;repo&quot;: &quot;your-name/xa-skill-gua&quot;,
+    &quot;tag&quot;: &quot;v0.1.0&quot;,
+    &quot;asset_map&quot;: {
+      &quot;any&quot;: &quot;gua-skill-any.zip&quot;
+    }
+  }
+}</code></pre>
+<h3>4) 本地校验与发起 PR</h3>
+<pre><code class="lang-bash"># 在 xa-buddy-registry 仓库根目录运行离线 Schema 校验
+python3 scripts/build_index.py --check --out dist/index.json</code></pre>
+<p>校验通过后提交 Pull Request，CI 自动检查清单格式；合并到 <code>main</code> 后约 1 分钟内自动发布到 GitHub Pages。</p>
+      </section>
+    </div>
+
+    <script>
+      (function () {
+        var btn = document.getElementById('themeToggle');
+        function syncLabel() {
+          var isDark = document.documentElement.dataset.theme === 'dark';
+          btn.textContent = isDark ? '☀ 浅色模式' : '🌙 暗色模式';
+        }
+        syncLabel();
+        btn.addEventListener('click', function () {
+          var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          document.documentElement.dataset.theme = next;
+          localStorage.setItem('xa-theme', next);
+          syncLabel();
+        });
+
+        // Add copy button to every code block
+        document.querySelectorAll('pre').forEach(function (pre) {
+          var codeEl = pre.querySelector('code');
+          if (!codeEl) return;
+          var copy = document.createElement('button');
+          copy.type = 'button';
+          copy.className = 'code-copy';
+          copy.textContent = '复制';
+          copy.addEventListener('click', function () {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(codeEl.textContent || '').then(function () {
+                copy.textContent = '已复制 ✓';
+                setTimeout(function () { copy.textContent = '复制'; }, 1600);
+              });
+            }
+          });
+          pre.appendChild(copy);
+        });
+
+        function escHtml(s) {
+          return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+        function highlight(code, lang) {
+          var rules = {
+            rust: [
+              ['cmt', /\/\/[^\n]*/],
+              ['pre', /#\[[^\]]+\]/],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:use|struct|async|fn|let|if|else|return|await|true|false|pub|mut|match)\b/],
+              ['ty',  /\b(?:String|Result|Option|Some|None|Ok|Err|Json|Value|State|HeaderMap|StatusCode|Router|VoiceReq|VoiceResp|SkillContext|MediaEventRequest|MediaEventKind|CoreMediaPlayRequest)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            go: [
+              ['cmt', /\/\/[^\n]*/],
+              ['str', /`[^`]*`|"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:package|import|type|struct|func|if|return|var|map|any|true|false|nil)\b/],
+              ['ty',  /\b(?:string|bool|int|error|voiceReq)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            python: [
+              ['cmt', /#[^\n]*/],
+              ['str', /f?"(?:\\.|[^"\\])*"|f?'(?:\\.|[^'\\])*'/],
+              ['kw',  /\b(?:import|from|class|def|if|elif|else|return|for|in|as|with|True|False|None|and|or|not)\b/],
+              ['ty',  /\b(?:int|str|dict|list|bool|BaseHTTPRequestHandler|ThreadingHTTPServer)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            toml: [
+              ['cmt', /#[^\n]*/],
+              ['sec', /^\s*\[[^\]]+\]/m],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['key', /^[a-zA-Z0-9_-]+(?=\s*=)/m],
+              ['num', /\b\d+\b/]
+            ],
+            json: [
+              ['cmt', /\/\/[^\n]*/],
+              ['key', /"(?:\\.|[^"\\])*"(?=\s*:)/],
+              ['str', /"(?:\\.|[^"\\])*"/],
+              ['kw',  /\b(?:true|false|null)\b/],
+              ['num', /\b\d+\b/]
+            ],
+            bash: [
+              ['cmt', /#[^\n]*/],
+              ['str', /"(?:\\.|[^"\\])*"|'[^']*'/],
+              ['kw',  /\b(?:cargo|rustup|go|python3|uv|chmod|docker|cd|cp|zip|curl|xa-server|exec)\b/]
+            ],
+            html: [
+              ['cmt', /<!--[\s\S]*?-->|\/\/[^\n]*/],
+              ['str', /"(?:\\.|[^"\\])*"|'[^']*'/],
+              ['kw',  /<\/?[a-zA-Z0-9-]+|\/?\>/],
+              ['key', /\b(?:lang|charset|name|content|rel|href|src|class|onclick|data-theme)(?==)/]
+            ]
+          };
+          var list = rules[lang];
+          if (!list) return escHtml(code);
+          var combined = new RegExp(list.map(function (r) { return '(' + r[1].source + ')'; }).join('|'), 'gm');
+          var out = '';
+          var last = 0;
+          var m;
+          while ((m = combined.exec(code)) !== null) {
+            if (m.index > last) out += escHtml(code.slice(last, m.index));
+            var cls = '';
+            for (var i = 0; i < list.length; i++) {
+              if (m[i + 1] !== undefined) { cls = list[i][0]; break; }
+            }
+            out += '<span class="hl-' + cls + '">' + escHtml(m[0]) + '</span>';
+            last = combined.lastIndex;
+          }
+          if (last < code.length) out += escHtml(code.slice(last));
+          return out;
+        }
+        document.querySelectorAll('pre code[class^="lang-"]').forEach(function (el) {
+          var lang = el.className.replace('lang-', '').trim();
+          el.innerHTML = highlight(el.textContent || '', lang);
+        });
+      })();
+    </script>
+  </body>
+</html>
