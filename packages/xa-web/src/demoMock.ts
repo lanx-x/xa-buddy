@@ -228,7 +228,7 @@ export function installDemoMock() {
       playback_status: 'playing',
       volume: 42,
       hostname: 'mico-lx06-living',
-      agent_version: '0.1.14',
+      agent_version: '0.1.15',
       firmware_version: '1.94.13',
       mic_muted: false,
       sn: 'DEMO/00001',
