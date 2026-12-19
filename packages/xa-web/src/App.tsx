@@ -6,7 +6,7 @@ import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
 import Modal from './Modal'
 import SkillPermissions, { PermissionButton, PermissionStatus, missingPermissions } from './SkillPermissions'
-import NavIcon, { hasArtwork } from './PanelIcon'
+import NavIcon from './PanelIcon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SkillFrame from './SkillFrame'
 import SchemaForm, { type JsonSchemaProperty } from './SchemaForm'
@@ -146,33 +146,37 @@ function SkillIcon({
   id: string
   name: string
   icon?: string | null
-  size?: 'sm' | 'md'
+  size?: 'xs' | 'sm' | 'md'
   muted?: boolean
 }) {
-  const dim = size === 'sm' ? 'w-8 h-8 rounded-md text-xs' : 'w-11 h-11 rounded-lg text-sm'
+  const compact = size === 'xs'
   if (isImageIcon(icon)) {
     return (
       <div
-        className={`${dim} ${muted ? 'opacity-85' : ''} overflow-hidden bg-slate-100 border border-slate-200/80 flex items-center justify-center shrink-0 shadow-xs`}
+        className={`${compact ? 'w-[22px] h-[22px] rounded' : size === 'sm' ? 'w-8 h-8 rounded-md text-xs' : 'w-11 h-11 rounded-lg text-sm'} ${muted ? 'opacity-85' : ''} overflow-hidden ${compact ? '' : 'bg-slate-100 border border-slate-200/80 shadow-xs'} flex items-center justify-center shrink-0`}
       >
         <img src={icon!} alt={name} className="w-full h-full object-cover" />
       </div>
     )
   }
-  if (hasArtwork(id)) {
-    return <span className={muted ? 'opacity-70' : undefined}><NavIcon name={id} size={size === 'sm' ? 28 : 40} /></span>
-  }
   const symbol = icon?.trim()
+  if (compact) {
+    return (
+      <span className={`w-[22px] h-[22px] inline-flex items-center justify-center shrink-0 text-xl leading-none ${muted ? 'opacity-80' : ''}`}>
+        {symbol || id.slice(0, 2).toUpperCase()}
+      </span>
+    )
+  }
+  const dim = size === 'sm' ? 'w-8 h-8 rounded-md text-xs' : 'w-11 h-11 rounded-lg text-sm'
+  const symbolSize = size === 'sm' ? 'text-base' : 'text-xl'
   return (
     <div
       className={`${dim} bg-slate-100 border border-slate-200 text-slate-600 ${muted ? 'opacity-80' : ''} flex items-center justify-center font-semibold shrink-0`}
     >
       {symbol ? (
-        <span className={size === 'sm' ? 'text-base leading-none' : 'text-xl leading-none'}>
-          {symbol}
-        </span>
+        <span className={`${symbolSize} leading-none`}>{symbol}</span>
       ) : (
-        id.slice(0, 2).toUpperCase()
+        <span className={symbolSize}>{id.slice(0, 2).toUpperCase()}</span>
       )}
     </div>
   )
@@ -1484,7 +1488,7 @@ export default function App() {
                       : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                       }`}
                   >
-                    <NavIcon name={s.id} />
+                    <SkillIcon id={s.id} name={s.name} icon={s.icon} size="xs" />
                     <span className="truncate">{s.name}</span>
                     {(!s.enabled || s.status !== 'running') && (
                       <span className="ml-auto shrink-0 text-[11px] text-slate-500">
