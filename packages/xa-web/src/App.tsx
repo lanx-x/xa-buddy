@@ -487,7 +487,7 @@ export default function App() {
   }, [reloadUpdates, showToast])
 
   useEffect(() => {
-    if (tab === 'skills' && skillView === 'registry') loadRemoteCatalog()
+    if (tab === 'skills' && skillView === 'registry') loadRemoteCatalog(true)
   }, [tab, skillView, loadRemoteCatalog])
 
   const loadXiaomiCloud = useCallback(async () => {
