@@ -153,7 +153,7 @@ function SkillIcon({
   if (isImageIcon(icon)) {
     return (
       <div
-        className={`${compact ? 'w-[22px] h-[22px] rounded' : size === 'sm' ? 'w-8 h-8 rounded-md text-xs' : 'w-11 h-11 rounded-lg text-sm'} ${muted ? 'opacity-85' : ''} overflow-hidden ${compact ? '' : 'bg-slate-100 border border-slate-200/80 shadow-xs'} flex items-center justify-center shrink-0`}
+        className={`${compact ? 'w-[22px] h-[22px] rounded' : size === 'sm' ? 'w-8 h-8 rounded-md text-xs' : 'w-11 h-11 rounded-lg text-sm'} ${muted ? 'opacity-85' : ''} overflow-hidden flex items-center justify-center shrink-0`}
       >
         <img src={icon!} alt={name} className="w-full h-full object-cover" />
       </div>
@@ -171,7 +171,7 @@ function SkillIcon({
   const symbolSize = size === 'sm' ? 'text-base' : 'text-xl'
   return (
     <div
-      className={`${dim} bg-slate-100 border border-slate-200 text-slate-600 ${muted ? 'opacity-80' : ''} flex items-center justify-center font-semibold shrink-0`}
+      className={`${dim} text-slate-600 ${muted ? 'opacity-80' : ''} flex items-center justify-center font-semibold shrink-0`}
     >
       {symbol ? (
         <span className={`${symbolSize} leading-none`}>{symbol}</span>
