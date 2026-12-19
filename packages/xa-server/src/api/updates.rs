@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_dist::Arch;
+use crate::agent_dist::{Arch, AGENT_VERSION};
 use crate::skills::{runtime_error, RemoteCatalogSkill, RemoteSourceCatalog};
 use crate::store::OFFICIAL_REGISTRY_ID;
 use anyhow::{bail, Context, Result};
@@ -247,13 +247,13 @@ fn agents(state: &AppState) -> Vec<Agent> {
             let backend = state.devices.get_agent(&d.device_id)?;
             let info = backend.device_info()?;
             let arch = Arch::parse(&info.agent_arch)?;
-            if !backend.is_online() || !newer(&info.agent_version, CURRENT) {
+            if !backend.is_online() || !newer(&info.agent_version, AGENT_VERSION) {
                 return None;
             }
             Some(Agent {
                 id: d.device_id,
                 current: info.agent_version,
-                version: CURRENT.into(),
+                version: AGENT_VERSION.into(),
                 arch: arch.name().into(),
             })
         })

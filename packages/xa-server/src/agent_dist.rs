@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const AGENT_VERSION: &str = env!("XA_AGENT_TARGET_VERSION");
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,7 +57,7 @@ pub struct Binary {
 impl Distribution {
     pub fn new(data_dir: &Path) -> Result<Self> {
         Ok(Self {
-            root: data_dir.join("agent").join(VERSION),
+            root: data_dir.join("agent").join(AGENT_VERSION),
             dev_dir: std::env::var_os("XA_DEV_AGENT_DIR")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
@@ -117,7 +118,7 @@ impl Distribution {
             }
         }
 
-        tracing::info!(event_name="agent.download",%name,version=VERSION,"正在下载音箱助手");
+        tracing::info!(event_name="agent.download",%name,version=AGENT_VERSION,"正在下载音箱助手");
         let manifest = self.fetch("checksums.txt", 64 * 1024).await?;
         let expected = checksum(std::str::from_utf8(&manifest)?, &name)?;
         let binary = verify(self.fetch(&name, MAX_BYTES).await?, arch, Some(expected))?;
@@ -177,8 +178,8 @@ fn verify(bytes: Vec<u8>, arch: Arch, expected: Option<&str>) -> Result<Binary> 
         bail!("音箱助手 SHA-256 校验失败")
     }
     let version = extract_embedded_agent_version(&bytes).context("缺少助手版本标识")?;
-    if version.split('+').next() != Some(VERSION) {
-        bail!("助手版本 {version} 与服务端 {VERSION} 不匹配")
+    if version.split('+').next() != Some(AGENT_VERSION) {
+        bail!("助手版本 {version} 与目标版本 {AGENT_VERSION} 不匹配")
     }
     Ok(Binary {
         bytes,
@@ -446,9 +447,9 @@ mod distribution_tests {
         assert_eq!(Arch::parse("arm"), Some(Arch::Armv7));
         assert_eq!(Arch::parse("../arm64"), None);
         assert_eq!(Arch::parse(""), None);
-        assert!(verify(fixture(VERSION), Arch::Armv7, None).is_err());
+        assert!(verify(fixture(AGENT_VERSION), Arch::Armv7, None).is_err());
         assert!(verify(fixture("999.0.0"), Arch::Aarch64, None).is_err());
-        assert!(verify(fixture(VERSION), Arch::Aarch64, Some(&"0".repeat(64))).is_err());
+        assert!(verify(fixture(AGENT_VERSION), Arch::Aarch64, Some(&"0".repeat(64))).is_err());
         let line = format!("{}  xa-agent-linux-aarch64\n", "a".repeat(64));
         assert!(checksum(&line, "xa-agent-linux-armv7").is_err());
         assert!(checksum(&line.repeat(2), "xa-agent-linux-aarch64").is_err());
@@ -466,7 +467,7 @@ mod distribution_tests {
         dist.base = format!("http://{}", listener.local_addr()?);
         let hits = Arc::new(AtomicUsize::new(0));
         let count = hits.clone();
-        let hash = xa_agent_protocol::sha256_hex(&fixture(VERSION));
+        let hash = xa_agent_protocol::sha256_hex(&fixture(AGENT_VERSION));
         let app = Router::new()
             .route(
                 "/checksums.txt",
@@ -481,13 +482,13 @@ mod distribution_tests {
                 "/xa-agent-linux-aarch64",
                 get(move || async move {
                     count.fetch_add(1, Ordering::SeqCst);
-                    fixture(VERSION)
+                    fixture(AGENT_VERSION)
                 }),
             )
             .route(
                 "/xa-agent-linux-armv7",
                 get(|| async {
-                    let mut file = fixture(VERSION);
+                    let mut file = fixture(AGENT_VERSION);
                     file[4] = 1;
                     file[18] = 40;
                     file
@@ -501,7 +502,7 @@ mod distribution_tests {
         assert!(dist.get(Arch::Armv7).await.is_err());
         assert!(!dist.root.join(Arch::Armv7.filename()).exists());
         fs::write(dist.root.join(arch.filename()), b"broken").await?;
-        assert_eq!(dist.get(arch).await?.bytes, fixture(VERSION));
+        assert_eq!(dist.get(arch).await?.bytes, fixture(AGENT_VERSION));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
         let _ = server.await;
@@ -509,7 +510,7 @@ mod distribution_tests {
         offline.dev_dir = None;
         offline.base = dist.base;
         offline.client = dist.client;
-        assert_eq!(offline.get(arch).await?.version, format!("{VERSION}+test"));
+        assert_eq!(offline.get(arch).await?.version, format!("{AGENT_VERSION}+test"));
         fs::remove_dir_all(dir).await?;
         Ok(())
     }

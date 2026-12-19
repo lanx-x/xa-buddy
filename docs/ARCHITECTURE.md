@@ -73,7 +73,7 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 ## 版本检查与更新
 
-`xa-server/src/api/updates.rs` 汇总三类版本来源。服务端与独立语音引擎共用发布索引，技能使用技能集市，助手以正在运行的服务端版本为目标，检查时不下载附件。自动检查默认开启，启动后 30 秒首次检查，随后间隔 24 小时。`data/update_settings.json` 存储开关，`data/updates_cache.json` 保存最近结果。读取时根据当前安装来源、平台、运行环境和在线音箱重新计算可用更新。
+`xa-server/src/api/updates.rs` 汇总三类版本来源。服务端与独立语音引擎共用发布索引，技能使用技能集市，助手以服务端随附的目标助手版本为目标，检查时不下载附件。`xa-agent` 使用 `packages/xa-agent/Cargo.toml` 中的独立版本号；服务端发布只升级工作区版本，不会触发助手提醒，修改助手或其协议时才通过 `scripts/xa.py release --agent <spec>`（或手动修改清单）升级助手版本。自动检查默认开启，启动后 30 秒首次检查，随后间隔 24 小时。`data/update_settings.json` 存储开关，`data/updates_cache.json` 保存最近结果。读取时根据当前安装来源、平台、运行环境和在线音箱重新计算可用更新。
 
 发布 `vX.Y.Z` 标签前将工作区版本同步为 `X.Y.Z`。`release.yml` 分别构建 Docker 镜像与独立程序。基础版、Python 版和语音引擎镜像全部发布成功且七个程序通过校验后，工作流创建带自动发布说明的草稿，上传程序与 `checksums.txt` 后公开 Release，再触发 `pages.yml`。每次 Pages 构建运行 `scripts/version_index.py`，选取正式 Release 中最高的语义化版本，将 `version.json` 与 Demo 一起发布。首次发布正式版前没有版本索引。Demo 使用浏览器内的模拟更新状态。
 
@@ -81,11 +81,11 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 ### 音箱助手分发
 
-服务端和助手共享版本号，分别提供独立的可执行文件。Web 控制台嵌入服务端。Docker 镜像与原生服务端都通过 `agent_dist.rs` 提供助手。首次安装时脚本通过 `uname -m` 选择架构。更新时服务端从 `hello` 读取架构，只有用户确认后才准备文件。
+服务端和助手使用独立版本号，分别提供独立的可执行文件；助手安装包仍随服务端 Release 发布。Web 控制台嵌入服务端。Docker 镜像与原生服务端都通过 `agent_dist.rs` 提供助手。首次安装时脚本通过 `uname -m` 选择架构。更新时服务端从 `hello` 读取架构，只有用户确认后才准备文件。
 
-1. 按服务端工作区版本和助手目标架构定位 `data/agent/<版本>/xa-agent-linux-<架构>` 和同名 `.sha256` 文件。每次读取都核对 SHA-256、ELF 架构和内嵌版本。
-2. 缓存缺失或无效时，先从 `https://github.com/lanx-x/xa-buddy/releases/download/v<版本>/checksums.txt` 读取对应文件的摘要，再下载同一 Release 的程序。每个架构单独加锁，校验通过后通过临时文件重命名写入缓存。单个程序最大 64 MiB。失败后可重试，不回退到其他架构或版本。
-3. 需要离线安装时，先从同一 Release 下载对应程序和 `checksums.txt`，核对摘要。将程序放在上述缓存目录，旁边创建 `<完整文件名>.sha256`，内容仅为该文件的 64 位十六进制 SHA-256 值。目录版本号不带 `v` 和构建标识，例如 `data/agent/0.1.8/xa-agent-linux-aarch64`。
+1. 按目标助手版本和助手架构定位 `data/agent/<助手版本>/xa-agent-linux-<架构>` 和同名 `.sha256` 文件。每次读取都核对 SHA-256、ELF 架构和内嵌版本。
+2. 缓存缺失或无效时，先从 `https://github.com/lanx-x/xa-buddy/releases/download/v<服务端版本>/checksums.txt` 读取对应文件的摘要，再下载同一 Release 的程序。每个架构单独加锁，校验通过后通过临时文件重命名写入缓存。单个程序最大 64 MiB。失败后可重试，不回退到其他架构或版本。
+3. 需要离线安装时，先从当前服务端 Release 下载对应程序和 `checksums.txt`，核对摘要。将程序放在上述缓存目录，旁边创建 `<完整文件名>.sha256`，内容仅为该文件的 64 位十六进制 SHA-256 值。目录版本号使用不带 `v` 和构建标识的助手版本，例如 `data/agent/0.1.16/xa-agent-linux-aarch64`。
 4. `make dev-agent` 将开发文件写入 `target/docker-dev/agents/`。开发环境通过 `XA_DEV_AGENT_DIR` 显式指定本地目录，优先读取其中同名文件，检查架构和版本，跳过远端摘要并与正式缓存隔离。生产环境请留空。
 
 服务端随 `self_update` 下发本地下载地址、完整构建版本和 SHA-256。助手先在目标目录准备新文件，再替换程序，保留原文件用于启动早期退出时恢复。服务端通过同一音箱的新连接确认结果，超时后提示检查网络或重新部署。小米云端连接不参与助手更新。

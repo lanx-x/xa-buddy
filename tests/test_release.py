@@ -20,7 +20,7 @@ class ReleaseTests(unittest.TestCase):
     def test_linux_agent_requires_matching_machine_and_version(self):
         path = self.root / "xa-agent-linux-aarch64"
         header = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00"
-        marker = f"XA_AGENT_VER={release.VERSION}+test\0".encode()
+        marker = f"XA_AGENT_VER={release.AGENT_VERSION}+test\0".encode()
         path.write_bytes(header + marker)
         self.assertEqual(release.verify(path), hashlib.sha256(header + marker).hexdigest())
         for invalid in (header, header + b"XA_AGENT_VER=wrong\0",
@@ -68,17 +68,17 @@ class ReleaseTests(unittest.TestCase):
 
     def test_agent_payload_requires_matching_arch_and_version(self):
         header = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00"
-        marker = f"XA_AGENT_VER={release.VERSION}+ci\0".encode()
+        marker = f"XA_AGENT_VER={release.AGENT_VERSION}+ci\0".encode()
         self.assertEqual(
-            release.verify_agent_payload(header + marker, "x86_64", release.VERSION),
-            f"{release.VERSION}+ci",
+            release.verify_agent_payload(header + marker, "x86_64", release.AGENT_VERSION),
+            f"{release.AGENT_VERSION}+ci",
         )
         with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                release.verify_agent_payload(header + marker, "aarch64", release.VERSION)
+                release.verify_agent_payload(header + marker, "aarch64", release.AGENT_VERSION)
             with self.assertRaises(SystemExit):
                 release.verify_agent_payload(
-                    header + b"XA_AGENT_VER=wrong\0", "x86_64", release.VERSION)
+                    header + b"XA_AGENT_VER=wrong\0", "x86_64", release.AGENT_VERSION)
 
     def test_demo_bundle_cannot_be_published(self):
         web = self.root / "packages/xa-web/dist"

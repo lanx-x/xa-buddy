@@ -87,6 +87,7 @@ Commands:
     Arguments:
       version                目标版本（x.y.z）或 patch|minor|major（默认 patch）
     Options:
+      --agent <spec>         同时升级 xa-agent 版本（x.y.z 或 patch|minor|major）
       --remote <name>        Git 远端（默认 origin）
       --no-push              仅本地修改版本、提交并打标签，不推送
       --dry-run              仅显示将要执行的变更，不修改文件
@@ -1496,6 +1497,8 @@ RELEASE_FILES = (
     "packages/xa-web/package.json",
     "packages/xa-web/package-lock.json",
 )
+AGENT_CARGO_FILE = "packages/xa-agent/Cargo.toml"
+AGENT_CARGO_PATH = ROOT_DIR / AGENT_CARGO_FILE
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
@@ -1546,10 +1549,20 @@ def workspace_package_names() -> list[str]:
         if manifest.is_dir():
             manifest = manifest / "Cargo.toml"
         info = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        name = info.get("package", {}).get("name")
-        if name:
+        package = info.get("package", {})
+        name = package.get("name")
+        version = package.get("version")
+        if name and isinstance(version, dict) and version.get("workspace") is True:
             names.append(name)
     return names
+
+
+def read_agent_version() -> str:
+    info = tomllib.loads(AGENT_CARGO_PATH.read_text(encoding="utf-8"))
+    version = info.get("package", {}).get("version")
+    if not isinstance(version, str):
+        fail(f"Error: [package] version not found as a string in {AGENT_CARGO_FILE}.")
+    return version
 
 
 def bump_cargo_toml(new_version: str) -> None:
@@ -1573,23 +1586,56 @@ def bump_cargo_toml(new_version: str) -> None:
     path.write_text("".join(lines), encoding="utf-8")
 
 
+def bump_cargo_lock_package(text: str, name: str, new_version: str) -> tuple[str, bool]:
+    pattern = re.compile(
+        r'(\[\[package\]\]\nname = "'
+        + re.escape(name)
+        + r'"\nversion = ")[^"]+(")'
+    )
+    return pattern.subn(
+        lambda match: match.group(1) + new_version + match.group(2),
+        text,
+    )
+
+
 def bump_cargo_lock(new_version: str) -> None:
     path = ROOT_DIR / "Cargo.lock"
     text = path.read_text(encoding="utf-8")
     updated = False
     for name in workspace_package_names():
-        pattern = re.compile(
-            r'(\[\[package\]\]\nname = "'
-            + re.escape(name)
-            + r'"\nversion = ")[^"]+(")'
-        )
-        text, count = pattern.subn(
-            lambda match: match.group(1) + new_version + match.group(2),
-            text,
-        )
+        text, count = bump_cargo_lock_package(text, name, new_version)
         updated = updated or count > 0
     if not updated:
         fail("Error: failed to update workspace packages in Cargo.lock.")
+    path.write_text(text, encoding="utf-8")
+
+
+def bump_agent_cargo_toml(new_version: str) -> None:
+    lines = AGENT_CARGO_PATH.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_section = False
+    updated = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_section = stripped == "[package]"
+            continue
+        if in_section and re.match(r'^version\s*=\s*"', line):
+            lines[index] = re.sub(
+                r'("[^"]*")', f'"{new_version}"', line, count=1
+            )
+            updated = True
+            break
+    if not updated:
+        fail(f"Error: failed to update version in {AGENT_CARGO_FILE}.")
+    AGENT_CARGO_PATH.write_text("".join(lines), encoding="utf-8")
+
+
+def bump_agent_cargo_lock(new_version: str) -> None:
+    path = ROOT_DIR / "Cargo.lock"
+    text = path.read_text(encoding="utf-8")
+    text, count = bump_cargo_lock_package(text, "xa-agent", new_version)
+    if count != 1:
+        fail("Error: failed to update xa-agent version in Cargo.lock.")
     path.write_text(text, encoding="utf-8")
 
 
@@ -1633,6 +1679,7 @@ def bump_package_lock(new_version: str) -> None:
 def cmd_release(args: list[str]) -> int:
     args = list(args)
     spec: str | None = None
+    agent_spec: str | None = None
     remote = "origin"
     push = True
     dry_run = False
@@ -1646,6 +1693,8 @@ def cmd_release(args: list[str]) -> int:
         option = args.pop(0)
         if option == "--remote":
             remote = take_value(option)
+        elif option == "--agent":
+            agent_spec = take_value(option)
         elif option == "--no-push":
             push = False
         elif option == "--dry-run":
@@ -1671,6 +1720,12 @@ def cmd_release(args: list[str]) -> int:
 
     current = read_current_version()
     new_version = next_release_version(current, spec)
+    agent_current = read_agent_version()
+    new_agent_version = (
+        next_release_version(agent_current, agent_spec)
+        if agent_spec is not None
+        else agent_current
+    )
     tag = f"v{new_version}"
 
     if capture(cmd("git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}")).returncode == 0:
@@ -1680,11 +1735,20 @@ def cmd_release(args: list[str]) -> int:
     if push and not branch:
         fail("Error: cannot push from a detached HEAD; check out a branch first.")
 
+    release_files = list(RELEASE_FILES)
+    if agent_spec is not None:
+        release_files.append(AGENT_CARGO_FILE)
+
     if dry_run:
         print(f"==> Dry run: {current} -> {new_version} (tag {tag})")
         for rel in RELEASE_FILES:
             print(f"  update {rel}")
-        print(f"  git add {' '.join(RELEASE_FILES)}")
+        if agent_spec is not None:
+            print(f"==> xa-agent: {agent_current} -> {new_agent_version}")
+            print(f"  update {AGENT_CARGO_FILE}")
+        else:
+            print(f"==> xa-agent remains {agent_current} (use --agent to bump)")
+        print(f"  git add {' '.join(release_files)}")
         print(f"  git commit -m \"chore: release {tag}\"")
         print(f"  git tag {tag}")
         if push:
@@ -1699,8 +1763,12 @@ def cmd_release(args: list[str]) -> int:
     bump_cargo_lock(new_version)
     bump_package_json(new_version)
     bump_package_lock(new_version)
+    if agent_spec is not None:
+        print(f"==> Bumping xa-agent version {agent_current} -> {new_agent_version}...")
+        bump_agent_cargo_toml(new_agent_version)
+        bump_agent_cargo_lock(new_agent_version)
 
-    run(cmd("git", "add", "--", *RELEASE_FILES))
+    run(cmd("git", "add", "--", *release_files))
     run(cmd("git", "commit", "-m", f"chore: release {tag}"))
     run(cmd("git", "tag", tag))
 

@@ -303,7 +303,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 | `POST /api/v1/skills/update-all` | 顺序更新检查通过的技能，跳过阻塞项，记录每项结果，单项失败时继续 |
 | `POST /api/v1/devices/{id}/update-agent` | 可提交 `{"server_url":"http://example.local:37890"}` 指定音箱可访问的服务端地址。架构和目标版本由服务端确定 |
 
-`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。`native_asset` 在支持的原生平台上给出服务端附件名，Docker 部署返回 `null`。Docker 服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的集市技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 列出架构受支持、版本低于服务端且正在使用助手连接的在线音箱，含 `id`、`current`、`version` 和 `arch`。此处 `version` 为服务端的发布版本。检查不请求助手附件，确认更新后才获取对应程序并读取完整构建版本与 SHA-256。
+`latest` 为空或包含 `version`、`published_at`、`release_url`、`summary` 字符串数组。`native_asset` 在支持的原生平台上给出服务端附件名，Docker 部署返回 `null`。Docker 服务端和可选的独立语音引擎共用镜像版本，通过 Compose 更新。`skills` 列出有新版的集市技能，`blocked_reason` 说明平台、校验值、最低服务端版本或运行环境限制。`agents` 列出架构受支持、版本低于当前服务端随附目标助手版本且正在使用助手连接的在线音箱，含 `id`、`current`、`version` 和 `arch`。`xa-agent` 使用独立于服务端的版本号，此处 `version` 为目标助手版本，不随服务端发布自动升级。检查不请求助手附件，确认更新后才获取对应程序并读取完整构建版本与 SHA-256。
 
 更新任务受理后返回 `202`，目标不可用或正在执行时返回 `409`。`jobs` 记录本次服务端运行期间各目标的最近一次任务，字段为 `kind`（`skill` 或 `agent`）、`id`、`version`、`status`（`pending`、`completed`、`failed`）、`message`。实时事件 `update_available` 和 `update_checked` 通知客户端重新读取概览。`update_progress`、`update_completed`、`update_failed` 携带任务标识、版本和消息。助手 ACK 只表示已安排重启，服务端继续等待同一音箱的 `hello`，90 秒内收到匹配的完整版本和架构才确认成功。
 

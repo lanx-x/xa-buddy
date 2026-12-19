@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target" / "release-assets"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+AGENT_VERSION = tomllib.loads((ROOT / "packages/xa-agent/Cargo.toml").read_text())["package"]["version"]
 LINUX = {"aarch64": "aarch64-unknown-linux-musl", "x86_64": "x86_64-unknown-linux-musl"}
 TARGETS = {
     "server-linux": LINUX,
@@ -46,7 +47,7 @@ def verify(path):
         if not data.startswith(b"\xcf\xfa\xed\xfe" + cpu.to_bytes(4, "little")):
             raise ValueError(f"Wrong macOS binary: {path}")
     if path.name.startswith("xa-agent-"):
-        marker = re.escape(f"XA_AGENT_VER={VERSION}+".encode())
+        marker = re.escape(f"XA_AGENT_VER={AGENT_VERSION}+".encode())
         if not re.search(marker + rb"[a-zA-Z0-9.-]+\x00", data):
             raise ValueError(f"Missing agent version marker: {path}")
     return hashlib.sha256(data).hexdigest()
@@ -154,7 +155,7 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
     try:
             temp = Path(work)
             data_dir = temp / "agent-data"
-            agent_cache = data_dir / "agent" / VERSION
+            agent_cache = data_dir / "agent" / AGENT_VERSION
             agent_cache.mkdir(parents=True)
             for agent_arch in AGENT_MACHINES:
                 asset_name = f"xa-agent-linux-{agent_arch}"
@@ -207,7 +208,7 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
                     data = fetch_bytes(
                         f"http://127.0.0.1:37890/api/v1/agent/binary?arch={agent_arch}"
                     )
-                    embedded = verify_agent_payload(data, agent_arch, VERSION)
+                    embedded = verify_agent_payload(data, agent_arch, AGENT_VERSION)
                     print(f"verified xa-agent {agent_arch}: {embedded}")
                     path = temp / f"xa-agent-{agent_arch}"
                     path.write_bytes(data)
@@ -255,7 +256,7 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
                                         device for device in devices
                                         if device.get("device_id") == device_id
                                         and device.get("agent_connected") is True
-                                        and str(device.get("agent_version") or "").startswith(VERSION + "+")
+                                        and str(device.get("agent_version") or "").startswith(AGENT_VERSION + "+")
                                     ),
                                     None,
                                 )
