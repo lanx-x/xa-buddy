@@ -1,5 +1,6 @@
 """Build, verify and publish assets and images for one xa-buddy release."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -336,6 +337,47 @@ def promote_images(args):
                 )
 
 
+def update_pages_index(repository, tag):
+    releases = run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repository}/releases?per_page=100"],
+        capture=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="xa-updates-") as work:
+        index_path = Path(work) / "version.json"
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "version_index.py"), str(index_path)],
+            input=releases.stdout,
+            text=True,
+            check=True,
+        )
+        if not index_path.is_file():
+            fail("No stable release found while building version.json")
+        content = index_path.read_text(encoding="utf-8")
+    current = run(
+        ["gh", "api", f"repos/{repository}/contents/version.json?ref=gh-pages"],
+        check=False,
+        capture=True,
+    )
+    if current.returncode != 0:
+        fail(f"无法读取 gh-pages 分支的 version.json: {current.stdout.strip()}")
+    try:
+        sha = json.loads(current.stdout)["sha"]
+    except (KeyError, TypeError, json.JSONDecodeError):
+        fail(f"gh-pages 分支的 version.json 响应无效: {current.stdout.strip()}")
+    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    run(
+        [
+            "gh", "api", "-X", "PUT",
+            f"repos/{repository}/contents/version.json",
+            "-f", f"message=chore(updates): publish {tag}",
+            "-f", f"content={encoded}",
+            "-f", f"sha={sha}",
+            "-f", "branch=gh-pages",
+        ],
+        capture=True,
+    )
+
+
 def publish_release(args):
     tag = args.tag
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
@@ -364,7 +406,7 @@ def publish_release(args):
     )
     if draft.stdout.strip() == "true":
         run(["gh", "release", "edit", tag, "--draft=false"])
-    run(["gh", "workflow", "run", "pages.yml", "--ref", "main"])
+    update_pages_index(repository_slug(args.repository), tag)
 
 
 def main():

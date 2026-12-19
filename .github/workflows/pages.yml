@@ -7,7 +7,6 @@ on:
       - "packages/xa-web/**"
       - "docs/SKILL_DEV_GUIDE.md"
       - ".github/workflows/pages.yml"
-      - "scripts/version_index.py"
   # Refresh published skill versions and panels even when the core has not changed.
   schedule:
     - cron: "23 3 * * *"
@@ -15,24 +14,18 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "pages"
+  group: pages-demo
   cancel-in-progress: true
 
 jobs:
   build:
+    if: ${{ !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: release v')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -63,29 +56,59 @@ jobs:
           VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
         run: npm --prefix packages/xa-web run test:demo
 
-      - name: Generate update index from published releases
+      - name: Upload Demo bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-dist
+          path: packages/xa-web/dist
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: pages-site
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Demo bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: demo-dist
+          path: dist
+
+      - name: Update gh-pages branch
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            python3 scripts/version_index.py packages/xa-web/dist/version.json
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: packages/xa-web/dist
-
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git clone --depth=1 --branch gh-pages \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" site
+          if [ ! -f site/version.json ]; then
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              | python3 scripts/version_index.py site/version.json
+          fi
+          find site -mindepth 1 -maxdepth 1 ! -name .git ! -name version.json -exec rm -rf {} +
+          cp -a dist/. site/
+          touch site/.nojekyll
+          cd site
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Page content unchanged"
+            exit 0
+          fi
+          git commit -m "chore(pages): deploy demo ${GITHUB_SHA::7}"
+          git push origin gh-pages
