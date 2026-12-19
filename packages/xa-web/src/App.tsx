@@ -337,6 +337,9 @@ export default function App() {
   const [remoteSources, setRemoteSources] = useState<RemoteSourceCatalog[]>([])
   const [registryHostPlatform, setRegistryHostPlatform] = useState<string>('')
   const [loadingCatalog, setLoadingCatalog] = useState(false)
+  const catalogRequestRef = useRef(0)
+  const remoteSourcesRef = useRef<RemoteSourceCatalog[]>([])
+  remoteSourcesRef.current = remoteSources
   const [installingUrl, setInstallingUrl] = useState<string | null>(null)
   const [deletingSkill, setDeletingSkill] = useState<SkillSummary | null>(null)
   const [deletingSkillBusy, setDeletingSkillBusy] = useState(false)
@@ -465,29 +468,45 @@ export default function App() {
 
   const updates = useUpdates(showToast)
   const { reload: reloadUpdates } = updates
-  const loadRemoteCatalog = useCallback(async (refresh = false) => {
-    setLoadingCatalog(true)
+  const loadRemoteCatalog = useCallback(async (refresh = false, silent = false): Promise<boolean> => {
+    const request = ++catalogRequestRef.current
+    if (!silent) setLoadingCatalog(true)
+    let ok = false
     try {
       const res = await fetch('/api/v1/skill-sources/catalog' + (refresh ? '?refresh=true' : ''))
       if (res.ok) {
         const data = await res.json()
-        setRemoteSources(data.sources ?? [])
-        if (typeof data.host_platform === 'string') {
-          setRegistryHostPlatform(data.host_platform)
+        if (request === catalogRequestRef.current) {
+          setRemoteSources(data.sources ?? [])
+          if (typeof data.host_platform === 'string') {
+            setRegistryHostPlatform(data.host_platform)
+          }
         }
-      } else {
+        ok = true
+      } else if (!silent) {
         showToast('error', (await res.json()).error || '无法读取技能集市')
       }
     } catch {
-      showToast('error', '无法读取技能集市')
+      if (!silent) showToast('error', '无法读取技能集市')
     } finally {
-      setLoadingCatalog(false)
-      reloadUpdates()
+      if (!silent) setLoadingCatalog(false)
+      if (request === catalogRequestRef.current) reloadUpdates()
     }
+    return ok
   }, [reloadUpdates, showToast])
 
   useEffect(() => {
-    if (tab === 'skills' && skillView === 'registry') loadRemoteCatalog(true)
+    if (tab !== 'skills' || skillView !== 'registry') return
+    let cancelled = false
+    const openCatalog = async () => {
+      // Show the saved catalog first, then silently refresh and replace it.
+      const cachedOk = await loadRemoteCatalog(false, remoteSourcesRef.current.length > 0)
+      if (!cancelled && cachedOk) await loadRemoteCatalog(true, true)
+    }
+    void openCatalog()
+    return () => {
+      cancelled = true
+    }
   }, [tab, skillView, loadRemoteCatalog])
 
   const loadXiaomiCloud = useCallback(async () => {
