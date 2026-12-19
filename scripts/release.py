@@ -150,7 +150,7 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
     if not agent_assets:
         fail("--agent-assets is required for server image smoke tests")
     assets_dir = Path(agent_assets)
-    with tempfile.TemporaryDirectory(prefix="xa-release-smoke-") as work:
+    with tempfile.TemporaryDirectory(prefix="xa-release-smoke-", ignore_cleanup_errors=True) as work:
         temp = Path(work)
         data_dir = temp / "agent-data"
         agent_cache = data_dir / "agent" / VERSION
