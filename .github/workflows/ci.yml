@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -28,6 +31,10 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('packages/xa-web/package-lock.json') }}
+      - name: Build static Demo bundle
+        env:
+          VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
+        run: npm --prefix packages/xa-web run build:demo
       - name: Install Playwright Chromium
         run: cd packages/xa-web && npx playwright install --with-deps chromium
       - name: Demo smoke test

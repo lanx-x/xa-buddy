@@ -79,7 +79,7 @@ make dev-native-stop
 npm --prefix packages/xa-web run build        # Normal production build (embedded in xa-server)
 npm --prefix packages/xa-web run build:demo   # Static serverless Demo build (GitHub Pages)
 npm --prefix packages/xa-web run preview      # Local preview of packages/xa-web/dist
-npm --prefix packages/xa-web run test:demo    # Build Demo and run headless-browser smoke tests (needs Playwright Chromium)
+npm --prefix packages/xa-web run test:demo    # Run headless-browser smoke tests against built Demo (needs Playwright Chromium)
 
 # Rust tests & builds
 cargo test --workspace --locked

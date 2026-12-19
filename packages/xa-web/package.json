@@ -8,8 +8,7 @@
     "build": "tsc -b && vite build",
     "build:demo": "VITE_DEMO_MODE=true tsc -b && VITE_DEMO_MODE=true vite build",
     "preview": "vite preview",
-    "test:demo": "npm run build:demo && npm run test:demo:smoke",
-    "test:demo:smoke": "playwright test"
+    "test:demo": "playwright test"
   },
   "dependencies": {
     "react": "^19.0.0",

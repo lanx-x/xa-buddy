@@ -61,7 +61,7 @@ jobs:
       - name: Smoke test Demo bundle
         env:
           VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
-        run: npm --prefix packages/xa-web run test:demo:smoke
+        run: npm --prefix packages/xa-web run test:demo
 
       - name: Generate update index from published releases
         env:

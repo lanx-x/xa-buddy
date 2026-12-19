@@ -14,15 +14,21 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish-docker:
     needs: binaries
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.binaries.result == 'success') }}
-    name: Publish Docker image (${{ matrix.name }})
+    if: ${{ !cancelled() && needs.binaries.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.smoke_candidate)) }}
+    name: Publish candidate Docker image (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +52,7 @@ jobs:
         if: matrix.name == 'xa-buddy'
         run: python3 scripts/presets.py --check
       - name: Download standalone Linux server binaries
-        if: matrix.name == 'xa-buddy' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.smoke_candidate))
+        if: matrix.name == 'xa-buddy'
         uses: actions/download-artifact@v4
         with:
           name: xa-binary-server-linux
@@ -62,14 +68,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}
-          flavor: &release-flavor |
-            latest=false
-          tags: &release-tags |
-            type=semver,pattern={{version}},enable=${{ matrix.name == 'xa-buddy-voice' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ matrix.name == 'xa-buddy-voice' }}
-            type=ref,event=branch
-            type=raw,value=latest,enable=${{ matrix.name == 'xa-buddy-voice' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
-            type=raw,value=candidate-${{ github.run_id }}-${{ github.run_attempt }},enable=${{ matrix.name == 'xa-buddy' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.smoke_candidate)) }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=candidate-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -88,8 +89,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}-python
-          flavor: *release-flavor
-          tags: *release-tags
+          flavor: latest=false
+          tags: |
+            type=raw,value=candidate-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Publish server with Python
         if: matrix.name == 'xa-buddy'
         uses: docker/build-push-action@v6
@@ -103,12 +105,13 @@ jobs:
           labels: ${{ steps.python-meta.outputs.labels }}
 
   verify-published-images:
-    needs: [publish-docker, binaries, publish-version]
-    if: ${{ always() && ((github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') && needs.publish-version.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.smoke_candidate && needs.publish-docker.result == 'success' && needs.binaries.result == 'success')) }}
+    needs: [publish-docker, binaries]
+    if: ${{ always() && needs.publish-docker.result == 'success' && needs.binaries.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.smoke_candidate)) }}
     name: Verify published ${{ matrix.runtime }} image (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     permissions:
+      contents: read
       packages: read
     strategy:
       fail-fast: false
@@ -126,6 +129,12 @@ jobs:
           - runtime: python
             arch: arm64
             runner: ubuntu-24.04-arm
+          - runtime: voice
+            arch: amd64
+            runner: ubuntu-24.04
+          - runtime: voice
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Enable ARMv7 execution for the agent smoke test
         if: matrix.arch == 'amd64' && matrix.runtime == 'basic'
@@ -139,179 +148,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/checkout@v4
-      - name: Download local agent assets for manual candidate smoke
-        if: github.event_name == 'workflow_dispatch' && inputs.smoke_candidate
+      - name: Download standalone agent binaries for smoke test
+        if: matrix.runtime != 'voice'
         uses: actions/download-artifact@v4
         with:
           name: xa-binary-agent-linux
           path: ${{ runner.temp }}/xa-agent-assets
-      - name: Pull and smoke-test the published image
+      - name: Verify published image
         env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
           RUNTIME: ${{ matrix.runtime }}
-          REPOSITORY: ${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
           CANDIDATE_TAG: candidate-${{ github.run_id }}-${{ github.run_attempt }}
-          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          AGENT_ASSETS_DIR: ${{ runner.temp }}/xa-agent-assets
+          REPOSITORY: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
-          else
-            version="${REF_NAME#v}"
-          fi
-          image="ghcr.io/${REPOSITORY,,}"
-          if [[ "$RUNTIME" == "python" ]]; then
-            image+="-python"
-          fi
-          image="$image:$CANDIDATE_TAG"
-
-          docker pull "$image"
-          actual_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
-          test "$actual_platform" = "linux/$EXPECTED_ARCH"
-          docker run --rm --entrypoint /bin/sh "$image" -ec 'test -x /app/xa-server'
-
-          data_mount=()
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            agent_cache="$RUNNER_TEMP/agent-data/agent/$version"
-            mkdir -p "$agent_cache"
-            for agent_arch in x86_64 aarch64 armv7; do
-              asset_name="xa-agent-linux-$agent_arch"
-              source="$RUNNER_TEMP/xa-agent-assets/$asset_name"
-              cp "$source" "$agent_cache/$asset_name"
-              sha256sum "$source" | cut -d' ' -f1 > "$agent_cache/$asset_name.sha256"
-            done
-            data_mount=(-v "$RUNNER_TEMP/agent-data:/app/data")
-          fi
-
-          name="xa-server-smoke-${CANDIDATE_TAG}-${RUNTIME}-${EXPECTED_ARCH}"
-          docker run -d --name "$name" -p 127.0.0.1:37890:37890 "${data_mount[@]}" "$image"
-          trap 'docker logs "$name" || true; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-
-          health_ok=0
-          for attempt in $(seq 1 30); do
-            if body=$(curl -fsS http://127.0.0.1:37890/api/v1/health 2>/dev/null) \
-              && echo "$body" | jq -e '.status == "ok"' >/dev/null; then
-              echo "$body"
-              health_ok=1
-              break
-            fi
-            if [[ "$(docker inspect --format '{{.State.Running}}' "$name")" != "true" ]]; then
-              echo "Container exited before the health check passed" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          if [[ "$health_ok" != "1" ]]; then
-            echo "Timed out waiting for /api/v1/health" >&2
-            exit 1
-          fi
-
-          # Request every supported speaker target; xa-server verifies each
-          # release checksum, ELF architecture, and embedded version before it
-          # returns the binary.
-          for agent_arch in x86_64 aarch64 armv7; do
-            agent_file="$RUNNER_TEMP/xa-agent-$agent_arch"
-            curl -fsS "http://127.0.0.1:37890/api/v1/agent/binary?arch=$agent_arch" -o "$agent_file"
-            python3 - "$agent_file" "$agent_arch" "$version" <<'PY'
-          import pathlib
-          import re
-          import sys
-
-          path, arch, version = sys.argv[1:]
-          data = pathlib.Path(path).read_bytes()
-          machines = {"x86_64": (2, 62), "aarch64": (2, 183), "armv7": (1, 40)}
-          elf_class, machine = machines[arch]
-          if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != elf_class or data[5] != 1:
-              raise SystemExit(f"invalid ELF header for {arch}")
-          if int.from_bytes(data[18:20], "little") != machine:
-              raise SystemExit(f"wrong ELF machine for {arch}")
-          match = re.search(rb"XA_AGENT_VER=([^\x00]+)\x00", data)
-          if not match or not match.group(1).decode().startswith(version + "+"):
-              raise SystemExit(f"xa-agent version does not match {version}")
-          print(f"verified xa-agent {arch}: {match.group(1).decode()}")
-          PY
-          done
-
-          # Execute each target agent and wait until it registers through the
-          # reverse WebSocket with the server under test. ARMv7 runs under QEMU.
-          case "$EXPECTED_ARCH" in
-            amd64)
-              agent_arches=(x86_64)
-              if [[ "$RUNTIME" == "basic" ]]; then
-                agent_arches+=(armv7)
-              fi
-              ;;
-            arm64) agent_arches=(aarch64) ;;
-          esac
-          agent_pid=""
-          cleanup() {
-            if [[ -n "$agent_pid" ]]; then
-              kill -TERM "$agent_pid" 2>/dev/null || true
-              wait "$agent_pid" 2>/dev/null || true
-            fi
-            docker logs "$name" || true
-            docker rm -f "$name" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-
-          for native_agent_arch in "${agent_arches[@]}"; do
-            agent_file="$RUNNER_TEMP/xa-agent-$native_agent_arch"
-            chmod 755 "$agent_file"
-            device_id="release-smoke-${RUN_ID}-${RUNTIME}-${EXPECTED_ARCH}-${native_agent_arch}"
-            agent_config="$RUNNER_TEMP/xa-agent-${native_agent_arch}-smoke.toml"
-            agent_log="$RUNNER_TEMP/xa-agent-${native_agent_arch}-smoke.log"
-            cat > "$agent_config" <<EOF
-          device_id = "$device_id"
-
-          [watcher]
-          enable_aivs_hook = false
-          instruction_log_path = "$RUNNER_TEMP/xa-agent-${native_agent_arch}-smoke-instructions.log"
-
-          [server]
-          url = "ws://127.0.0.1:37890/api/v1/agent/ws"
-          allow_insecure_ws = true
-          EOF
-            "$agent_file" --config "$agent_config" > "$agent_log" 2>&1 &
-            agent_pid=$!
-            connected=0
-            agent_timeout=30
-            if [[ "$native_agent_arch" == "armv7" ]]; then
-              agent_timeout=60
-            fi
-            for attempt in $(seq 1 "$agent_timeout"); do
-              if body=$(curl -fsS http://127.0.0.1:37890/api/v1/devices 2>/dev/null) \
-                && echo "$body" | jq -e --arg id "$device_id" --arg version "$version" \
-                  'any(.[]; .device_id == $id and .agent_connected == true and ((.agent_version // "") | startswith($version + "+")))' >/dev/null; then
-                echo "$body" | jq -c --arg id "$device_id" 'map(select(.device_id == $id))[0]'
-                connected=1
-                break
-              fi
-              if ! kill -0 "$agent_pid" 2>/dev/null; then
-                cat "$agent_log" >&2
-                echo "xa-agent ($native_agent_arch) exited before connecting to xa-server" >&2
-                exit 1
-              fi
-              sleep 1
-            done
-            if [[ "$connected" != "1" ]]; then
-              cat "$agent_log" >&2
-              echo "xa-agent ($native_agent_arch) did not register with xa-server" >&2
-              exit 1
-            fi
-            kill -TERM "$agent_pid" 2>/dev/null || true
-            wait "$agent_pid" 2>/dev/null || true
-            agent_pid=""
-          done
+          python3 scripts/release.py verify-image \
+            --runtime "$RUNTIME" \
+            --arch "$EXPECTED_ARCH" \
+            --candidate-tag "$CANDIDATE_TAG" \
+            --agent-assets "$AGENT_ASSETS_DIR" \
+            --repository "$REPOSITORY"
 
   promote-verified-tags:
     needs: verify-published-images
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
+      contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -319,30 +186,45 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish verified version tags
+      - name: Promote verified candidate tags
         env:
-          REF_NAME: ${{ github.ref_name }}
-          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
           CANDIDATE_TAG: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          version="${REF_NAME#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Unsupported release tag: $REF_NAME" >&2
-            exit 1
-          fi
-          repository="ghcr.io/${REPOSITORY,,}"
-          for image in "$repository" "$repository-python"; do
-            docker buildx imagetools create -t "$image:$version" "$image:$CANDIDATE_TAG"
-            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              minor="${version%.*}"
-              docker buildx imagetools create -t "$image:$minor" "$image:$CANDIDATE_TAG"
-              docker buildx imagetools create -t "$image:latest" "$image:$CANDIDATE_TAG"
-            fi
-          done
+          python3 scripts/release.py promote-images \
+            --tag "$TAG" \
+            --candidate-tag "$CANDIDATE_TAG" \
+            --repository "$REPOSITORY"
+
+  publish-version:
+    needs: [binaries, promote-verified-tags]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'xa-binary-*'
+          path: target/release-assets
+          merge-multiple: true
+      - name: Verify all binaries and generate checksums
+        run: python3 scripts/release.py checksums --tag "$GITHUB_REF_NAME"
+      - name: Publish stable release and refresh the update index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 scripts/release.py publish-release --tag "$TAG"
 
   binaries:
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.smoke_candidate)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
@@ -350,7 +232,6 @@ jobs:
             runner: ubuntu-latest
           - group: server-linux
             runner: ubuntu-latest
-    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -381,46 +262,13 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
-            tag="v$version"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            python3 scripts/release.py "${{ matrix.group }}" --tag "$GITHUB_REF_NAME"
           else
-            tag="$GITHUB_REF_NAME"
+            python3 scripts/release.py "${{ matrix.group }}"
           fi
-          python3 scripts/release.py "${{ matrix.group }}" --tag "$tag"
       - uses: actions/upload-artifact@v4
         with:
           name: xa-binary-${{ matrix.group }}
           path: target/release-assets/xa-*
           if-no-files-found: error
-
-  publish-version:
-    needs: [binaries]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: 'xa-binary-*'
-          path: target/release-assets
-          merge-multiple: true
-      - name: Verify all binaries and generate checksums
-        run: python3 scripts/release.py checksums --tag "$GITHUB_REF_NAME"
-      - name: Publish stable release and refresh the update index
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
-          fi
-          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft -q .isDraft)
-          if [[ "$draft" == true ]]; then
-            gh release upload "$GITHUB_REF_NAME" target/release-assets/xa-* target/release-assets/checksums.txt --clobber
-            gh release edit "$GITHUB_REF_NAME" --draft=false
-          fi
-          gh workflow run pages.yml --ref main
