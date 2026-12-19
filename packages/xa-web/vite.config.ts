@@ -13,9 +13,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 function skillGuideMarkdownPlugin(): Plugin {
   const mdPath = path.resolve(__dirname, '../../docs/SKILL_DEV_GUIDE.md')
   const buildHtml = () => renderSkillGuideHtml(fs.readFileSync(mdPath, 'utf8'))
+  let outDir = path.resolve(__dirname, 'dist')
 
   return {
     name: 'xa-skill-guide-md',
+    configResolved(config) {
+      outDir = path.resolve(config.build.outDir)
+    },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const url = (req.url || '').split('?')[0]
@@ -29,21 +33,25 @@ function skillGuideMarkdownPlugin(): Plugin {
     },
     closeBundle() {
       if (!fs.existsSync(mdPath)) return
-      const outDir = path.resolve(__dirname, 'dist', 'skill-dev-guide')
-      fs.mkdirSync(outDir, { recursive: true })
-      fs.writeFileSync(path.join(outDir, 'index.html'), buildHtml(), 'utf8')
+      const guideDir = path.join(outDir, 'skill-dev-guide')
+      fs.mkdirSync(guideDir, { recursive: true })
+      fs.writeFileSync(path.join(guideDir, 'index.html'), buildHtml(), 'utf8')
     },
   }
 }
 
 function demoFallbackPlugin(): Plugin {
+  let outDir = path.resolve(__dirname, 'dist')
+
   return {
     name: 'xa-demo-fallback',
+    configResolved(config) {
+      outDir = path.resolve(config.build.outDir)
+    },
     closeBundle() {
-      const distDir = path.resolve(__dirname, 'dist')
-      const indexHtml = path.join(distDir, 'index.html')
+      const indexHtml = path.join(outDir, 'index.html')
       if (fs.existsSync(indexHtml)) {
-        fs.copyFileSync(indexHtml, path.join(distDir, '404.html'))
+        fs.copyFileSync(indexHtml, path.join(outDir, '404.html'))
       }
     },
   }
@@ -66,6 +74,10 @@ export default defineConfig(async () => {
 
   return {
     base,
+    build: {
+      outDir: process.env.VITE_BUILD_OUT_DIR || 'dist',
+      emptyOutDir: true,
+    },
     define: registry && panels ? {
       __DEMO_REGISTRY__: JSON.stringify(registry),
       __DEMO_INSTALLED__: JSON.stringify(panels.installed),

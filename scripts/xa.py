@@ -20,6 +20,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 WEB_DIR = ROOT_DIR / "packages/xa-web"
 VOICE_DIR = ROOT_DIR / "packages/xa-voice"
 DEV_APP = ROOT_DIR / "target/docker-dev"
+DEMO_WEB_DIR = ROOT_DIR / "target/demo-web"
 
 
 def env_or_default(name: str, default: str) -> str:
@@ -94,7 +95,7 @@ Commands:
       运行单元测试与前端构建校验（默认 all）
 
   demo [--port 4173] [--host 127.0.0.1]
-      构建并本地预览静态 Demo（退出预览后自动恢复生产构建）
+      构建并本地预览静态 Demo（输出到 target/demo-web，不影响生产构建）
 
   clean
       清理 target/ 与 packages/xa-web/dist
@@ -450,11 +451,13 @@ def do_build_web() -> None:
 
 
 def do_build_demo() -> None:
-    print("==> Building static Demo (packages/xa-web/dist)...")
+    print(f"==> Building static Demo ({DEMO_WEB_DIR})...")
     if not (WEB_DIR / "node_modules").is_dir():
         run(cmd("npm", "--prefix", WEB_DIR, "ci"))
+    shutil.rmtree(DEMO_WEB_DIR, ignore_errors=True)
     env = os.environ.copy()
     env["VITE_BASE_PATH"] = "/"
+    env["VITE_BUILD_OUT_DIR"] = str(DEMO_WEB_DIR)
     run(cmd("npm", "--prefix", WEB_DIR, "run", "build:demo"), env=env)
 
 
@@ -502,12 +505,14 @@ def cmd_demo(args: list[str]) -> int:
                 "--port",
                 str(port_num),
                 "--strictPort",
+                "--outDir",
+                str(DEMO_WEB_DIR),
             ),
             env=env,
         )
-    finally:
-        print("\n==> Restoring production web build...")
-        do_build_web()
+    except KeyboardInterrupt:
+        print("\n==> Demo preview stopped.")
+        return 0
     return 0
 
 
