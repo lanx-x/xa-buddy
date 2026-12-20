@@ -136,6 +136,38 @@ function isImageIcon(icon?: string | null): boolean {
   )
 }
 
+function SkillPhrases({ skill }: { skill: SkillSummary }) {
+  const { keywords, wake_words = [] } = skill.triggers
+  const phrases = [...wake_words, ...keywords]
+  if (!phrases.length) return null
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+      {phrases.slice(0, 6).map((phrase, index) => {
+        const wake = index < wake_words.length
+        const label = wake ? '专属唤醒词' : '触发关键词'
+        return (
+          <span key={`${index}-${phrase}`} title={label}
+            className={`inline-flex max-w-full items-center gap-1 rounded-xl rounded-bl-[3px] px-2 py-1 text-xs ${
+              skill.enabled ? 'bg-accent-50 text-accent-700' : 'bg-slate-100 text-slate-500'
+            }`}>
+            <svg aria-hidden="true" className="shrink-0" width="14" height="14" viewBox="0 0 16 16"
+              fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              {wake ? (
+                <>
+                  <rect x="6" y="1.5" width="4" height="8" rx="2" />
+                  <path d="M3 7a5 5 0 0 0 10 0M8 12v2.5" />
+                </>
+              ) : <path d="M2 7v2M5 4.5v7M8 2v12M11 5v6M14 7v2" />}
+            </svg>
+            <span className="min-w-0"><span className="sr-only">{label}：</span>{phrase}</span>
+          </span>
+        )
+      })}
+      {phrases.length > 6 && <span className="text-xs text-slate-500">+{phrases.length - 6}</span>}
+    </div>
+  )
+}
+
 function SkillIcon({
   id,
   name,
@@ -2095,7 +2127,7 @@ export default function App() {
                           )}
 
                           {hiddenDevices.length > 0 && (
-                            <div className="rounded-lg border border-slate-200/80 bg-slate-50/80 p-4 space-y-3">
+                            <div className="rounded-[3px] border border-slate-200/80 bg-slate-50/80 p-4 space-y-3">
                               <button
                                 type="button"
                                 onClick={() => setShowHiddenDevices((v) => !v)}
@@ -2252,23 +2284,7 @@ export default function App() {
                                     {updates.action('skill', s.id, s.name)}
                                     <RuntimeHint message={s.runtime_error} />
 
-                                    {s.triggers.keywords.length > 0 && (
-                                      <div className="flex flex-wrap gap-1.5 mt-3">
-                                        {s.triggers.keywords.slice(0, 6).map((kw) => (
-                                          <span
-                                            key={kw}
-                                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium"
-                                          >
-                                            {kw}
-                                          </span>
-                                        ))}
-                                        {s.triggers.keywords.length > 6 && (
-                                          <span className="text-[11px] px-2 py-0.5 text-slate-400">
-                                            +{s.triggers.keywords.length - 6}
-                                          </span>
-                                        )}
-                                      </div>
-                                    )}
+                                    <SkillPhrases skill={s} />
                                     {s.error && s.error !== s.runtime_error && (
                                       <p className="text-xs text-rose-600 bg-rose-50 rounded-lg p-2 mt-2">
                                         {s.error}
@@ -2379,23 +2395,7 @@ export default function App() {
                                       {updates.action('skill', s.id, s.name)}
                                       <RuntimeHint message={s.runtime_error} />
 
-                                      {s.triggers.keywords.length > 0 && (
-                                        <div className="flex flex-wrap gap-1.5 mt-3">
-                                          {s.triggers.keywords.slice(0, 6).map((kw) => (
-                                            <span
-                                              key={kw}
-                                              className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-100/90 text-slate-500 font-medium"
-                                            >
-                                              {kw}
-                                            </span>
-                                          ))}
-                                          {s.triggers.keywords.length > 6 && (
-                                            <span className="text-[11px] px-2 py-0.5 text-slate-400">
-                                              +{s.triggers.keywords.length - 6}
-                                            </span>
-                                          )}
-                                        </div>
-                                      )}
+                                      <SkillPhrases skill={s} />
                                     </div>
 
                                     <div className="xa-skill-actions">

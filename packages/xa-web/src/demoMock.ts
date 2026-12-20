@@ -406,7 +406,7 @@ export function installDemoMock() {
         stream.dispatchEvent(new MessageEvent(event, { data: JSON.stringify(data) }))
       }
     }
-  })
+  }, skills)
 
   const demoFetch: typeof window.fetch = async (input, init) => {
     const rawUrl =

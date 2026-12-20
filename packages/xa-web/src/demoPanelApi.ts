@@ -1,4 +1,4 @@
-import type { DeviceSummary } from './types'
+import type { DeviceSummary, SkillSummary } from './types'
 
 type Data = Record<string, unknown>
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
@@ -9,6 +9,7 @@ const json = (data: unknown, status = 200) => new Response(JSON.stringify(data),
 export function createDemoPanelApi(
   devices: DeviceSummary[],
   emit: (id: string, event: string, data: Data) => void,
+  skills: SkillSummary[],
 ) {
   const stations = [
     { contentId: 'demo-news', title: '新闻广播（示例）', subtitle: '新闻资讯' },
@@ -16,7 +17,7 @@ export function createDemoPanelApi(
   ]
   const configs: Record<string, Data> = {
     rules: { rules: [{ id: 'demo-rule', name: '问候语', enabled: true, keywords: ['你好'], regex: [],
-      response: { mode: 'local', actions: [{ type: 'speak', text: '你好，欢迎使用 XA Buddy。' }] } }] },
+      steps: [{ type: 'speak', text: '你好，欢迎使用 XA Buddy。' }] }] },
     wol: { hosts: [{ name: '示例电脑', aliases: ['电脑'], mac: '02:00:00:00:00:01',
       broadcast: '192.168.1.255', port: 9, via_device_id: 'server' }] },
     schedule: { daily_summary_enabled: true, daily_summary_time: '07:30', remind_enabled: true,
@@ -47,6 +48,14 @@ export function createDemoPanelApi(
   const unavailable = () => json({ error: 'Demo 仅模拟本地界面，不连接真实服务或音箱。' }, 501)
 
   return (id: string, path: string, method: string, query: URLSearchParams, body: Data): Response => {
+    if (id === 'rules' && path === 'skills') {
+      return json({
+        skills: skills.map(s => ({
+          id: s.id, name: s.name, version: s.version, description: s.description,
+          enabled: s.enabled, running: s.enabled && s.status === 'running',
+        })),
+      })
+    }
     if (path === 'config' && configs[id]) {
       if (method === 'PUT') configs[id] = body
       return json(configs[id])
