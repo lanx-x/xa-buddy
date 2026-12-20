@@ -42,7 +42,7 @@ jobs:
             dockerfile: ./packages/xa-voice/Dockerfile
             image_suffix: "-voice"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check image tag matches the embedded version
         if: github.ref_type == 'tag'
         run: |
@@ -53,25 +53,25 @@ jobs:
         run: python3 scripts/presets.py --check
       - name: Download standalone Linux server binaries
         if: matrix.name == 'xa-buddy'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: xa-binary-server-linux
           path: deploy/prebuilt-server
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}
           flavor: latest=false
           tags: |
             type=raw,value=candidate-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
@@ -86,7 +86,7 @@ jobs:
       - name: Prepare Python image tags
         if: matrix.name == 'xa-buddy'
         id: python-meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}-python
           flavor: latest=false
@@ -94,7 +94,7 @@ jobs:
             type=raw,value=candidate-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Publish server with Python
         if: matrix.name == 'xa-buddy'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -138,19 +138,19 @@ jobs:
     steps:
       - name: Enable ARMv7 execution for the agent smoke test
         if: matrix.arch == 'amd64' && matrix.runtime == 'basic'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
         with:
           platforms: arm
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Download standalone agent binaries for smoke test
         if: matrix.runtime != 'voice'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: xa-binary-agent-linux
           path: ${{ runner.temp }}/xa-agent-assets
@@ -178,10 +178,10 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -208,8 +208,8 @@ jobs:
       group: pages-site
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: 'xa-binary-*'
           path: target/release-assets
@@ -235,15 +235,15 @@ jobs:
           - group: server-linux
             runner: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.group }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: startsWith(matrix.group, 'server-')
         with:
           node-version: 22
@@ -269,7 +269,7 @@ jobs:
           else
             python3 scripts/release.py "${{ matrix.group }}"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: xa-binary-${{ matrix.group }}
           path: target/release-assets/xa-*
