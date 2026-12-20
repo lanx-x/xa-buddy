@@ -10,7 +10,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tracing::{debug, info, warn};
-use xa_agent_protocol::{AgentMessage, DeviceInfo, InterruptMode, PlaybackEvent, PlaybackStatus};
+use xa_agent_protocol::{
+    AgentMessage, DeviceInfo, InterruptMode, NativeTtsCapability, NativeTtsVoice, PlaybackEvent,
+    PlaybackStatus,
+};
 
 const MAX_INTERRUPTED_DIALOGS: usize = 64;
 const CMD_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
@@ -117,6 +120,36 @@ impl SpeakerExecutor {
             firmware_version,
             mic_muted,
         }
+    }
+
+    /// Probe whether the speaker's native TTS backend supports choosing a voice for a
+    /// single utterance without changing the stock global voice setting.
+    ///
+    /// Only read-only queries are performed here; capability is reported only when the
+    /// ubus method signature exposes the per-call `vendor` parameter and a non-empty
+    /// voice list can be queried.
+    pub async fn probe_native_tts_capability(&self) -> Option<NativeTtsCapability> {
+        let list = run_capture("ubus", &["list", "-v", "mibrain"], CMD_TIMEOUT_DEFAULT)
+            .await
+            .ok()?;
+        if !ubus_mibrain_supports_per_request_voice(&list) {
+            return None;
+        }
+        let show = run_capture(
+            "ubus",
+            &["call", "mibrain", "tts_vendor_show"],
+            CMD_TIMEOUT_DEFAULT,
+        )
+        .await
+        .ok()?;
+        let voices = parse_tts_vendor_show(&show)?;
+        if voices.is_empty() {
+            return None;
+        }
+        Some(NativeTtsCapability {
+            per_request_voice: true,
+            voices,
+        })
     }
 
     pub async fn get_play_status(&self) -> Result<PlaybackStatus> {
@@ -443,7 +476,12 @@ impl SpeakerExecutor {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub async fn speak(&self, text: &str) -> Result<()> {
+        self.speak_with_voice(text, None).await
+    }
+
+    pub async fn speak_with_voice(&self, text: &str, voice: Option<&str>) -> Result<()> {
         // Capture the playback generation before starting TTS. Soft interrupts and new media
         // requests bump it so an interrupted TTS wait returns promptly instead of holding the
         // command worker until the full text has finished.
@@ -463,7 +501,7 @@ impl SpeakerExecutor {
 
         // Call `mibrain text_to_speech` directly via ubus with JSON serialized by serde_json:
         // avoids both missing shebang in `/usr/sbin/tts_play.sh` and shell-quoting issues.
-        let payload = serde_json::to_string(&json!({ "text": text, "save": 0 }))?;
+        let payload = native_tts_payload(text, voice)?;
         let out = run_capture(
             "ubus",
             &["call", "mibrain", "text_to_speech", &payload],
@@ -1245,6 +1283,69 @@ fn check_mphelper_ok(label: &str, stdout: &str) -> Result<()> {
     }
 }
 
+fn native_tts_payload(text: &str, voice: Option<&str>) -> Result<String> {
+    let mut payload = json!({ "text": text, "save": 0 });
+    if let Some(voice) = voice.map(str::trim).filter(|voice| !voice.is_empty()) {
+        payload["vendor"] = json!(voice);
+    }
+    Ok(serde_json::to_string(&payload)?)
+}
+
+fn ubus_mibrain_supports_per_request_voice(list_output: &str) -> bool {
+    let Some(method_line) = list_output
+        .lines()
+        .find(|line| line.contains("text_to_speech"))
+    else {
+        return false;
+    };
+    if method_line.contains("\"vendor\"") {
+        return true;
+    }
+    // Some ubus builds pretty-print each parameter on its own line; allow a nearby
+    // vendor field as long as text_to_speech was found in the same mibrain listing.
+    list_output.contains("\"vendor\"") && list_output.contains("mibrain")
+}
+
+fn parse_tts_vendor_show(output: &str) -> Option<Vec<NativeTtsVoice>> {
+    let outer: Value = serde_json::from_str(output.trim()).ok()?;
+    if let Some(code) = outer.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            return None;
+        }
+    }
+    let info = match outer.get("info") {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok()?,
+        Some(Value::Object(_)) => outer.get("info")?.clone(),
+        _ => outer,
+    };
+    let vendors = info.get("vendor").and_then(Value::as_array)?;
+    let mut voices = Vec::new();
+    for vendor in vendors {
+        let Some(id) = vendor
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let label = vendor
+            .get("desc")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(id);
+        if voices.iter().any(|voice: &NativeTtsVoice| voice.id == id) {
+            continue;
+        }
+        voices.push(NativeTtsVoice {
+            id: id.to_string(),
+            label: label.to_string(),
+        });
+    }
+    Some(voices)
+}
+
 /// Check for `tts_play.sh` and `ubus`: empty stdout is valid on exit code 0,
 /// and if JSON with a root `code` field is returned it must be integer `0`.
 fn check_optional_json_ok(label: &str, stdout: &str) -> Result<()> {
@@ -1431,6 +1532,41 @@ Simple mixer control 'mysoftvol',0
   Front Right: 125 [49%]
 ";
         assert_eq!(parse_amixer_volume(lx06_out), Some(125));
+    }
+
+    #[test]
+    fn native_tts_payload_adds_only_explicit_vendor() {
+        let plain: Value =
+            serde_json::from_str(&native_tts_payload("你好", None).unwrap()).unwrap();
+        assert_eq!(plain["text"], "你好");
+        assert_eq!(plain["save"], 0);
+        assert!(plain.get("vendor").is_none());
+
+        let voiced: Value =
+            serde_json::from_str(&native_tts_payload("你好", Some(" XiaoMi_M88 ")).unwrap())
+                .unwrap();
+        assert_eq!(voiced["vendor"], "XiaoMi_M88");
+    }
+
+    #[test]
+    fn probes_and_parses_native_tts_voice_catalog() {
+        let list = r#"
+'mibrain' @cedcbb7c
+        "text_to_speech":{"text":"String","caller":"String","vendor":"String","codec":"String","save":"Integer"}
+        "tts_vendor_show":{}
+"#;
+        assert!(ubus_mibrain_supports_per_request_voice(list));
+        assert!(!ubus_mibrain_supports_per_request_voice(
+            r#""text_to_speech":{"text":"String","save":"Integer"}"#
+        ));
+
+        let show = r#"{"code":0,"info":"{ \"vendor\": [ { \"name\": \"XiaoMi_M88\", \"desc\": \"青葱（阳光活力男声）\", \"selected\": true }, { \"name\": \"XiaoMi\", \"desc\": \"茉莉（温柔知性女声）\", \"selected\": false } ] }"}"#;
+        let voices = parse_tts_vendor_show(show).unwrap();
+        assert_eq!(voices.len(), 2);
+        assert_eq!(voices[0].id, "XiaoMi_M88");
+        assert_eq!(voices[0].label, "青葱（阳光活力男声）");
+        assert_eq!(voices[1].id, "XiaoMi");
+        assert!(parse_tts_vendor_show(r#"{"code":1,"info":"{}"}"#).is_none());
     }
 
     #[test]

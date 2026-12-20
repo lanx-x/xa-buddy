@@ -11,7 +11,7 @@ use xa_backend::{
     AgentBackend, BackendEvent, SpeakerBackend, XiaomiCloudBackend, XiaomiCloudClient,
     XiaomiCloudCredentials, XiaomiCloudDevice,
 };
-use xa_skill_protocol::{BackendKind, CoreDeviceSummary};
+use xa_skill_protocol::{BackendKind, CoreDeviceSummary, VoiceInputMode};
 
 use crate::store::{BackendBinding, PersistentStore, SpeakerConfig};
 
@@ -85,8 +85,7 @@ struct RegisteredSpeaker {
     record: SpeakerConfig,
     backend: Option<Arc<dyn SpeakerBackend>>,
     agent: Option<Arc<AgentBackend>>,
-    input_provider_active: Option<String>,
-    input_provider_detail: Option<String>,
+    voice_input_mode: Option<VoiceInputMode>,
 }
 
 pub struct SpeakerRegistry {
@@ -199,8 +198,7 @@ impl SpeakerRegistry {
                 record,
                 backend,
                 agent,
-                input_provider_active: None,
-                input_provider_detail: None,
+                voice_input_mode: None,
             },
         );
     }
@@ -269,41 +267,51 @@ impl SpeakerRegistry {
         items
     }
 
-    pub fn get_input_provider(&self, device_id: &str) -> Option<(String, serde_json::Value)> {
+    /// Resolves the native TTS voice for a speak request: an explicit per-call voice
+    /// wins, otherwise the device-level preference applies. None uses the speaker default.
+    pub fn resolve_tts_voice(&self, device_id: &str, explicit: Option<String>) -> Option<String> {
+        if let Some(voice) = explicit
+            .map(|voice| voice.trim().to_string())
+            .filter(|voice| !voice.is_empty())
+        {
+            return Some(voice);
+        }
         let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(device_id).and_then(|e| {
-            e.record
-                .input_provider_id
-                .clone()
-                .map(|id| (id, e.record.input_provider_params.clone()))
-        })
+        guard
+            .get(device_id)
+            .and_then(|entry| entry.record.tts_voice.clone())
+            .map(|voice| voice.trim().to_string())
+            .filter(|voice| !voice.is_empty())
     }
 
-    pub fn update_input_provider(
+    pub fn update_tts_voice(
         &self,
         device_id: &str,
-        provider_id: String,
-        params: serde_json::Value,
+        voice: Option<String>,
     ) -> Result<CoreDeviceSummary> {
+        let voice = voice
+            .map(|voice| voice.trim().to_string())
+            .filter(|voice| !voice.is_empty());
+        if voice.as_ref().is_some_and(|voice| voice.len() > 128) {
+            bail!("tts voice id is too long");
+        }
         let _mutate_guard = self.mutate_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = guard.get_mut(device_id) else {
                 bail!("device `{device_id}` not found");
             };
-            entry.record.input_provider_id = Some(provider_id);
-            entry.record.input_provider_params = params;
+            entry.record.tts_voice = voice;
         }
         self.persist()?;
         self.get_summary(device_id)
             .ok_or_else(|| anyhow::anyhow!("device `{device_id}` disappeared after update"))
     }
 
-    pub fn set_live_input_provider(&self, device_id: &str, active: String, detail: String) {
+    pub fn set_live_input_mode(&self, device_id: &str, mode: VoiceInputMode) {
         let mut guard = self.devices.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(device_id) {
-            entry.input_provider_active = Some(active);
-            entry.input_provider_detail = Some(detail);
+            entry.voice_input_mode = Some(mode);
         }
     }
 
@@ -380,8 +388,7 @@ impl SpeakerRegistry {
             mode: BackendKind::Agent,
 
             model: String::new(),
-            input_provider_id: None,
-            input_provider_params: serde_json::Value::Null,
+            tts_voice: None,
             sn: None,
             bindings: vec![BackendBinding::Agent {
                 external_id: device_id.into(),
@@ -396,8 +403,7 @@ impl SpeakerRegistry {
                 record,
                 backend: Some(drv.clone() as Arc<dyn SpeakerBackend>),
                 agent: Some(drv.clone()),
-                input_provider_active: None,
-                input_provider_detail: None,
+                voice_input_mode: None,
             },
         );
         let snapshot: Vec<SpeakerConfig> = guard.values().map(|e| e.record.clone()).collect();
@@ -509,8 +515,7 @@ impl SpeakerRegistry {
                         mode: BackendKind::Cloud,
 
                         model: cdev.hardware.clone(),
-                        input_provider_id: None,
-                        input_provider_params: serde_json::Value::Null,
+                                                tts_voice: None,
                         sn: if cdev.serial_number.is_empty() {
                             None
                         } else {
@@ -765,13 +770,8 @@ fn to_summary(entry: &RegisteredSpeaker) -> CoreDeviceSummary {
             .as_ref()
             .map(|i| i.speaker_caps.clone())
             .unwrap_or_default(),
-        input_provider_id: if entry.record.mode == BackendKind::Cloud {
-            Some("xiaomi_cloud_poll".into())
-        } else {
-            entry.record.input_provider_id.clone()
-        },
-        input_provider_active: entry.input_provider_active.clone(),
-        input_provider_detail: entry.input_provider_detail.clone(),
+        voice_input_mode: entry.voice_input_mode,
+        tts_voice: entry.record.tts_voice.clone(),
         agent_connected: entry.agent.as_ref().is_some_and(|d| d.is_online()),
         has_agent: entry.record.has_agent() || entry.record.mode == BackendKind::Agent,
         has_cloud: entry.record.cloud().is_some(),

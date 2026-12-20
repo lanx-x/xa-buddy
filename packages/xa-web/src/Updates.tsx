@@ -15,7 +15,17 @@ type Overview = {
   agents: { id: string; current: string; version: string; arch: string }[]
   jobs: Job[]
 }
-type Prompt = 'server' | 'all' | RemoteCatalogSkill | { agent: string; name: string; version: string }
+type Prompt = 'server' | 'all' | RemoteCatalogSkill | { agent: string; name: string; version: string; current?: string }
+
+export function sameAgentBase(current?: string, target?: string) {
+  return !!current && !!target && current.split('+')[0] === target.split('+')[0]
+}
+
+export function formatAgentVersion(version: string) {
+  const [base, ...rest] = version.split('+')
+  const build = rest.join('+')
+  return build ? `v${base} · ${build}` : `v${base}`
+}
 
 export function useUpdates(toast: (level: string, message: string) => void) {
   const [data, setData] = useState<Overview>()
@@ -61,7 +71,7 @@ export function useUpdates(toast: (level: string, message: string) => void) {
       {skill && (skill.blocked_reason
         ? <span className="text-amber-700 dark:text-amber-300">v{skill.version} · {skill.blocked_reason}</span>
         : <button className="xa-action secondary" disabled={busy} onClick={() => open(skill)}>更新至 v{skill.version}</button>)}
-      {agent && <button className="xa-action secondary" onClick={() => open({ agent: id, name, version: agent.version })}>更新音箱助手至 v{agent.version.split('+')[0]}</button>}
+      {agent && <button className="xa-action secondary" onClick={() => open({ agent: id, name, version: agent.version, current: agent.current })}>{sameAgentBase(agent.current, agent.version) ? '更新音箱助手至本地构建' : `更新音箱助手至 v${agent.version.split('+')[0]}`}</button>}
       {job?.status === 'failed' && <span className="break-all text-red-600 dark:text-red-300">{job.message}</span>}
     </div>
   }
@@ -134,7 +144,9 @@ export function UpdateDialog({ model, voice, host, copy, serverUrl, toast }: {
         <button className="xa-action" onClick={() => copy(command, '更新命令')}>复制更新命令</button>
         </>}
       </> : <>
-        {agent ? <p>「{agent.name}」的助手将更新至 v{agent.version.split('+')[0]}。服务端会优先使用已校验的缓存，缺少安装包时从 GitHub 下载。助手重启时语音服务会短暂中断，重新连接后确认版本。</p> : <>
+        {agent ? <p>{sameAgentBase(agent.current, agent.version)
+          ? `「${agent.name}」将更新到新的本地助手构建：${agent.current ? formatAgentVersion(agent.current) : '当前版本'} → ${formatAgentVersion(agent.version)}。助手重启时语音服务会短暂中断，重新连接后确认版本。`
+          : `「${agent.name}」的助手将更新至 v${agent.version.split('+')[0]}。服务端会优先使用已校验的缓存，缺少安装包时从 GitHub 下载。助手重启时语音服务会短暂中断，重新连接后确认版本。`}</p> : <>
           {items.map(s => <p key={s.id}>{s.name} · v{s.installed_version} → v{s.version}{s.size ? ' · ' + (s.size / 1048576).toFixed(1) + ' MB' : ''}</p>)}
           <p>启用中的技能将依次重启，停用的技能保持停用。配置和数据会保留。启动失败时恢复原程序，数据不会回退。</p>
         </>}

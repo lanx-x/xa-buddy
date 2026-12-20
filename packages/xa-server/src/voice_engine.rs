@@ -172,6 +172,54 @@ impl VoiceEngineBridge {
         }
     }
 
+    /// Applies the xa-voice input mode to one online agent backend.
+    /// When xa-voice is enabled, the speaker is asked to use its first audio-stream
+    /// input (agent owns fallback details). When disabled and `reset_when_disabled`
+    /// is set, the agent is reset to its automatic local-transcript chain.
+    pub async fn apply_input_mode(
+        &self,
+        backend: &dyn xa_backend::SpeakerBackend,
+        reset_when_disabled: bool,
+    ) {
+        if backend.mode() != xa_skill_protocol::BackendKind::Agent || !backend.is_online() {
+            return;
+        }
+        let enabled = self
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled;
+        if enabled {
+            let Some(info) = backend.device_info() else {
+                return;
+            };
+            if info.speaker_caps.audio_session.is_none() {
+                debug!("speaker does not advertise audio capture for xa-voice");
+                return;
+            }
+            if let Err(err) = backend
+                .set_input_mode(xa_agent_protocol::VoiceInputMode::AudioStream)
+                .await
+            {
+                debug!(error = %err, "failed to switch speaker to audio-stream input for xa-voice");
+            }
+        } else if reset_when_disabled {
+            if let Err(err) = backend
+                .set_input_mode(xa_agent_protocol::VoiceInputMode::Local)
+                .await
+            {
+                debug!(error = %err, "failed to reset speaker to automatic local input mode");
+            }
+        }
+    }
+
+    pub async fn sync_input_modes(&self) {
+        let backends = self.devices.online_backends();
+        for backend in backends {
+            self.apply_input_mode(backend.as_ref(), true).await;
+        }
+    }
+
     pub fn update_settings(&self, mut next: VoiceEngineSettings) -> Result<VoiceEngineSnapshot> {
         next.url = next.url.trim().to_string();
         next.global_wake_words = next

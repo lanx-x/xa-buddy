@@ -140,10 +140,9 @@ pub enum AgentMessage {
         #[serde(default)]
         detail: String,
     },
-    /// Reports the active input provider on the speaker after startup or hot-switch.
-    InputProviderStatus {
-        requested: String,
-        active: String,
+    /// Reports the behavior-level voice input mode active on the speaker.
+    InputModeStatus {
+        mode: VoiceInputMode,
         #[serde(default)]
         detail: String,
     },
@@ -220,6 +219,10 @@ pub enum ServerMessage {
         text: String,
         #[serde(default)]
         interrupt_first: bool,
+        /// Optional per-utterance native TTS voice id. Supported only when the
+        /// speaker advertises `speaker_caps.native_tts.per_request_voice`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
     },
     PlayUrl {
         #[serde(flatten)]
@@ -251,6 +254,20 @@ pub enum ServerMessage {
     StreamCancel {
         stream_id: u32,
     },
+    /// Server asks the speaker to start a microphone capture for a bidirectional
+    /// audio session. The platform selects capture backend internally and emits
+    /// `AudioUplinkStart` / binary frames / `AudioUplinkStop`.
+    AudioCaptureStart {
+        session_id: String,
+        /// Requested duplex mode; absent means the speaker's preferred capability.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duplex: Option<AudioDuplex>,
+    },
+    /// Server asks the speaker to stop the audio-session capture. If an existing
+    /// continuous audio input provider was reused this is a no-op on the speaker.
+    AudioCaptureStop {
+        session_id: String,
+    },
     /// Push active specific skill triggers to `xa-agent` for optional local matching.
     SyncVoiceTriggers {
         #[serde(default)]
@@ -274,11 +291,10 @@ pub enum ServerMessage {
         dialog_id: String,
         handled: bool,
     },
-    /// Hot-switch the speaker's active `VoiceInput` provider by self-described `provider_id`.
-    SetInputProvider {
-        provider_id: String,
-        #[serde(default)]
-        params: serde_json::Value,
+    /// Select the speaker's behavior-level voice input mode. The agent chooses
+    /// concrete capture backends internally and rolls back on failure.
+    SetInputMode {
+        mode: VoiceInputMode,
     },
     /// Update the speaker's hardware dialog indicator (LED ring / status light / media ducking).
     SetIndicator {
@@ -464,12 +480,32 @@ mod tests {
                 },
                 text: "你好世界".into(),
                 interrupt_first: true,
+                voice: Some("XiaoMi_M88".into()),
             },
             1700000000000,
         );
         let json = serde_json::to_string(&env).unwrap();
+        assert!(json.contains("\"voice\":\"XiaoMi_M88\""));
         let parsed: Envelope<ServerMessage> = serde_json::from_str(&json).unwrap();
         assert_eq!(env, parsed);
+    }
+
+    #[test]
+    fn audio_capture_messages_roundtrip() {
+        for message in [
+            ServerMessage::AudioCaptureStart {
+                session_id: "as-1".into(),
+                duplex: Some(AudioDuplex::Full),
+            },
+            ServerMessage::AudioCaptureStop {
+                session_id: "as-1".into(),
+            },
+        ] {
+            let env = Envelope::new(message, 1700000000000);
+            let json = serde_json::to_string(&env).unwrap();
+            let parsed: Envelope<ServerMessage> = serde_json::from_str(&json).unwrap();
+            assert_eq!(env, parsed);
+        }
     }
 
     #[test]

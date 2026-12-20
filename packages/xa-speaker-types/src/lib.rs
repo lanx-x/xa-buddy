@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// High-level voice input mode controlled by the server.
+/// Hardware capture backends and their automatic fallback stay inside `xa-agent`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum InputKind {
-    /// Produces raw microphone PCM audio stream -> forwarded to server / `xa-voice`.
+pub enum VoiceInputMode {
+    /// Local transcript pipeline (for example native hook first, log polling fallback).
+    #[default]
+    Local,
+    /// Continuous microphone audio stream for external engines such as `xa-voice`.
     AudioStream,
-    /// Produces already-transcribed text from a vendor/built-in ASR engine.
-    Transcript,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,18 +20,42 @@ pub enum OutputCapability {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InputProviderDesc {
+pub struct NativeTtsVoice {
     pub id: String,
-    pub label: String,
     #[serde(default)]
-    pub description: String,
-    pub kind: InputKind,
-    /// Optional self-contained animated SVG diagram provided by the platform/driver.
-    /// Uses theme CSS variables (`--sd-stroke`, `--sd-muted`, `--sd-box-fill`,
-    /// `--sd-box-stroke`, `--sd-text`, `--sd-sub`, `--sd-accent`, `--sd-warn`,
-    /// `--sd-amber`) so the Web UI remains completely vendor-agnostic.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagram_svg: Option<String>,
+    pub label: String,
+}
+
+/// Per-request native TTS voice selection capability. Only reported by a speaker
+/// after verifying that its native TTS backend supports selecting a voice for a
+/// single utterance without changing the device's global stock voice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct NativeTtsCapability {
+    #[serde(default)]
+    pub per_request_voice: bool,
+    #[serde(default)]
+    pub voices: Vec<NativeTtsVoice>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDuplex {
+    /// Speaker can capture while playing only after pausing/ignoring uplink.
+    #[default]
+    Half,
+    /// Speaker handles its own echo so uplink can stay active during playback.
+    Full,
+}
+
+/// High-level bidirectional audio-session capability. Hardware details such as capture
+/// backend selection, sample formats, channels and echo cancellation implementation
+/// stay inside the speaker/agent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AudioSessionCapability {
+    #[serde(default)]
+    pub duplex: AudioDuplex,
+    #[serde(default)]
+    pub echo_reference: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -40,9 +67,11 @@ pub struct SpeakerCapabilities {
     #[serde(default)]
     pub send_udp: bool,
     #[serde(default)]
-    pub inputs: Vec<InputProviderDesc>,
-    #[serde(default)]
     pub outputs: Vec<OutputCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_tts: Option<NativeTtsCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_session: Option<AudioSessionCapability>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

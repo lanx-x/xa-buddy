@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=hook/xa_aivs_hook.c");
     println!("cargo:rerun-if-changed=hook/xa_pns_hook.c");
     watch_dir(&manifest_dir.join("src"));
+    watch_dir(&manifest_dir.join("../xa-agent-protocol/src"));
     println!("cargo:rustc-check-cfg=cfg(has_embedded_aivs_hook)");
     println!("cargo:rustc-check-cfg=cfg(has_embedded_pns_hook)");
 
@@ -88,7 +89,21 @@ fn compute_build_stamp() -> String {
         if out.status.success() {
             let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !hash.is_empty() {
-                return hash;
+                let dirty = Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .output()
+                    .ok()
+                    .is_some_and(|out| {
+                        out.status.success() && out.stdout.iter().any(|b| !b.is_ascii_whitespace())
+                    });
+                if !dirty {
+                    return hash;
+                }
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                return format!("{hash}-dirty.{stamp}");
             }
         }
     }

@@ -180,7 +180,7 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 
 | 动作 | 参数和行为 | 需要的权限 |
 | --- | --- | --- |
-| `speak` | `text` 为非空文字，可带 `expect_reply` | 基础回复 |
+| `speak` | `text` 为非空文字，可带 `expect_reply` 和可选 `voice`（需设备上报 `speaker_caps.native_tts.per_request_voice`） | 基础回复 |
 | `play_audio` | `source` 指向一段前台回复，可带 `expect_reply` | 基础回复 |
 | `play_media` | `source` 必填，可带 `title`、`duration_sec`、`seek_ms`、`resumable`（默认 true），只能放最后 | `play_media` |
 | `pause`、`resume`、`stop` | 暂停、恢复、停止。恢复和停止只能放最后 | `media_control` |
@@ -289,7 +289,7 @@ expr = "0 * * * * *"
     "activity": null,
     "playback_status": "playing",        // "playing" | "paused" | "idle"
     "volume": 35,
-    "speaker_caps": {"outputs":["native_tts","media_url","pcm_stream"],"reopen_mic":true,"capture_all":true,"send_udp":true},
+    "speaker_caps": {"outputs":["native_tts","media_url","pcm_stream"],"reopen_mic":true,"capture_all":true,"send_udp":true,"native_tts":{"per_request_voice":true,"voices":[{"id":"XiaoMi_M88","label":"青葱"}]},"audio_session":{"duplex":"full","echo_reference":false}},
     "active_media": {                    // 当前持久媒体焦点，空闲时为 null
       "owner_kind": "skill",             // "skill" | "factory"
       "owner_id": "music",               // owner_kind="factory" 时为 null
@@ -322,7 +322,7 @@ expr = "0 * * * * *"
 
 #### 权限声明与可选值
 
-`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下七种：
+`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下八种：
 
 | 权限值 | 含义 | 适用操作 |
 | --- | --- | --- |
@@ -332,6 +332,7 @@ expr = "0 * * * * *"
 | `set_volume` | 音量控制：修改音箱的绝对音量 | `set_volume` 动作，范围为 0 到 100。 |
 | `send_udp` | 局域网 UDP 发包：通过服务端或支持该能力的音箱发出数据报 | `send_udp` 动作，例如 Wake-on-LAN；仍受 UDP 地址、端口、数据长度与设备能力限制。 |
 | `pcm_stream` | 实时 PCM 播放：将技能产生的音频数据实时送往音箱 | `WS /speaker/{device_id}/stream`，必须同时拥有 `proactive`；不代表读取音箱麦克风的权限。 |
+| `realtime_audio` | 双向音频会话：接收音箱麦克风 PCM 上行并向音箱发送实时 PCM 音频 | 语音响应中唯一动作 `open_audio_session` 及技能 `/invoke/audio` WebSocket；仅音箱上报 `speaker_caps.audio_session` 时可用。 |
 | `compose` | 组合调用：在语音响应中调用其他已安装技能或发送服务端 HTTP 请求 | 语音响应中的 `invoke_skill`、`http_request` 动作；目标技能的动作仍按目标技能自身的授权校验，不继承调用方权限。 |
 
 这些权限彼此独立，不能相互替代；只声明实际需要的权限，不支持通配符或隐式的权限包含关系。其他字符串不是当前 Core 定义的权限，不会使技能获得额外能力。
@@ -353,6 +354,17 @@ Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-sk
 | Cron / Event 回调 | 不执行动作（例如刷新缓存、记录事件）无需额外权限；返回非空动作需要 `proactive` 加上各动作对应的权限。 |
 | 面板或后台调用 `POST /actions` | 始终需要 `proactive`，即使只执行 `speak` 或 `play_audio`；其他动作还需要各自的权限。 |
 | 实时 PCM WebSocket | 需要 `proactive` 和 `pcm_stream`；普通 HTTP 音频回复与媒体取流不需要 `pcm_stream`。 |
+| 双向音频会话 | 语音响应返回唯一动作 `{"type":"open_audio_session"}`，需要 `realtime_audio`；服务端连接本技能的 `WS /invoke/audio`。 |
+
+#### 双向音频会话（`WS /invoke/audio`）
+
+技能在语音响应中返回 `{"type":"open_audio_session"}` 后，核心检查设备能力 `speaker_caps.audio_session` 并连接技能的 `GET /invoke/audio` WebSocket（握手带 `Authorization: Bearer $XA_SKILL_SECRET`）。会话期间：
+
+- 服务端先发送文本 JSON：`{"type":"session.start","session_id":"...","device_id":"...","dialog_id":"...","duplex":"half"|"full","input":{"sample_rate":16000,"channels":1,"format":"S16_LE"},"output":{"sample_rate":24000,"channels":1,"format":"S16_LE"}}`。音箱助手探测到可用 AEC 采集时上报 `duplex="full"`；全双工采集启动失败会自动回退 `duplex="half"` 并以此重试。
+- 服务端 Binary 帧：规范化后的 16 kHz 单声道 S16_LE 麦克风 PCM（20ms 分包）。`duplex="half"` 时服务端在技能输出播放期间暂停转发上行；`full` 时持续转发，技能可处理打断。
+- 技能可先发送文本 `{"type":"audio.output.config","sample_rate":24000,"channels":1,"format":"S16_LE"}` 调整输出格式（默认 24 kHz 单声道 S16_LE，采样率支持 8/12/16/24/48 kHz）。
+- 技能 Binary 帧：原始输出 PCM，由核心经现有实时 PCM 通道直接推给音箱播放。
+- 技能发送 `{"type":"audio.output.done"}` 表示一轮回复播放结束，可继续下一轮；发送 `{"type":"audio.output.cancel"}` 立即取消当前播放（用于全双工打断），会话保持打开，后续 Binary PCM 会重新打开播放流；发送 `{"type":"session.end"}` 或关闭 WebSocket 结束会话。核心也会在音箱离线、新语音指令、Agent 断连或切换时结束会话并停止采集。
 
 例如，语音命令“把音量调到 30”只需要 `set_volume`；同一技能如果要在面板上直接调节音量，则还需要 `proactive`。
 

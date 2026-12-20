@@ -44,6 +44,8 @@ pub struct AppState {
     pub skills: Arc<SkillManager>,
 
     pub voice_engine: Arc<crate::voice_engine::VoiceEngineBridge>,
+    pub audio_sessions: Arc<crate::audio_session::AudioSessionManager>,
+    pub audio_bus: Arc<crate::audio_bus::AudioBus>,
     pub xiaomi_cloud: Arc<crate::xiaomi_cloud::XiaomiCloudManager>,
     pub log_hub: crate::log_hub::ServerLogHub,
     pub backend_event_tx: broadcast::Sender<xa_backend::BackendEvent>,
@@ -72,8 +74,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/devices/{id}/test-tts", post(api_test_tts))
         .route("/api/v1/devices/{id}/control", post(api_device_control))
         .route(
-            "/api/v1/devices/{id}/input-provider",
-            put(api_put_device_input_provider),
+            "/api/v1/devices/{id}/tts-voice",
+            put(api_put_device_tts_voice),
         )
         .route("/api/v1/devices/{id}/mode", put(api_put_device_mode))
         .route("/api/v1/devices/{id}/hidden", put(api_put_device_hidden))
@@ -164,7 +166,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/system/voice-engine",
             get(api_get_voice_engine).put(api_put_voice_engine),
         )
-        .route("/api/v1/system/server", get(api_get_server_settings).put(api_put_server_settings))
+        .route(
+            "/api/v1/system/server",
+            get(api_get_server_settings).put(api_put_server_settings),
+        )
         .route("/api/v1/voice/inject", post(api_inject_voice))
         .route("/api/v1/events", get(api_sse_events))
         // Remote xa-agent Reverse WebSocket
@@ -319,45 +324,27 @@ async fn api_unbind_device(
     }
 }
 
-#[derive(Deserialize)]
-struct SetInputProviderRequest {
-    provider_id: String,
+#[derive(Debug, Deserialize)]
+struct SetTtsVoiceRequest {
     #[serde(default)]
-    params: serde_json::Value,
+    voice: Option<String>,
 }
 
-async fn api_put_device_input_provider(
+async fn api_put_device_tts_voice(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<SetInputProviderRequest>,
+    Json(req): Json<SetTtsVoiceRequest>,
 ) -> Response {
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    let provider_id = req.provider_id.trim().to_string();
-    if provider_id.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "provider_id must not be empty");
+    if state.devices.get_summary(&id).is_none() {
+        return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
     }
-    if let Err(err) =
-        state
-            .devices
-            .update_input_provider(&id, provider_id.clone(), req.params.clone())
-    {
-        return json_error(StatusCode::NOT_FOUND, err.to_string());
-    }
-    if let Some(backend) = state.devices.get_backend(&id) {
-        if backend.is_online() {
-            if let Err(err) = backend.set_input_provider(provider_id, req.params).await {
-                warn!(device_id = %id, error = %err, "failed to push SetInputProvider to online speaker");
-            }
-            let (keywords, regex) = state.skills.collect_specific_preempt_triggers().await;
-            let _ = backend.sync_voice_triggers(keywords, regex).await;
-        }
-    }
-    match state.devices.get_summary(&id) {
-        Some(summary) => Json(summary).into_response(),
-        None => json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found")),
+    match state.devices.update_tts_voice(&id, req.voice) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -365,6 +352,8 @@ async fn api_put_device_input_provider(
 struct TestTtsRequest {
     #[serde(default = "default_test_tts")]
     text: String,
+    #[serde(default)]
+    voice: Option<String>,
     #[serde(default = "default_true")]
     force: bool,
 }
@@ -391,14 +380,17 @@ async fn api_test_tts(
     };
     let req = body.map(|b| b.0).unwrap_or(TestTtsRequest {
         text: default_test_tts(),
+        voice: None,
         force: true,
     });
+    let voice = state.devices.resolve_tts_voice(&id, req.voice);
     match state
         .speaker_runtime
         .submit(
             backend,
             AudioAction::Speak {
                 text: req.text,
+                voice,
                 dialog_id: None,
                 interrupt_first: false,
             },
@@ -543,24 +535,51 @@ fn configured_speaker_server_url(state: &AppState) -> Option<String> {
 }
 
 async fn api_get_server_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_admin_auth(&state.config, &headers) { return resp; }
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
     match state.store.load_server_settings() {
         Ok(value) => Json(value).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
-async fn api_put_server_settings(State(state): State<AppState>, headers: HeaderMap, Json(mut value): Json<crate::store::ServerSettings>) -> Response {
-    if let Err(resp) = check_admin_auth(&state.config, &headers) { return resp; }
-    value.speaker_server_url = value.speaker_server_url.trim().trim_end_matches('/').to_string();
+async fn api_put_server_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut value): Json<crate::store::ServerSettings>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    value.speaker_server_url = value
+        .speaker_server_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
     if !value.speaker_server_url.is_empty() {
         match reqwest::Url::parse(&value.speaker_server_url) {
-            Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() && url.path() == "/" && url.query().is_none() && url.fragment().is_none() => {},
-            _ => return json_error(StatusCode::BAD_REQUEST, "音箱访问服务器地址必须是纯 HTTP(S) 根地址"),
+            Ok(url)
+                if matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none() => {}
+            _ => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "音箱访问服务器地址必须是纯 HTTP(S) 根地址",
+                )
+            }
         }
     }
-    if let Err(err) = state.store.save_server_settings(&value) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()); }
-    if let Err(err) = state.audio_proxy.set_base((!value.speaker_server_url.is_empty()).then(|| value.speaker_server_url.clone())) {
+    if let Err(err) = state.store.save_server_settings(&value) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+    if let Err(err) = state
+        .audio_proxy
+        .set_base((!value.speaker_server_url.is_empty()).then(|| value.speaker_server_url.clone()))
+    {
         return json_error(StatusCode::BAD_REQUEST, err.to_string());
     }
     Json(value).into_response()
@@ -570,9 +589,19 @@ async fn api_agent_install_script(
     State(state): State<AppState>,
     Query(q): Query<AgentInstallQuery>,
 ) -> Response {
-    let base = q.server_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .map(str::to_string).or_else(|| configured_speaker_server_url(&state));
-    let Some(base) = base else { return json_error(StatusCode::BAD_REQUEST, "请先在系统设置中填写“音箱访问服务器地址”"); };
+    let base = q
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| configured_speaker_server_url(&state));
+    let Some(base) = base else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "请先在系统设置中填写“音箱访问服务器地址”",
+        );
+    };
 
     let requires_secret = state
         .config
@@ -623,9 +652,19 @@ async fn api_update_device_agent(
         return resp;
     }
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let base = req.server_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .map(str::to_string).or_else(|| configured_speaker_server_url(&state));
-    let Some(base) = base else { return json_error(StatusCode::BAD_REQUEST, "请先在系统设置中填写“音箱访问服务器地址”"); };
+    let base = req
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| configured_speaker_server_url(&state));
+    let Some(base) = base else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "请先在系统设置中填写“音箱访问服务器地址”",
+        );
+    };
     updates::agent(state, id, base).await
 }
 
@@ -1002,6 +1041,8 @@ struct HttpPushRequest {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
     url: Option<String>,
     #[serde(default)]
     device_id: Option<String>,
@@ -1057,6 +1098,9 @@ async fn api_http_push(
         Err(resp) => return resp,
     };
     let resolved_device_id = backend.device_id().to_string();
+    let voice = state
+        .devices
+        .resolve_tts_voice(&resolved_device_id, req.voice);
 
     if let Some(text) = req.text.filter(|s| !s.trim().is_empty()) {
         let prio = req.priority.unwrap_or(if req.force {
@@ -1071,6 +1115,7 @@ async fn api_http_push(
                 backend,
                 AudioAction::Speak {
                     text,
+                    voice,
                     dialog_id: None,
                     interrupt_first: false,
                 },
@@ -1155,7 +1200,13 @@ async fn api_put_voice_engine(
         return resp;
     }
     match state.voice_engine.update_settings(settings) {
-        Ok(snap) => Json(snap).into_response(),
+        Ok(snap) => {
+            let voice_engine = state.voice_engine.clone();
+            tokio::spawn(async move {
+                voice_engine.sync_input_modes().await;
+            });
+            Json(snap).into_response()
+        }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
@@ -1824,9 +1875,10 @@ async fn api_put_device_mode(
             state.speaker_runtime.remove(&id).await;
             if summary.mode == BackendKind::Agent {
                 if let Some(d) = state.devices.get_agent(&id) {
-                    if let Some((name, params)) = state.devices.get_input_provider(&id) {
-                        let _ = d.set_input_provider(name, params).await;
-                    }
+                    state
+                        .voice_engine
+                        .apply_input_mode(d.as_ref(), false)
+                        .await;
                     let (kw, re) = state.skills.collect_specific_preempt_triggers().await;
                     let _ = d.sync_voice_triggers(kw, re).await;
                 }

@@ -15,7 +15,7 @@
 
 ### 1.2 待机和激活
 
-建立连接后上报 `hello`，其中 `agent_arch` 为程序目标架构（`aarch64`、`arm` 或 `x86_64`），`agent_version` 为含构建标识的完整版本号。初始保持待机。服务器选择音箱助手时发送 `activate`，成功后同步语音输入方式与技能触发词。切换小米云端时发送 `enter_standby`，助手停止采集和轮询、卸载 Hook，回复 ACK，保留管理连接。断线后待机并退避重连。协议类型见 `packages/xa-agent-protocol`。
+建立连接后上报 `hello`，其中 `agent_arch` 为程序目标架构（`aarch64`、`arm` 或 `x86_64`），`agent_version` 为含构建标识的完整版本号。初始保持待机。服务器选择音箱助手时发送 `activate`，成功后助手自动选择本地语音输入链（优先小爱语音接管，失败或运行异常时回滚日志监听）并同步技能触发词；启用 `xa-voice` 时服务器发送 `set_input_mode`（`audio_stream`）让音箱自动切换到音频流采集。切换小米云端时发送 `enter_standby`，助手停止采集和轮询、卸载 Hook，回复 ACK，保留管理连接。断线后待机并退避重连。协议类型见 `packages/xa-agent-protocol`。
 
 ### 1.3 WebSocket Text 帧（JSON 控制与事件）
 
@@ -47,10 +47,12 @@
 #### Server → Agent 控制指令
 每次 URL 播放使用独立的 `playback_id`。助手在 `playback_state` 中原样返回。ACK 仅确认已下发播放，匹配的 `finished` 才确认结束。
 - **`interrupt`**：`{ "dialog_id": "...", "mode": "soft" | "hard" }`（`soft`=`mphelper pause`，`hard`=重启 `mico_aivs_lab`）
-- **`speak`**：`{ "text": "...", "dialog_id": "...", "interrupt_first": true }`
+- **`speak`**：`{ "text": "...", "dialog_id": "...", "interrupt_first": true, "voice": "XiaoMi_M88" }`。`voice` 可选；仅当设备 `speaker_caps.native_tts.per_request_voice` 为真且该音色在 `voices` 列表中时使用，否则由音箱回退默认音色。
 - **`play_url`**：`{ "url": "http://...", "dialog_id": "...", "interrupt_first": true }`
 - **`playback_ctrl`**：`{ "action": "play" | "pause" | "get_status" }`
 - **`send_udp`** 使用 `{"address":"192.168.1.255","port":9000,"payload":[1,2,255]}`。音箱助手发送一份 UDP 数据报并返回命令确认。
+- **`set_input_mode`**：`{ "mode": "local" | "audio_stream" }`，服务端按高层行为模式控制音箱输入；具体采集后端与失败回滚由 agent 内部选择。
+- **`audio_capture_start` / `audio_capture_stop`**：`{ "session_id": "...", "duplex": "full" | "half" }`（`duplex` 可省略，缺省使用音箱助手的能力偏好），服务端按双向音频会话控制音箱采集；全双工需回声消除采集，启动失败时服务端自动回退半双工。agent 自主选择采集实现并上报行为级 `speaker_caps.audio_session` 能力
 - **`stream_start`**：`{ "stream_id": 1001, "sample_rate": 24000, "channels": 1, "format": "S16_LE", "interrupt_first": true }`
 - **`stream_end`**：`{ "stream_id": 1001 }`（关闭 `aplay` stdin 优雅播完）
 - **`stream_cancel`**：`{ "stream_id": 1001 }`（立即 `kill` `aplay` 进程）
@@ -104,7 +106,7 @@ regex = ["^播放(.+)$"]
 # 标准 JSON Schema 定义
 ```
 
-清单顶层的 `permissions` 为可选字符串数组，省略即为空。当前 Core 定义七种额外权限：`proactive`（主动操作）、`play_media`（持久媒体播放）、`media_control`（暂停、恢复、停止）、`set_volume`（音量控制）、`send_udp`（局域网 UDP 发包）、`pcm_stream`（实时 PCM 播放）、`compose`（组合调用：调用其他技能或发送 HTTP 请求）。声明不等于授权，各调用场景及权限组合见[技能开发指南](SKILL_DEV_GUIDE.md#21-permissions-可选值)。
+清单顶层的 `permissions` 为可选字符串数组，省略即为空。当前 Core 定义八种额外权限：`proactive`（主动操作）、`play_media`（持久媒体播放）、`media_control`（暂停、恢复、停止）、`set_volume`（音量控制）、`send_udp`（局域网 UDP 发包）、`pcm_stream`（实时 PCM 播放）、`realtime_audio`（双向音频会话）、`compose`（组合调用：调用其他技能或发送 HTTP 请求）。声明不等于授权，各调用场景及权限组合见[技能开发指南](SKILL_DEV_GUIDE.md#21-permissions-可选值)。
 
 ### 2.3 Core 注入给 Skill 进程的环境变量
 - `XA_SKILL_ID`：当前 Skill ID
@@ -121,7 +123,7 @@ regex = ["^播放(.+)$"]
 | 接口 | 请求 | 成功响应 |
 | --- | --- | --- |
 | `GET /health` | 无请求体 | `{"status":"ok","skill_id":"rules"}`，可附加 `dynamic_triggers`，与下文 `PUT /triggers` 同形 |
-| `POST /invoke/voice` | 当前设备的一轮语音 | 必填 `handled`，按需返回动作和追问意图 |
+| `POST /invoke/voice` | 当前设备的一轮语音 | 必填 `handled`，按需返回动作和追问意图；唯一动作 `open_audio_session` 时核心另连接 `GET /invoke/audio` WebSocket 建立双向音频会话；`audio.output.done` 排空当前播放，`audio.output.cancel` 立即打断播放 |
 | `POST /invoke/media` | 当前或刚失去焦点的媒体会话事件 | `{"actions":[]}` 或一个 `play_media` 动作 |
 | `POST /invoke/event` | 订阅的普通播放事件 | `{"actions":[]}` 或针对事件音箱的动作数组 |
 | `POST /invoke/cron` | 清单中到期的定时任务 | `{"actions":[]}` 或目标音箱和动作数组 |
@@ -206,7 +208,7 @@ expr = "0 * * * * *"
 
 | 动作 | 参数和行为 | 需要的权限 |
 | --- | --- | --- |
-| `speak` | `text` 为非空文字，可带 `expect_reply` | 基础回复 |
+| `speak` | `text` 为非空文字，可带 `expect_reply` 和可选 `voice`（需设备上报 `speaker_caps.native_tts.per_request_voice`） | 基础回复 |
 | `play_audio` | `source` 指向一段前台回复，可带 `expect_reply` | 基础回复 |
 | `play_media` | `source` 必填，可带 `title`、`duration_sec`、`seek_ms`、`resumable`（默认 true），只能放最后 | `play_media` |
 | `pause`、`resume`、`stop` | 暂停、恢复、停止。恢复和停止只能放最后 | `media_control` |

@@ -3144,10 +3144,7 @@ mod tests {
             (24_000, 3, "S16_LE"),
             (24_000, 1, "FLOAT_LE"),
         ] {
-            assert!(bind(AudioSource::pcm_stream(
-                "pcm-1", rate, channels, format
-            ))
-            .is_err());
+            assert!(bind(AudioSource::pcm_stream("pcm-1", rate, channels, format)).is_err());
         }
         let bound = bind(AudioSource::pcm_stream("pcm-1_2", 24_000, 1, "S16_LE")).unwrap();
         assert!(matches!(
@@ -3379,7 +3376,11 @@ mod tests {
         let reply = |text: String, expect_reply: Option<xa_skill_protocol::ExpectReply>| {
             VoiceInvokeResponse {
                 handled: true,
-                actions: vec![VoiceAction::Speak { text, expect_reply }],
+                actions: vec![VoiceAction::Speak {
+                    text,
+                    voice: None,
+                    expect_reply,
+                }],
             }
         };
         let response = match req.text.as_str() {
@@ -3514,6 +3515,7 @@ mod tests {
             text: text.into(),
         };
         let speak = |text: &str| VoiceAction::Speak {
+            voice: None,
             text: text.into(),
             expect_reply: None,
         };
@@ -3534,6 +3536,7 @@ mod tests {
         assert_eq!(
             steps[1].action,
             VoiceAction::Speak {
+                voice: None,
                 text: "目标：hello".into(),
                 expect_reply: None
             }

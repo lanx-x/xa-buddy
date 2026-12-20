@@ -82,10 +82,9 @@ pub enum BackendEvent {
         name: String,
         detail: String,
     },
-    InputProviderStatus {
+    InputModeStatus {
         device_id: String,
-        requested: String,
-        active: String,
+        mode: xa_speaker_types::VoiceInputMode,
         detail: String,
     },
     AudioUplinkStart {
@@ -110,6 +109,8 @@ pub enum BackendEvent {
 #[derive(Debug, Clone)]
 pub struct SpeakCmd {
     pub text: String,
+    /// Optional per-utterance native TTS voice id.
+    pub voice: Option<String>,
     pub meta: RoutingMeta,
     pub interrupt_first: bool,
 }
@@ -148,10 +149,7 @@ struct StreamAckGuard {
 
 impl Drop for StreamAckGuard {
     fn drop(&mut self) {
-        let mut pending = self
-            .pending_acks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(&self.msg_id);
     }
 }
@@ -220,7 +218,7 @@ impl PcmStreamHandle {
                 "stream completion waiter dropped".into(),
             )),
             Err(_) => Err(BackendError::Timeout(
-                PCM_STREAM_FINISH_TIMEOUT.as_millis() as u64,
+                PCM_STREAM_FINISH_TIMEOUT.as_millis() as u64
             )),
         };
         if result.is_ok() {
@@ -294,6 +292,20 @@ pub trait SpeakerBackend: Send + Sync {
         Err(BackendError::Unsupported("send_udp".into()))
     }
     async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle>;
+
+    /// Ask the speaker to start microphone capture for a bidirectional audio session.
+    async fn audio_capture_start(
+        &self,
+        _session_id: &str,
+        _duplex: Option<xa_agent_protocol::AudioDuplex>,
+    ) -> BackendResult<()> {
+        Err(BackendError::Unsupported("audio_capture".into()))
+    }
+
+    /// Ask the speaker to stop audio-session microphone capture.
+    async fn audio_capture_stop(&self, _session_id: &str) -> BackendResult<()> {
+        Ok(())
+    }
     async fn sync_voice_triggers(
         &self,
         _keywords: Vec<String>,
@@ -313,11 +325,7 @@ pub trait SpeakerBackend: Send + Sync {
     async fn dialog_finished(&self, _dialog_id: String, _handled: bool) -> BackendResult<()> {
         Ok(())
     }
-    async fn set_input_provider(
-        &self,
-        _provider_id: String,
-        _params: serde_json::Value,
-    ) -> BackendResult<()> {
+    async fn set_input_mode(&self, _mode: xa_speaker_types::VoiceInputMode) -> BackendResult<()> {
         Ok(())
     }
     async fn set_indicator(&self, _state: xa_agent_protocol::IndicatorState) -> BackendResult<()> {

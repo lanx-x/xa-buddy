@@ -288,6 +288,7 @@ impl SpeakerBackend for AgentBackend {
                     meta: cmd.meta,
                     text: cmd.text,
                     interrupt_first: cmd.interrupt_first,
+                    voice: cmd.voice,
                 },
                 SPEAK_ACK_TIMEOUT,
             )
@@ -390,19 +391,9 @@ impl SpeakerBackend for AgentBackend {
             .await
     }
 
-    async fn set_input_provider(
-        &self,
-        provider_id: String,
-        params: serde_json::Value,
-    ) -> BackendResult<()> {
+    async fn set_input_mode(&self, mode: xa_speaker_types::VoiceInputMode) -> BackendResult<()> {
         self.shared
-            .send_command_wait_ack(
-                ServerMessage::SetInputProvider {
-                    provider_id,
-                    params,
-                },
-                Duration::from_secs(15),
-            )
+            .send_command_wait_ack(ServerMessage::SetInputMode { mode }, Duration::from_secs(15))
             .await
     }
 
@@ -433,6 +424,33 @@ impl SpeakerBackend for AgentBackend {
     async fn enter_standby(&self) -> BackendResult<()> {
         self.shared
             .send_command_wait_ack(ServerMessage::EnterStandby, Duration::from_secs(5))
+            .await
+    }
+
+    async fn audio_capture_start(
+        &self,
+        session_id: &str,
+        duplex: Option<xa_agent_protocol::AudioDuplex>,
+    ) -> BackendResult<()> {
+        self.shared
+            .send_command_wait_ack(
+                ServerMessage::AudioCaptureStart {
+                    session_id: session_id.to_string(),
+                    duplex,
+                },
+                DEFAULT_ACK_TIMEOUT,
+            )
+            .await
+    }
+
+    async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
+        self.shared
+            .send_command_wait_ack(
+                ServerMessage::AudioCaptureStop {
+                    session_id: session_id.to_string(),
+                },
+                DEFAULT_ACK_TIMEOUT,
+            )
             .await
     }
 
@@ -715,15 +733,10 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
                 detail,
             });
         }
-        AgentMessage::InputProviderStatus {
-            requested,
-            active,
-            detail,
-        } => {
-            let _ = shared.event_tx.send(BackendEvent::InputProviderStatus {
+        AgentMessage::InputModeStatus { mode, detail } => {
+            let _ = shared.event_tx.send(BackendEvent::InputModeStatus {
                 device_id: shared.device_id.clone(),
-                requested,
-                active,
+                mode,
                 detail,
             });
         }

@@ -50,10 +50,9 @@ pub struct SpeakerConfig {
     pub bindings: Vec<BackendBinding>,
     #[serde(default)]
     pub model: String,
+    /// Per-device native TTS voice override; None means use the speaker's own default voice.
     #[serde(default)]
-    pub input_provider_id: Option<String>,
-    #[serde(default)]
-    pub input_provider_params: serde_json::Value,
+    pub tts_voice: Option<String>,
     #[serde(default)]
     pub sn: Option<String>,
     #[serde(default)]

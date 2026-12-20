@@ -5,32 +5,26 @@ import { voiceEngineApplicability } from '../src/voiceEngineApplicability.ts'
 const speaker = overrides => ({
   online: true,
   mode: 'agent',
-  input_provider_id: 'xiaomi_aec_uplink',
-  input_provider_active: 'xiaomi_aec_uplink',
-  speaker_caps: { inputs: [
-    { id: 'xiaomi_aec_uplink', kind: 'audio_stream' },
-    { id: 'xiaomi_aivs_hook', kind: 'transcript' },
-  ] },
+  voice_input_mode: 'audio_stream',
   ...overrides,
 })
 
-test('only online Agent devices with active audio streaming are applicable', () => {
+test('only online Agent devices with audio-stream mode are applicable', () => {
   assert.deepEqual(voiceEngineApplicability([
     speaker({}),
     speaker({ mode: 'cloud' }),
     speaker({ online: false }),
-    speaker({ input_provider_active: 'xiaomi_aivs_hook' }),
-    speaker({ input_provider_active: null }),
+    speaker({ voice_input_mode: 'local' }),
+    speaker({ voice_input_mode: null }),
   ]), { applicable: 1, total: 5 })
 })
 
-test('generic audio uplinks also use the independent voice engine', () => {
+test('local transcript fallback is not applicable to xa-voice', () => {
   assert.deepEqual(voiceEngineApplicability([
-    speaker({ input_provider_active: 'pcm_uplink', speaker_caps: { inputs: [{ id: 'pcm_uplink', kind: 'audio_stream' }] } }),
-  ]), { applicable: 1, total: 1 })
+    speaker({ voice_input_mode: 'local' }),
+  ]), { applicable: 0, total: 1 })
 })
 
-test('empty and fallback-only devices do not produce an applicable device', () => {
+test('empty devices do not produce an applicable device', () => {
   assert.deepEqual(voiceEngineApplicability([]), { applicable: 0, total: 0 })
-  assert.deepEqual(voiceEngineApplicability([speaker({ input_provider_active: 'xiaomi_log_poll' })]), { applicable: 0, total: 1 })
 })

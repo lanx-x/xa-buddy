@@ -11,6 +11,7 @@ use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::{debug, info, warn};
 use xa_agent_protocol::{
     AgentMessage, DeviceInfo, Envelope, PcmFrame, PlaybackAction, PlaybackEvent, ServerMessage,
+    VoiceInputMode,
 };
 
 use crate::config::{AgentConfig, ServerConfig};
@@ -71,9 +72,7 @@ impl StandbyController {
         if st.active {
             return Ok(());
         }
-        self.inputs
-            .switch_to(self.platform.default_input_id(), serde_json::Value::Null)
-            .await?;
+        self.inputs.switch_mode(VoiceInputMode::Local).await?;
         let (tx, rx) = watch::channel(false);
         let handle = executor::spawn_playback_monitor(
             self.platform.media_control(),
@@ -126,8 +125,15 @@ pub struct AgentRuntime {
     pub standby: Arc<StandbyController>,
     pub event_tx: broadcast::Sender<AgentMessage>,
     pub audio_uplink_tx: broadcast::Sender<Vec<u8>>,
+    pub input_sink: crate::platform::InputSink,
+    pub audio_capture: Arc<AsyncMutex<Option<AudioCaptureEntry>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown: watch::Receiver<bool>,
+}
+
+pub struct AudioCaptureEntry {
+    session_id: String,
+    dedicated: Option<Arc<dyn crate::platform::VoiceInput>>,
 }
 
 impl AgentRuntime {
@@ -139,6 +145,110 @@ impl AgentRuntime {
     ) -> anyhow::Result<()> {
         self.standby.playback.send_replace(None);
         self.platform.audio_output().stop_all(dialog_id, mode).await
+    }
+
+    async fn start_audio_capture(
+        &self,
+        session_id: &str,
+        requested_duplex: Option<xa_agent_protocol::AudioDuplex>,
+    ) -> anyhow::Result<()> {
+        use xa_agent_protocol::AudioDuplex;
+
+        let mut state = self.audio_capture.lock().await;
+        if let Some(entry) = state.as_ref() {
+            if entry.session_id == session_id {
+                return Ok(());
+            }
+            anyhow::bail!("另一个双向音频会话正在使用麦克风");
+        }
+        let desired = requested_duplex.unwrap_or_else(|| self.platform.audio_session_capability().duplex);
+        let preferred = self.platform.audio_capture_ids(desired);
+        if self.inputs.active_is_audio_stream().await {
+            let (_, active_id, _) = self.inputs.current_status().await;
+            let can_reuse = match desired {
+                AudioDuplex::Half => true,
+                AudioDuplex::Full => preferred
+                    .first()
+                    .is_some_and(|preferred_id| *preferred_id == active_id),
+            };
+            if can_reuse {
+                *state = Some(AudioCaptureEntry {
+                    session_id: session_id.to_string(),
+                    dedicated: None,
+                });
+                info!(
+                    session_id,
+                    provider = %active_id,
+                    duplex = ?desired,
+                    "audio session reusing active audio-stream uplink"
+                );
+                return Ok(());
+            }
+        }
+
+        let mut last_error = None;
+        for provider_id in preferred {
+            let Some(provider) = self
+                .platform
+                .voice_inputs()
+                .into_iter()
+                .find(|input| input.descriptor().id == provider_id)
+            else {
+                continue;
+            };
+            match provider
+                .start(self.input_sink.clone(), serde_json::Value::Null)
+                .await
+            {
+                Ok(detail) => {
+                    *state = Some(AudioCaptureEntry {
+                        session_id: session_id.to_string(),
+                        dedicated: Some(provider),
+                    });
+                    info!(
+                        session_id,
+                        provider = %provider_id,
+                        duplex = ?desired,
+                        %detail,
+                        "audio session dedicated capture started"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!(
+                        session_id,
+                        provider = %provider_id,
+                        duplex = ?desired,
+                        error = %err,
+                        "audio session capture provider failed"
+                    );
+                    let _ = provider.stop().await;
+                    last_error = Some(format!("{provider_id}: {err}"));
+                }
+            }
+        }
+        let suffix = last_error
+            .map(|err| format!(" ({err})"))
+            .unwrap_or_default();
+        anyhow::bail!("当前音箱不支持双向音频采集{suffix}")
+    }
+
+    async fn stop_audio_capture(&self, session_id: Option<&str>) {
+        let mut state = self.audio_capture.lock().await;
+        let matches = state
+            .as_ref()
+            .is_some_and(|entry| session_id.is_none_or(|id| entry.session_id == id));
+        if !matches {
+            return;
+        }
+        if let Some(entry) = state.take() {
+            if let Some(provider) = entry.dedicated {
+                if let Err(err) = provider.stop().await {
+                    warn!(session_id = %entry.session_id, error = %err, "failed to stop audio session capture");
+                }
+            }
+            info!(session_id = %entry.session_id, "audio session capture stopped");
+        }
     }
 
     async fn execute_queued_command(
@@ -154,6 +264,7 @@ impl AgentRuntime {
                 meta,
                 text,
                 interrupt_first,
+                voice,
             } => {
                 if interrupt_first {
                     if let Err(err) = self
@@ -168,7 +279,11 @@ impl AgentRuntime {
                         dialog_id: meta.dialog_id.as_deref(),
                     })
                     .await;
-                let res = self.platform.audio_output().speak_native(&text).await;
+                let res = self
+                    .platform
+                    .audio_output()
+                    .speak_native_with_voice(&text, voice.as_deref())
+                    .await;
                 if !send_ack(out_tx, reply_to, res) {
                     let _ = session_cancel_tx.send(true);
                 }
@@ -399,13 +514,11 @@ where
             anyhow::bail!("writer closed before sending hello on {label}");
         }
     }
-    let (requested, active, detail) = runtime.inputs.current_status().await;
-    if !active.is_empty() {
-        if let Some(status_msg) = encode_agent_msg(AgentMessage::InputProviderStatus {
-            requested,
-            active,
-            detail,
-        }) {
+    let (mode, detail) = runtime.inputs.current_mode_status().await;
+    if !detail.is_empty() {
+        if let Some(status_msg) =
+            encode_agent_msg(AgentMessage::InputModeStatus { mode, detail })
+        {
             let _ = out_tx.try_send(status_msg);
         }
     }
@@ -601,6 +714,7 @@ where
         let _ = writer_handle.await;
     }
 
+    runtime.stop_audio_capture(None).await;
     runtime
         .inputs
         .notify(DialogSignal::VoiceCapture { active: false })
@@ -731,16 +845,17 @@ async fn handle_incoming_text(
                 .await;
             send_ack(out_tx, reply_to, Ok(()))
         }
-        ServerMessage::SetInputProvider {
-            provider_id,
-            params,
-        } => {
-            let res = runtime
-                .inputs
-                .switch_to(&provider_id, params)
-                .await
-                .map(|_| ());
+        ServerMessage::SetInputMode { mode } => {
+            let res = runtime.inputs.switch_mode(mode).await.map(|_| ());
             send_ack(out_tx, reply_to, res)
+        }
+        ServerMessage::AudioCaptureStart { session_id, duplex } => {
+            let res = runtime.start_audio_capture(&session_id, duplex).await;
+            send_ack(out_tx, reply_to, res)
+        }
+        ServerMessage::AudioCaptureStop { session_id } => {
+            runtime.stop_audio_capture(Some(&session_id)).await;
+            send_ack(out_tx, reply_to, Ok(()))
         }
         ServerMessage::SetIndicator { state } => {
             let res = runtime.platform.set_indicator(state).await;
@@ -748,6 +863,7 @@ async fn handle_incoming_text(
         }
         ServerMessage::Activate => send_ack(out_tx, reply_to, runtime.standby.activate().await),
         ServerMessage::EnterStandby => {
+            runtime.stop_audio_capture(None).await;
             runtime.standby.enter_standby("requested by server").await;
             send_ack(out_tx, reply_to, Ok(()))
         }

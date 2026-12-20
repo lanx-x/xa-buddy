@@ -9,6 +9,7 @@ const permissionInfo: Record<string, [string, string]> = {
   set_volume: ['音量控制', '允许技能修改音箱音量。'],
   send_udp: ['局域网发包', '允许通过服务器或音箱向局域网设备发送 UDP 数据。'],
   pcm_stream: ['实时音频', '允许技能建立实时 PCM 音频播放通道。'],
+  realtime_audio: ['双向音频会话', '允许技能接收音箱麦克风音频并向音箱发送实时音频，实现连续实时语音对话。'],
   compose: ['组合调用', '允许技能在语音响应中调用其他已安装技能或发送 HTTP 步骤，并按各自授权执行动作。'],
 }
 
@@ -20,11 +21,42 @@ export function missingPermissions(skill: SkillSummary) {
   return requestedPermissions(skill).filter(p => !skill.granted_permissions.includes(p))
 }
 
+export function permissionLabel(permission: string) {
+  return permissionInfo[permission]?.[0] ?? permission
+}
+
 export function PermissionStatus({ skill }: { skill: SkillSummary }) {
-  const missing = missingPermissions(skill).length
-  return missing > 0 ? (
-    <span className="text-[11px] font-medium text-amber-700">{missing} 项未授权</span>
-  ) : null
+  const missing = missingPermissions(skill)
+  if (!missing.length) return null
+  const labels = missing.map(permissionLabel)
+  const summary = missing.length <= 2
+    ? labels.join('、')
+    : `${labels.slice(0, 2).join('、')} 等 ${missing.length} 项`
+  return (
+    <span
+      title={`未授权：${labels.join('、')}`}
+      className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200 font-semibold"
+    >
+      未授权：{summary}
+    </span>
+  )
+}
+
+export function PermissionWarning({ skill, onAuthorize }: {
+  skill: SkillSummary
+  onAuthorize: () => void
+}) {
+  const missing = missingPermissions(skill)
+  if (!missing.length) return null
+  const labels = missing.map(permissionLabel).join('、')
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/50 dark:border-amber-800 dark:text-amber-200">
+      <span className="min-w-0 flex-1 leading-relaxed">
+        该技能声明了权限但尚未授权：<strong>{labels}</strong>，相关功能会被拒绝。
+      </span>
+      <button type="button" className="xa-action secondary sm" onClick={onAuthorize}>去授权</button>
+    </div>
+  )
 }
 
 export function PermissionButton({ skill, onClick }: { skill: SkillSummary; onClick: () => void }) {

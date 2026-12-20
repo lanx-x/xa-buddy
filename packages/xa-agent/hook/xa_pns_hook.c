@@ -2,8 +2,10 @@
  * xa_pns_hook.c - Lightweight LD_PRELOAD hook for Xiaomi LX06 /usr/bin/mipns-xiaomi.
  *
  * Intercepts `xaudio_wrapper_wakeup` inside `libxaudio_engine.so` to tap the
- * post-AEC + 6-mic-beamformed + noise-suppressed + AGC 16kHz 1ch S16_LE PCM
+ * post-AEC + 6-mic-beamformed + noise-suppressed + AGC 16kHz S16_LE PCM
  * stream and forward it non-blockingly over a Unix datagram socket to xa-agent.
+ * On LX06 each callback buffer is 2-channel planar (two 160-sample planes per
+ * 10 ms); xa-agent extracts the first channel and declares 16k mono upstream.
  *
  * Strictly fail-open: if xa-agent is not listening, sendto() returns immediately
  * (~1us) and mipns-xiaomi continues uninterrupted.

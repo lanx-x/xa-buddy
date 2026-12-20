@@ -13,13 +13,13 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 #[cfg(target_os = "linux")]
-use tracing::{info, warn};
+use tracing::info;
 #[cfg(target_os = "linux")]
 use xa_agent_protocol::{AgentMessage, PcmFrame};
 use xa_agent_protocol::{
-    DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability, PlaybackStatus,
+    DeviceInfo, InterruptMode, OutputCapability, PlaybackStatus,
     SpeakerCapabilities,
 };
 
@@ -27,7 +27,8 @@ use crate::config::AgentConfig;
 use crate::executor::{PcmStreamManager, SpeakerExecutor};
 use crate::hook_bridge::AivsHookBridge;
 use crate::platform::{
-    AudioOutput, DialogSignal, InputSink, MediaControl, SpeakerPlatform, VoiceInput,
+    AudioOutput, DialogSignal, InputKind, InputProviderDesc, InputSink, MediaControl,
+    SpeakerPlatform, VoiceInput,
 };
 use crate::platforms::generic_linux::AlsaUplinkInput;
 use crate::suppress::{DialogSuppressor, LocalTriggerMatcher};
@@ -73,11 +74,7 @@ impl VoiceInput for XiaomiLogPollInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "xiaomi_log_poll".to_string(),
-            label: "小爱语音监听".to_string(),
-            description: "从音箱记录中读取指令。小爱和技能可能同时回答。"
-                .to_string(),
             kind: InputKind::Transcript,
-            diagram_svg: Some(XIAOMI_LOG_POLL_SVG.to_string()),
         }
     }
 
@@ -166,10 +163,7 @@ impl VoiceInput for XiaomiAivsHookInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "xiaomi_aivs_hook".to_string(),
-            label: "小爱语音接管".to_string(),
-            description: "使用小爱的语音识别，匹配的指令由技能优先回答。".to_string(),
             kind: InputKind::Transcript,
-            diagram_svg: Some(XIAOMI_AIVS_HOOK_SVG.to_string()),
         }
     }
 
@@ -178,15 +172,21 @@ impl VoiceInput for XiaomiAivsHookInput {
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = self
             .bridge
-            .spawn_event_listener(sink.event_tx.clone(), sink.dedup, stop_rx);
+            .spawn_event_listener(sink.event_tx.clone(), sink.dedup, stop_rx)
+            .await?;
         *self.task.lock().await = Some(RunningTask { stop_tx, handle });
 
         if self.bridge.activate(&sink.event_tx).await {
-            Ok("embedded xa-aivs-hook.so active in mico_aivs_lab".to_string())
-        } else {
-            self.stop().await?;
-            bail!("embedded xa-aivs-hook.so unavailable or unsupported on this firmware");
+            if self.bridge.wait_ready(Duration::from_millis(2000)).await {
+                return Ok(
+                    "embedded xa-aivs-hook.so active in mico_aivs_lab (handshake ok)"
+                        .to_string(),
+                );
+            }
+            warn!("embedded xa-aivs-hook.so loaded but hook_ready handshake timed out; rolling back");
         }
+        self.stop().await?;
+        bail!("embedded xa-aivs-hook.so unavailable, failed to load, or handshake failed");
     }
 
     async fn stop(&self) -> Result<()> {
@@ -209,6 +209,10 @@ impl VoiceInput for XiaomiAivsHookInput {
             }
             _ => {}
         }
+    }
+
+    async fn health_check(&self) -> Result<()> {
+        self.bridge.health_check()
     }
 }
 
@@ -236,6 +240,95 @@ const PNS_HOOK_INIT_PATH: &str = "/tmp/xa-agent/pns.init";
 #[cfg(target_os = "linux")]
 static NEXT_AEC_STREAM_ID: AtomicU32 = AtomicU32::new(2000);
 
+/// Layout of one `xaudio_wrapper_wakeup` PCM datagram from `mipns-xiaomi`.
+///
+/// On LX06 each 10 ms `WakeupProcess` buffer has `num_samples = 320` values:
+/// two planar 16 kHz channels of 160 samples each. Channel 1 carries a scaled
+/// copy of channel 0, so treating all 320 values as one mono 20 ms frame both
+/// doubles the byte rate and introduces a 10 ms phase/gain discontinuity every
+/// frame. Other firmware builds may pass a plain mono buffer; detect that once
+/// and pass it through unchanged.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PnsAecLayout {
+    PlanarStereo,
+    Mono,
+}
+
+const MONO_SWITCH_FRAMES: u8 = 8;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct PnsAecDecoder {
+    layout: PnsAecLayout,
+    mono_votes: u8,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PnsAecDecoder {
+    fn new() -> Self {
+        Self {
+            layout: PnsAecLayout::PlanarStereo,
+            mono_votes: 0,
+        }
+    }
+
+    fn decode(&mut self, pcm: &[u8]) -> Vec<u8> {
+        let samples = pcm.len() / 2;
+        if self.layout == PnsAecLayout::PlanarStereo && samples >= 32 && samples % 2 == 0 {
+            let (first, second) = pcm.split_at(samples * 2 / 2);
+            match detect_planar_duplicate(first, second) {
+                Some(true) => self.mono_votes = 0,
+                Some(false) => {
+                    self.mono_votes = self.mono_votes.saturating_add(1);
+                    if self.mono_votes >= MONO_SWITCH_FRAMES {
+                        warn!(
+                            frames = self.mono_votes,
+                            "PNS wakeup PCM layout does not look like planar stereo; falling back to mono"
+                        );
+                        self.layout = PnsAecLayout::Mono;
+                    }
+                }
+                None => {}
+            }
+        }
+        match self.layout {
+            PnsAecLayout::PlanarStereo if pcm.len() % 4 == 0 => pcm[..pcm.len() / 2].to_vec(),
+            _ => pcm.to_vec(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_planar_duplicate(first: &[u8], second: &[u8]) -> Option<bool> {
+    if first.len() != second.len() || first.len() < 8 {
+        return None;
+    }
+    let mut energy_a = 0i64;
+    let mut energy_b = 0i64;
+    let mut dot = 0i64;
+    for (a, b) in first
+        .chunks_exact(2)
+        .zip(second.chunks_exact(2))
+    {
+        let a = i16::from_le_bytes([a[0], a[1]]) as i64;
+        let b = i16::from_le_bytes([b[0], b[1]]) as i64;
+        energy_a += a * a;
+        energy_b += b * b;
+        dot += a * b;
+    }
+    let samples = (first.len() / 2) as i64;
+    if energy_a / samples < 100 || energy_b / samples < 100 || dot <= 0 {
+        // Silence or numerically ambiguous frame; keep the current layout.
+        return None;
+    }
+    let denom = ((energy_a as f64) * (energy_b as f64)).sqrt();
+    // Planar channels carry the same mic/beam signal at different gains, so they are
+    // normally >0.999 correlated. AGC attack transients can briefly dip correlation
+    // (~0.94 observed on speech onsets); only unrelated streams should look mono.
+    Some((dot as f64) / denom > 0.5)
+}
+
 pub struct XiaomiAecUplinkInput {
     task: Mutex<Option<RunningTask>>,
 }
@@ -253,10 +346,7 @@ impl VoiceInput for XiaomiAecUplinkInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "xiaomi_aec_uplink".to_string(),
-            label: "独立语音识别".to_string(),
-            description: "使用自建语音引擎，支持自定义唤醒词。".to_string(),
             kind: InputKind::AudioStream,
-            diagram_svg: Some(XIAOMI_AEC_UPLINK_SVG.to_string()),
         }
     }
 
@@ -298,6 +388,7 @@ impl VoiceInput for XiaomiAecUplinkInput {
 
             let (stop_tx, mut stop_rx) = watch::channel(false);
             let handle = tokio::spawn(async move {
+                let mut decoder = PnsAecDecoder::new();
                 let mut buf = vec![0u8; 8192];
                 loop {
                     tokio::select! {
@@ -310,7 +401,8 @@ impl VoiceInput for XiaomiAecUplinkInput {
                         res = socket.recv(&mut buf) => {
                             match res {
                                 Ok(n) if n > 0 => {
-                                    let frame = PcmFrame::new(stream_id, buf[..n].to_vec()).encode();
+                                    let pcm = decoder.decode(&buf[..n]);
+                                    let frame = PcmFrame::new(stream_id, pcm).encode();
                                     let _ = sink.audio_uplink_tx.send(frame);
                                 }
                                 Ok(_) => {}
@@ -329,7 +421,7 @@ impl VoiceInput for XiaomiAecUplinkInput {
             });
 
             *self.task.lock().await = Some(RunningTask { stop_tx, handle });
-            let detail = format!("mipns-xiaomi pid={pid} -> 16000Hz 1ch S16_LE (AEC+BF+AGC)");
+            let detail = format!("mipns-xiaomi pid={pid} -> 16000Hz mono S16_LE (AEC+BF+AGC)");
             info!(%detail, "xiaomi_aec_uplink started");
             Ok(detail)
         }
@@ -492,6 +584,26 @@ fn inject_pns_ld_preload(stock_init: &str, so_path: &str) -> Option<String> {
     }
 }
 
+/// Read-only check whether the embedded mipns-xiaomi AEC hook can be installed
+/// on this firmware. Actual load/handshake is verified when an audio session
+/// starts; if that fails the server automatically falls back to half-duplex.
+fn xiaomi_aec_full_duplex_supported() -> bool {
+    #[cfg(all(target_os = "linux", has_embedded_pns_hook))]
+    {
+        if EMBEDDED_PNS_HOOK_SO.is_none() {
+            return false;
+        }
+        let Ok(stock_init) = std::fs::read_to_string(PNS_STOCK_INIT_PATH) else {
+            return false;
+        };
+        return inject_pns_ld_preload(&stock_init, PNS_HOOK_SO_PATH).is_some();
+    }
+    #[cfg(not(all(target_os = "linux", has_embedded_pns_hook)))]
+    {
+        false
+    }
+}
+
 // ============================================================================
 // 3. XiaomiAudioOutput & XiaomiMediaControl
 // ============================================================================
@@ -521,27 +633,50 @@ impl AudioOutput for XiaomiAudioOutput {
     }
 
     async fn speak_native(&self, text: &str) -> Result<()> {
+        self.speak_native_retry(text, None).await
+    }
+
+    async fn speak_native_with_voice(&self, text: &str, voice: Option<&str>) -> Result<()> {
+        let voice = voice.map(str::trim).filter(|voice| !voice.is_empty());
+        let Some(voice) = voice else {
+            return self.speak_native(text).await;
+        };
+        match self.speak_native_retry(text, Some(voice)).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                tracing::warn!(
+                    %voice,
+                    error = %err,
+                    "native TTS voice request failed; falling back to default voice"
+                );
+                self.speak_native_retry(text, None).await
+            }
+        }
+    }
+
+    async fn play_url(&self, url: &str) -> Result<()> {
+        self.executor.play_url(url).await
+    }
+}
+
+impl XiaomiAudioOutput {
+    async fn speak_native_retry(&self, text: &str, voice: Option<&str>) -> Result<()> {
         let start_generation = self.executor.playback_generation();
         // Retry briefly in case mibrain was just restarted by a hard interrupt,
         // unless a newer playback/interrupt superseded this utterance.
         for attempt in 1..=3 {
-            match self.executor.speak(text).await {
+            match self.executor.speak_with_voice(text, voice).await {
                 Ok(()) => return Ok(()),
                 Err(err)
-                    if attempt < 3
-                        && self.executor.playback_generation() == start_generation =>
+                    if attempt < 3 && self.executor.playback_generation() == start_generation =>
                 {
-                    debug!(attempt, error = %err, "mibrain TTS failed transiently; retrying");
+                    debug!(attempt, voice = ?voice, error = %err, "mibrain TTS failed transiently; retrying");
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(err) => return Err(err),
             }
         }
         Ok(())
-    }
-
-    async fn play_url(&self, url: &str) -> Result<()> {
-        self.executor.play_url(url).await
     }
 }
 
@@ -636,9 +771,12 @@ impl SpeakerPlatform for XiaomiPlatform {
         let mut info = self.executor.read_device_info(id_override).await;
         info.vendor = self.vendor().to_string();
         info.speaker_caps = SpeakerCapabilities {
-                reopen_mic:true,capture_all:true,send_udp:true,
-            inputs: self.voice_inputs().iter().map(|i| i.descriptor()).collect(),
+            reopen_mic: true,
+            capture_all: true,
+            send_udp: true,
             outputs: self.output.capabilities(),
+            native_tts: self.executor.probe_native_tts_capability().await,
+            audio_session: Some(self.audio_session_capability()),
         };
         info
     }
@@ -654,6 +792,62 @@ impl SpeakerPlatform for XiaomiPlatform {
 
     fn default_input_id(&self) -> &'static str {
         self.default_input
+    }
+
+    fn auto_input_ids(&self) -> Vec<&'static str> {
+        if self.default_input == "xiaomi_aivs_hook" {
+            vec!["xiaomi_aivs_hook", "xiaomi_log_poll"]
+        } else {
+            vec!["xiaomi_log_poll"]
+        }
+    }
+
+    fn fallback_input_ids(&self, provider_id: &str) -> Vec<&'static str> {
+        match provider_id {
+            "xiaomi_aivs_hook" => vec!["xiaomi_log_poll"],
+            "xiaomi_aec_uplink" => {
+                if self.default_input == "xiaomi_aivs_hook" {
+                    vec!["pcm_uplink", "xiaomi_aivs_hook", "xiaomi_log_poll"]
+                } else {
+                    vec!["pcm_uplink", "xiaomi_log_poll"]
+                }
+            }
+            "pcm_uplink" => {
+                if self.default_input == "xiaomi_aivs_hook" {
+                    vec!["xiaomi_aivs_hook", "xiaomi_log_poll"]
+                } else {
+                    vec!["xiaomi_log_poll"]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn audio_session_capability(&self) -> xa_agent_protocol::AudioSessionCapability {
+        if xiaomi_aec_full_duplex_supported() {
+            xa_agent_protocol::AudioSessionCapability {
+                duplex: xa_agent_protocol::AudioDuplex::Full,
+                // AEC runs inside the speaker's native PNS pipeline; no separate
+                // playback reference stream is exposed to the server.
+                echo_reference: false,
+            }
+        } else {
+            xa_agent_protocol::AudioSessionCapability {
+                duplex: xa_agent_protocol::AudioDuplex::Half,
+                echo_reference: false,
+            }
+        }
+    }
+
+    fn audio_capture_ids(&self, duplex: xa_agent_protocol::AudioDuplex) -> Vec<&'static str> {
+        match duplex {
+            xa_agent_protocol::AudioDuplex::Full => vec!["xiaomi_aec_uplink"],
+            xa_agent_protocol::AudioDuplex::Half => vec!["pcm_uplink", "xiaomi_aec_uplink"],
+        }
+    }
+
+    fn continuous_audio_input_ids(&self) -> Vec<&'static str> {
+        vec!["xiaomi_aec_uplink", "pcm_uplink"]
     }
 
     fn audio_output(&self) -> Arc<dyn AudioOutput> {
@@ -770,75 +964,86 @@ async fn run_ubus_quiet(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// Platform-owned animated SVG flow diagrams (theme-aware via CSS variables)
-// ============================================================================
 
-const XIAOMI_LOG_POLL_SVG: &str = r##"<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
-  <rect x="4" y="18" width="60" height="38" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <text x="34" y="34" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
-  <text x="34" y="46" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">+ 原厂识别</text>
-  <!-- Top path: 原厂识别直接触发官方响应 -->
-  <path d="M64 26 L94 18 L192 18" fill="none" stroke="var(--sd-amber)" stroke-width="1.6"/>
-  <circle r="2.8" fill="var(--sd-amber)">
-    <animate attributeName="cx" values="66;94;190" keyTimes="0;0.24;1" dur="1.35s" repeatCount="indefinite"/>
-    <animate attributeName="cy" values="26;18;18" keyTimes="0;0.24;1" dur="1.35s" repeatCount="indefinite"/>
-  </circle>
-  <text x="142" y="13" text-anchor="middle" font-size="7.5" fill="var(--sd-amber)">直接播报</text>
-  <!-- Bottom path: 写日志 -> 本地轮询 -> 本地技能 -->
-  <path d="M64 48 L92 52" fill="none" stroke="var(--sd-muted)" stroke-width="1.5"/>
-  <rect x="92" y="34" width="62" height="34" rx="8" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <line x1="100" y1="43" x2="144" y2="43" stroke="var(--sd-muted)" stroke-width="1.8" stroke-linecap="round"/>
-  <line x1="100" y1="51" x2="138" y2="51" stroke="var(--sd-muted)" stroke-width="1.8" stroke-linecap="round"/>
-  <line x1="100" y1="59" x2="146" y2="59" stroke="var(--sd-muted)" stroke-width="1.8" stroke-linecap="round"/>
-  <rect x="98" y="39" width="50" height="4.5" rx="2.2" fill="var(--sd-accent)" opacity="0.55"><animate attributeName="y" values="39;58;39" dur="1.6s" repeatCount="indefinite"/></rect>
-  <text x="123" y="31" text-anchor="middle" font-size="7.2" fill="var(--sd-sub)">轮询日志</text>
-  <line x1="154" y1="52" x2="192" y2="52" stroke="var(--sd-accent)" stroke-width="1.6"/>
-  <circle r="2.8" cy="52" fill="var(--sd-accent)"><animate attributeName="cx" values="157;189" dur="1.35s" repeatCount="indefinite"/></circle>
-  <!-- Right side: 官方响应 vs 本地响应 抢答 -->
-  <rect x="192" y="6" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-amber)" stroke-width="1.3"/>
-  <text x="236" y="21" text-anchor="middle" font-size="8.5" font-weight="600" fill="var(--sd-amber)">官方响应</text>
-  <rect x="192" y="40" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.3"/>
-  <text x="236" y="55" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--sd-text)">本地技能响应</text>
-  <text x="236" y="37.5" text-anchor="middle" font-size="7.2" font-weight="700" fill="var(--sd-warn)">⇅ 两者抢答</text>
-</svg>"##;
+#[cfg(test)]
+mod pns_pcm_tests {
+    use super::*;
 
-const XIAOMI_AIVS_HOOK_SVG: &str = r##"<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
-  <rect x="4" y="14" width="60" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <text x="34" y="30" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
-  <text x="34" y="42" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">+ 原厂识别</text>
-  <line x1="64" y1="32" x2="96" y2="32" stroke="var(--sd-stroke)" stroke-width="1.6"/>
-  <circle r="3" cy="32" fill="var(--sd-stroke)"><animate attributeName="cx" values="67;93" dur="1.3s" repeatCount="indefinite"/></circle>
-  <rect x="96" y="10" width="68" height="44" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.6"/>
-  <text x="130" y="29" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">语音接管</text>
-  <text x="130" y="43" text-anchor="middle" font-size="7.5" font-weight="600" fill="var(--sd-accent)">按规则过滤</text>
-  <line x1="130" y1="54" x2="130" y2="65" stroke="var(--sd-warn)" stroke-width="1.4" stroke-dasharray="2 2"/>
-  <circle cx="130" cy="64" r="5" fill="var(--sd-warn)" opacity="0.22"><animate attributeName="r" values="4;6.5;4" dur="1.6s" repeatCount="indefinite"/></circle>
-  <path d="M127.5 61.5 L132.5 66.5 M132.5 61.5 L127.5 66.5" stroke="var(--sd-warn)" stroke-width="1.5" stroke-linecap="round"/>
-  <text x="140" y="67.5" font-size="7.5" fill="var(--sd-warn)">丢弃官方响应</text>
-  <line x1="164" y1="32" x2="212" y2="32" stroke="var(--sd-accent)" stroke-width="1.8"/>
-  <circle r="3.2" cy="32" fill="var(--sd-accent)"><animate attributeName="cx" values="167;209" dur="1.1s" repeatCount="indefinite"/></circle>
-  <rect x="212" y="14" width="68" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <text x="246" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">本地技能</text>
-  <text x="246" y="42" text-anchor="middle" font-size="7.5" fill="var(--sd-accent)">独占响应</text>
-</svg>"##;
+    fn sample_frame(first: &[i16], second: &[i16]) -> Vec<u8> {
+        first
+            .iter()
+            .chain(second.iter())
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect()
+    }
 
-const XIAOMI_AEC_UPLINK_SVG: &str = r##"<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
-  <rect x="4" y="12" width="64" height="42" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.6"/>
-  <text x="36" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
-  <text x="36" y="44" text-anchor="middle" font-size="7.5" font-weight="600" fill="var(--sd-accent)">纯净 AEC</text>
-  <rect x="78" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="8;24;8" dur="1.0s" repeatCount="indefinite"/><animate attributeName="y" values="29;21;29" dur="1.0s" repeatCount="indefinite"/></rect>
-  <rect x="86" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="20;8;20" dur="1.12s" repeatCount="indefinite"/><animate attributeName="y" values="23;29;23" dur="1.12s" repeatCount="indefinite"/></rect>
-  <rect x="94" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="8;24;8" dur="1.24s" repeatCount="indefinite"/><animate attributeName="y" values="29;21;29" dur="1.24s" repeatCount="indefinite"/></rect>
-  <rect x="102" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="20;8;20" dur="1.36s" repeatCount="indefinite"/><animate attributeName="y" values="23;29;23" dur="1.36s" repeatCount="indefinite"/></rect>
-  <rect x="110" y="25" width="4" height="16" rx="2" fill="var(--sd-accent)" opacity="0.9"><animate attributeName="height" values="8;24;8" dur="1.48s" repeatCount="indefinite"/><animate attributeName="y" values="29;21;29" dur="1.48s" repeatCount="indefinite"/></rect>
-  <text x="96" y="65" text-anchor="middle" font-size="7.5" fill="var(--sd-accent)">纯净音频流</text>
-  <rect x="124" y="12" width="82" height="42" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-stroke)" stroke-width="1.5"/>
-  <text x="165" y="30" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">第三方引擎</text>
-  <text x="165" y="44" text-anchor="middle" font-size="7.5" fill="var(--sd-accent)">独立唤醒+识别</text>
-  <line x1="206" y1="33" x2="228" y2="33" stroke="var(--sd-accent)" stroke-width="1.8"/>
-  <circle r="3" cy="33" fill="var(--sd-accent)"><animate attributeName="cx" values="209;225" dur="1.1s" repeatCount="indefinite"/></circle>
-  <rect x="228" y="15" width="52" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <text x="254" y="31" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">独立</text>
-  <text x="254" y="43" text-anchor="middle" font-size="8" fill="var(--sd-accent)">响应链路</text>
-</svg>"##;
+    #[test]
+    fn extracts_first_channel_from_planar_duplicate_frames() {
+        let first: Vec<i16> = (0..160).map(|i| ((i * 37) % 4000 - 2000) as i16).collect();
+        let second: Vec<i16> = first
+            .iter()
+            .map(|sample| (*sample as f32 * 2.2).round() as i16)
+            .collect();
+        let raw = sample_frame(&first, &second);
+        let mut decoder = PnsAecDecoder::new();
+        let decoded = decoder.decode(&raw);
+        assert_eq!(decoded.len(), 320);
+        assert_eq!(decoder.layout, PnsAecLayout::PlanarStereo);
+        assert_eq!(&decoded[..], &raw[..320]);
+    }
+
+    #[test]
+    fn low_correlation_onset_frames_do_not_latch_mono_mode() {
+        let first: Vec<i16> = (0..160)
+            .map(|i| ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 12_000.0) as i16)
+            .collect();
+        let mut seed = 0x9e37_79b9u32;
+        let second: Vec<i16> = first
+            .iter()
+            .map(|sample| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let noise = ((seed >> 16) % 6_000) as i32 - 3_000;
+                (*sample as i32 / 2 + noise).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+            })
+            .collect();
+        let raw = sample_frame(&first, &second);
+        let mut decoder = PnsAecDecoder::new();
+        for _ in 0..16 {
+            let decoded = decoder.decode(&raw);
+            assert_eq!(decoded.len(), 320);
+        }
+        assert_eq!(decoder.layout, PnsAecLayout::PlanarStereo);
+    }
+
+    #[test]
+    fn keeps_silent_planar_frames_at_ten_milliseconds() {
+        let raw = vec![0u8; 640];
+        let mut decoder = PnsAecDecoder::new();
+        assert_eq!(decoder.decode(&raw).len(), 320);
+        assert_eq!(decoder.layout, PnsAecLayout::PlanarStereo);
+    }
+
+    #[test]
+    fn passes_through_mono_frames_from_other_firmware() {
+        let mut seed = 0x1234_5678u32;
+        let first: Vec<i16> = (0..160)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((seed >> 16) % 6000) as i16 - 3000
+            })
+            .collect();
+        let second: Vec<i16> = (0..160)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((seed >> 16) % 5000) as i16 - 2500
+            })
+            .collect();
+        let raw = sample_frame(&first, &second);
+        let mut decoder = PnsAecDecoder::new();
+        for _ in 0..MONO_SWITCH_FRAMES {
+            decoder.decode(&raw);
+        }
+        assert_eq!(decoder.layout, PnsAecLayout::Mono);
+        assert_eq!(decoder.decode(&raw), raw);
+    }
+}

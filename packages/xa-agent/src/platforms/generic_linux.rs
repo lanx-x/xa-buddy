@@ -12,13 +12,15 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use xa_agent_protocol::{
-    AgentMessage, DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability,
-    PcmFrame, PlaybackStatus, SpeakerCapabilities,
+    AgentMessage, DeviceInfo, InterruptMode, OutputCapability, PcmFrame, PlaybackStatus,
+    SpeakerCapabilities,
 };
 
 use crate::config::AgentConfig;
 use crate::executor::{PcmStreamManager, SpeakerExecutor};
-use crate::platform::{AudioOutput, InputSink, MediaControl, SpeakerPlatform, VoiceInput};
+use crate::platform::{
+    AudioOutput, InputKind, InputProviderDesc, InputSink, MediaControl, SpeakerPlatform, VoiceInput,
+};
 
 static NEXT_UPLINK_STREAM_ID: AtomicU32 = AtomicU32::new(1000);
 
@@ -80,10 +82,7 @@ impl VoiceInput for AlsaUplinkInput {
     fn descriptor(&self) -> InputProviderDesc {
         InputProviderDesc {
             id: "pcm_uplink".to_string(),
-            label: "独立拾音, 独立识别".to_string(),
-            description: "拾音并推至第三方语音引擎识别".to_string(),
             kind: InputKind::AudioStream,
-            diagram_svg: Some(PCM_UPLINK_SVG.to_string()),
         }
     }
 
@@ -352,8 +351,12 @@ impl SpeakerPlatform for GenericLinuxPlatform {
             reopen_mic: false,
             capture_all: false,
             send_udp: true,
-            inputs: self.voice_inputs().iter().map(|i| i.descriptor()).collect(),
             outputs: self.output.capabilities(),
+            native_tts: None,
+            audio_session: Some(xa_agent_protocol::AudioSessionCapability {
+                duplex: xa_agent_protocol::AudioDuplex::Half,
+                echo_reference: false,
+            }),
         };
 
         DeviceInfo {
@@ -395,23 +398,3 @@ impl SpeakerPlatform for GenericLinuxPlatform {
         self.executor.self_update(url, expected_sha256).await
     }
 }
-
-const PCM_UPLINK_SVG: &str = r##"<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
-  <rect x="4" y="12" width="64" height="42" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)" stroke-width="1.5"/>
-  <text x="36" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--sd-text)">独立拾音</text>
-  <text x="36" y="44" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">ALSA 裸麦</text>
-  <rect x="78" y="26" width="3.5" height="14" rx="1.75" fill="var(--sd-stroke)" opacity="0.85"><animate attributeName="height" values="6;22;6" dur="0.75s" repeatCount="indefinite"/><animate attributeName="y" values="30;22;30" dur="0.75s" repeatCount="indefinite"/></rect>
-  <rect x="86" y="26" width="3.5" height="14" rx="1.75" fill="var(--sd-stroke)" opacity="0.85"><animate attributeName="height" values="18;6;18" dur="0.85s" repeatCount="indefinite"/><animate attributeName="y" values="24;30;24" dur="0.85s" repeatCount="indefinite"/></rect>
-  <rect x="94" y="26" width="3.5" height="14" rx="1.75" fill="var(--sd-stroke)" opacity="0.85"><animate attributeName="height" values="6;22;6" dur="0.95s" repeatCount="indefinite"/><animate attributeName="y" values="30;22;30" dur="0.95s" repeatCount="indefinite"/></rect>
-  <rect x="102" y="26" width="3.5" height="14" rx="1.75" fill="var(--sd-stroke)" opacity="0.85"><animate attributeName="height" values="18;6;18" dur="1.05s" repeatCount="indefinite"/><animate attributeName="y" values="24;30;24" dur="1.05s" repeatCount="indefinite"/></rect>
-  <rect x="110" y="26" width="3.5" height="14" rx="1.75" fill="var(--sd-stroke)" opacity="0.85"><animate attributeName="height" values="6;22;6" dur="1.15s" repeatCount="indefinite"/><animate attributeName="y" values="30;22;30" dur="1.15s" repeatCount="indefinite"/></rect>
-  <text x="96" y="65" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">原始 PCM</text>
-  <rect x="124" y="12" width="82" height="42" rx="10" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)" stroke-width="1.5"/>
-  <text x="165" y="30" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">第三方引擎</text>
-  <text x="165" y="44" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">独立唤醒+识别</text>
-  <line x1="206" y1="33" x2="228" y2="33" stroke="var(--sd-stroke)" stroke-width="1.6"/>
-  <circle r="3" cy="33" fill="var(--sd-stroke)"><animate attributeName="cx" values="209;225" dur="1.2s" repeatCount="indefinite"/></circle>
-  <rect x="228" y="15" width="52" height="36" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <text x="254" y="31" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">本地</text>
-  <text x="254" y="43" text-anchor="middle" font-size="8" fill="var(--sd-accent)">技能</text>
-</svg>"##;

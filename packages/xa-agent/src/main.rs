@@ -52,8 +52,6 @@ async fn main() -> anyhow::Result<()> {
         vendor = %device_info.vendor,
         model = %device_info.model,
         hostname = %device_info.hostname,
-
-        inputs = device_info.speaker_caps.inputs.len(),
         "starting xa-agent"
     );
 
@@ -65,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
         audio_uplink_tx: audio_uplink_tx.clone(),
         dedup: SharedDialogDedup::new(),
     };
-    let inputs = InputRouter::new(Arc::clone(&platform), sink);
+    let inputs = InputRouter::new(Arc::clone(&platform), sink.clone());
     let standby = StandbyController::new(
         Arc::clone(&platform),
         inputs.clone(),
@@ -85,6 +83,8 @@ async fn main() -> anyhow::Result<()> {
         standby: Arc::clone(&standby),
         event_tx: event_tx.clone(),
         audio_uplink_tx,
+        input_sink: sink,
+        audio_capture: Arc::new(tokio::sync::Mutex::new(None)),
         shutdown_tx: shutdown_tx.clone(),
         shutdown: shutdown_rx.clone(),
     };

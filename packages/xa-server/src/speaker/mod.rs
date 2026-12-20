@@ -65,6 +65,7 @@ enum PreparedClip {
 pub enum AudioAction {
     Speak {
         text: String,
+        voice: Option<String>,
         dialog_id: Option<String>,
         interrupt_first: bool,
     },
@@ -226,7 +227,9 @@ async fn execute_http_request(
     let mut last_error: Option<String> = None;
     let mut response: Option<reqwest::Response> = None;
     for attempt in 1..=attempts {
-        let mut request = http.request(method.clone(), parsed_url.clone()).timeout(timeout);
+        let mut request = http
+            .request(method.clone(), parsed_url.clone())
+            .timeout(timeout);
         for (key, value) in &headers {
             request = request.header(key, value);
         }
@@ -371,8 +374,8 @@ fn parse_http_response_actions(
     struct Batch {
         actions: Vec<VoiceAction>,
     }
-    let value: serde_json::Value =
-        serde_json::from_str(body).map_err(|err| anyhow::anyhow!("HTTP JSON 响应解析失败：{err}"))?;
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|err| anyhow::anyhow!("HTTP JSON 响应解析失败：{err}"))?;
     let actions = if value.get("actions").is_some() {
         serde_json::from_value::<Batch>(value)
             .map_err(|err| anyhow::anyhow!("HTTP JSON 响应动作无效：{err}"))?
@@ -403,11 +406,7 @@ fn parse_http_response_actions(
                 anyhow::ensure!(allow_udp, "此 HTTP 步骤未允许响应动作发送 UDP 数据包");
             }
             VoiceAction::Audio { source, .. } | VoiceAction::PlayMedia { source, .. } => {
-                let AudioSource::Url {
-                    url,
-                    direct: false,
-                } = source
-                else {
+                let AudioSource::Url { url, direct: false } = source else {
                     bail!("HTTP 响应仅支持服务器中转的 HTTP(S) URL 音频");
                 };
                 crate::audio_proxy::validate(url)?;
@@ -472,9 +471,7 @@ fn prepare_owned_step(
         Step::Audio { source, .. } | Step::PlayMedia { source, .. } => {
             Some(Source::bind(source, &access)?)
         }
-        Step::SendUdp {
-            via: Some(via), ..
-        } if via == "server" => None,
+        Step::SendUdp { via: Some(via), .. } if via == "server" => None,
         Step::SendUdp { via, .. } => {
             if let Some(via) = via
                 .as_ref()
@@ -713,6 +710,7 @@ async fn execute_audio_item(
     let exec_res = match &item.action {
         AudioAction::Speak {
             text,
+            voice,
             dialog_id,
             interrupt_first,
         } => {
@@ -721,6 +719,7 @@ async fn execute_audio_item(
                 .backend
                 .speak(SpeakCmd {
                     text: text.clone(),
+                    voice: voice.clone(),
                     meta: RoutingMeta {
                         dialog_id: dialog_id.clone(),
                         playback_id: None,
@@ -738,9 +737,9 @@ async fn execute_audio_item(
             let id = playback_id;
             match prepared.expect("prepared clip") {
                 PreparedClip::Url(url, _lease) => {
-                    let Some(finished) = playback
-                        .and_then(|coord| coord.watch_dialog_audio(device_id, dialog_id, id.clone()))
-                    else {
+                    let Some(finished) = playback.and_then(|coord| {
+                        coord.watch_dialog_audio(device_id, dialog_id, id.clone())
+                    }) else {
                         bail!("audio reply dialog no longer active");
                     };
                     info!(event_name="playback.requested",%device_id,"请求播放回复音频");
@@ -776,28 +775,21 @@ async fn execute_audio_item(
                     Ok(())
                 }
                 PreparedClip::Pcm(proxy, source) => {
-                    let Some(cancel_rx) = playback.and_then(|coord| {
-                        coord.watch_dialog_pcm(device_id, dialog_id, id.clone())
-                    }) else {
+                    let Some(cancel_rx) = playback
+                        .and_then(|coord| coord.watch_dialog_pcm(device_id, dialog_id, id.clone()))
+                    else {
                         bail!("audio reply dialog no longer active");
                     };
                     info!(event_name="playback.requested",%device_id,"请求播放回复音频");
                     let result = play_dialog_pcm(
-                        device_id,
-                        item,
-                        dialog_id,
-                        &id,
-                        &proxy,
-                        &source,
-                        cancel_rx,
+                        device_id, item, dialog_id, &id, &proxy, &source, cancel_rx,
                     )
                     .await;
                     if let Some(coord) = playback {
                         coord.clear_dialog_pcm(device_id, dialog_id, &id);
                     }
-                    result.map_err(|err| {
-                        xa_backend::BackendError::CommandFailed(format!("{err:#}"))
-                    })
+                    result
+                        .map_err(|err| xa_backend::BackendError::CommandFailed(format!("{err:#}")))
                 }
             }
         }
@@ -1140,7 +1132,8 @@ impl SpeakerRuntime {
             Invocation::Voice(id) => Some(id.to_string()),
             _ => None,
         };
-        let mut prepared: std::collections::VecDeque<PreparedStep> = std::collections::VecDeque::new();
+        let mut prepared: std::collections::VecDeque<PreparedStep> =
+            std::collections::VecDeque::new();
         for owned in steps {
             prepared.push_back(prepare_owned_step(owned, devices, &backend)?);
         }
@@ -1217,15 +1210,17 @@ impl SpeakerRuntime {
                         summary.had_output = true;
                     }
                     PreparedAction::Voice(step) => match step {
-                        Step::Speak { text, .. } => {
+                        Step::Speak { text, voice, .. } => {
                             let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
                             let duration = estimate_tts_duration(&text);
                             let spoken_text = text.clone();
+                            let voice = devices.resolve_tts_voice(backend.device_id(), voice);
                             let outcome = self
                                 .submit(
                                     backend.clone(),
                                     AudioAction::Speak {
                                         text,
+                                        voice,
                                         dialog_id: dialog.clone(),
                                         interrupt_first: cloud && dialog.is_some(),
                                     },
@@ -1356,6 +1351,7 @@ impl SpeakerRuntime {
                                     enqueue_dynamic_actions(
                                         vec![Step::Speak {
                                             text,
+                                            voice: None,
                                             expect_reply: None,
                                         }],
                                         &access,
@@ -1383,13 +1379,14 @@ impl SpeakerRuntime {
                                     content_type,
                                 } => {
                                     anyhow::ensure!(
-                                        executed
-                                            .saturating_add(prepared.len())
-                                            .saturating_add(1)
+                                        executed.saturating_add(prepared.len()).saturating_add(1)
                                             <= MAX_SEQUENCE_ACTIONS,
                                         "动态动作数量超出限制"
                                     );
-                                    let clip_source = Source::Bytes { bytes, content_type };
+                                    let clip_source = Source::Bytes {
+                                        bytes,
+                                        content_type,
+                                    };
                                     prepared.push_front(PreparedStep {
                                         access: access.clone(),
                                         action: PreparedAction::InlineAudio(clip_source),
@@ -1410,8 +1407,7 @@ impl SpeakerRuntime {
                             );
                             info!(
                                 event_name = "delay.started",
-                                duration_ms,
-                                "延迟等待后继续执行"
+                                duration_ms, "延迟等待后继续执行"
                             );
                             tokio::time::sleep(duration).await;
                         }
@@ -1682,11 +1678,11 @@ mod tests {
             .get("x-test")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        state
-            .hits
-            .lock()
-            .unwrap()
-            .push((std::time::Instant::now(), header, String::from_utf8_lossy(&body).into_owned()));
+        state.hits.lock().unwrap().push((
+            std::time::Instant::now(),
+            header,
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
         axum::http::StatusCode::NO_CONTENT
     }
 
@@ -1695,6 +1691,7 @@ mod tests {
         mode: BackendKind,
         status: RwLock<PlaybackStatus>,
         log: Mutex<Vec<String>>,
+        speak_voices: Mutex<Vec<Option<String>>>,
         speak_timings: Mutex<Vec<(String, std::time::Instant, std::time::Instant)>>,
         speak_delay: Mutex<Duration>,
         online: AtomicBool,
@@ -1711,6 +1708,7 @@ mod tests {
                 mode,
                 status: RwLock::new(status),
                 log: Mutex::new(Vec::new()),
+                speak_voices: Mutex::new(Vec::new()),
                 speak_timings: Mutex::new(Vec::new()),
                 speak_delay: Mutex::new(Duration::ZERO),
                 online: AtomicBool::new(true),
@@ -1719,6 +1717,10 @@ mod tests {
 
         fn events(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
+        }
+
+        fn speak_voices(&self) -> Vec<Option<String>> {
+            self.speak_voices.lock().unwrap().clone()
         }
 
         fn set_speak_delay(&self, delay: Duration) {
@@ -1753,10 +1755,12 @@ mod tests {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            self.speak_timings
-                .lock()
-                .unwrap()
-                .push((cmd.text.clone(), started, std::time::Instant::now()));
+            self.speak_timings.lock().unwrap().push((
+                cmd.text.clone(),
+                started,
+                std::time::Instant::now(),
+            ));
+            self.speak_voices.lock().unwrap().push(cmd.voice.clone());
             self.log.lock().unwrap().push(format!("speak:{}", cmd.text));
             Ok(())
         }
@@ -1916,6 +1920,7 @@ mod tests {
             .submit_at(
                 backend.clone(),
                 AudioAction::Speak {
+                    voice: None,
                     text: "skipped".into(),
                     dialog_id: None,
                     interrupt_first: false,
@@ -1935,6 +1940,7 @@ mod tests {
             .submit_at(
                 backend.clone(),
                 AudioAction::Speak {
+                    voice: Some("XiaoMi_M88".into()),
                     text: "urgent".into(),
                     dialog_id: None,
                     interrupt_first: false,
@@ -1953,6 +1959,7 @@ mod tests {
             .submit_at(
                 backend.clone(),
                 AudioAction::Speak {
+                    voice: None,
                     text: "voice-reply".into(),
                     dialog_id: Some("dlg-1".into()),
                     interrupt_first: true,
@@ -1967,6 +1974,10 @@ mod tests {
         assert!(out.accepted);
 
         assert_eq!(backend.events(), vec!["speak:urgent", "speak:voice-reply",]);
+        assert_eq!(
+            backend.speak_voices(),
+            vec![Some("XiaoMi_M88".into()), None]
+        );
 
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -1997,6 +2008,7 @@ mod tests {
             OwnedAction {
                 access: crate::skills::SkillAccess::for_test("schedule", tmp.join("schedule")),
                 action: xa_skill_protocol::VoiceAction::Speak {
+                    voice: None,
                     text: "今天有一项日程".into(),
                     expect_reply: None,
                 },
@@ -2004,6 +2016,7 @@ mod tests {
             OwnedAction {
                 access: crate::skills::SkillAccess::for_test("radio", tmp.join("radio")),
                 action: xa_skill_protocol::VoiceAction::Speak {
+                    voice: None,
                     text: "接下来播放电台".into(),
                     expect_reply: None,
                 },
@@ -2070,7 +2083,10 @@ mod tests {
         let app = axum::Router::new().route(
             "/text",
             axum::routing::get(|| async {
-                ([(axum::http::header::CONTENT_TYPE, "text/plain")], "动态播报")
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                    "动态播报",
+                )
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2373,10 +2389,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(retried, HttpActionOutcome::Text(v) if v == "retry ok"));
-        assert_eq!(
-            flaky_attempts.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(flaky_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
     }
 
@@ -2402,6 +2415,7 @@ mod tests {
             .submit(
                 backend.clone(),
                 AudioAction::Speak {
+                    voice: None,
                     text: "今天共有1项安排".into(),
                     dialog_id: Some("cloud-1".into()),
                     interrupt_first: true,
@@ -2421,6 +2435,7 @@ mod tests {
             .submit(
                 backend.clone(),
                 AudioAction::Speak {
+                    voice: None,
                     text: "日程提醒：马上开会".into(),
                     dialog_id: None,
                     interrupt_first: false,

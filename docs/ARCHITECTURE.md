@@ -69,9 +69,13 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 每个音箱助手通过一个 `[server]` 配置段指定连接的服务端，详见 [通信协议](PROTOCOL.md)。
 
+## 音频处理总线
+
+服务端 `audio_bus.rs` 统一接收音箱上行 PCM，按原始格式一次性规范化为 16 kHz 单声道 S16_LE，再依次执行可插拔 `AudioProcessor` 阶段（可扩展降噪/AEC 等），最后分发给技能双向音频会话与可选 `xa-voice`；技能下行 PCM 经过同一处理器链后写入音箱。`xa-voice` 处理器保持可选，不注册时总线为直通。
+
 ## 版本检查与更新
 
-`xa-server/src/api/updates.rs` 汇总三类版本来源。服务端与独立语音引擎共用发布索引，技能使用技能集市，助手以服务端随附的目标助手版本为目标，检查时不下载附件。`xa-agent` 使用 `packages/xa-agent/Cargo.toml` 中的独立版本号；服务端发布只升级工作区版本，不会触发助手提醒。`scripts/xa.py release` 默认比较上一个正式发布标签，检查 `packages/xa-agent`、`packages/xa-agent-protocol`、`packages/xa-speaker-types` 以及工作区依赖清单是否有变化，仅在需要时自动为助手版本递增 patch；也可用 `--agent none` 跳过或用 `--agent <spec>` 手动指定版本。自动检查默认开启，启动后 30 秒首次检查，随后间隔 24 小时。`data/update_settings.json` 存储开关，`data/updates_cache.json` 保存最近结果。读取时根据当前安装来源、平台、运行环境和在线音箱重新计算可用更新。
+`xa-server/src/api/updates.rs` 汇总三类版本来源。服务端与独立语音引擎共用发布索引，技能使用技能集市，助手以服务端随附的目标助手版本为目标，检查时不下载附件。`xa-agent` 使用 `packages/xa-agent/Cargo.toml` 中的独立版本号；服务端发布只升级工作区版本，不会触发助手提醒。本地开发设置 `XA_DEV_AGENT_DIR` 时，更新检查以该目录中助手程序内嵌的完整版本（含构建标识）为目标，构建标识在存在未提交改动时附加时间戳，因此重新构建本地助手即可提示音箱更新。`scripts/xa.py release` 默认比较上一个正式发布标签，检查 `packages/xa-agent`、`packages/xa-agent-protocol`、`packages/xa-speaker-types` 以及工作区依赖清单是否有变化，仅在需要时自动为助手版本递增 patch；也可用 `--agent none` 跳过或用 `--agent <spec>` 手动指定版本。自动检查默认开启，启动后 30 秒首次检查，随后间隔 24 小时。`data/update_settings.json` 存储开关，`data/updates_cache.json` 保存最近结果。读取时根据当前安装来源、平台、运行环境和在线音箱重新计算可用更新。
 
 发布 `vX.Y.Z` 标签前将工作区版本同步为 `X.Y.Z`。`release.yml` 分别构建 Docker 镜像与独立程序。基础版、Python 版和语音引擎镜像全部发布成功且七个程序通过校验后，工作流创建带自动发布说明的草稿，上传程序与 `checksums.txt` 后公开 Release，再触发 `pages.yml`。GitHub Pages 从 `gh-pages` 静态分支直接发布：Demo 工作流在 Web 相关变更时构建产物并更新该分支，同时保留已有的 `version.json`。Release 发布完成后，`scripts/release.py` 运行 `scripts/version_index.py`，选取正式 Release 中最高的语义化版本，并只更新 `gh-pages` 分支中的 `version.json`；服务端更新检查地址 `https://lanx-x.github.io/xa-buddy/version.json` 保持不变，以兼容旧版本服务端。首次发布正式版前没有版本索引。Demo 使用浏览器内的模拟更新状态。
 

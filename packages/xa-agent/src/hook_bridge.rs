@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::bail;
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
@@ -162,6 +163,7 @@ enum HookDatagram {
 pub struct AivsHookBridge {
     enabled: bool,
     active: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     capture_all: Arc<AtomicBool>,
     cached_rules: Arc<Mutex<(Vec<String>, Vec<String>)>>,
     triggers_path: String,
@@ -173,6 +175,7 @@ impl AivsHookBridge {
         Self {
             enabled,
             active: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(false)),
             capture_all: Arc::new(AtomicBool::new(false)),
             cached_rules: Arc::new(Mutex::new((Vec::new(), Vec::new()))),
             triggers_path: HOOK_TRIGGERS_PATH.to_string(),
@@ -184,6 +187,7 @@ impl AivsHookBridge {
     /// immediately fails open without needing to restart `mico_aivs_lab`.
     pub fn pause_fail_open(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.ready.store(false, Ordering::Relaxed);
         self.capture_all.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_file(&self.triggers_path);
         let _ = std::fs::remove_file(&self.sock_path);
@@ -226,10 +230,51 @@ impl AivsHookBridge {
         }
     }
 
+    /// Waits for the hook constructor handshake (`hook_ready` datagram) after activation.
+    pub async fn wait_ready(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if self.ready.load(Ordering::Relaxed) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    /// Periodic health check: verifies hook process still has the `.so` mapped,
+    /// listener socket exists and trigger rules are present. Any failure makes
+    /// `InputRouter` roll back to instruction.log polling.
+    pub fn health_check(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            bail!("aivs hook disabled");
+        }
+        if !self.active.load(Ordering::Relaxed) {
+            bail!("aivs hook not active");
+        }
+        if !Path::new(&self.triggers_path).exists() {
+            bail!("aivs hook triggers.conf missing");
+        }
+        if !Path::new(&self.sock_path).exists() {
+            bail!("aivs hook events.sock missing");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if find_mico_aivs_pid_with_hook().is_none() {
+                bail!("mico_aivs_lab no longer has xa-aivs-hook.so loaded");
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("aivs hook is only supported on Linux speakers");
+        }
+    }
+
     /// Extracts embedded `xa-aivs-hook.so` into RAM `/tmp/xa-agent/` and activates
     /// it in `/usr/bin/mico_aivs_lab` via a reversible `/tmp` bind mount.
     /// Automatically rolls back and returns `false` on any error or unsupported platform.
-    pub async fn activate(&self, event_tx: &broadcast::Sender<AgentMessage>) -> bool {
+    pub async fn activate(&self, _event_tx: &broadcast::Sender<AgentMessage>) -> bool {
         if !self.enabled {
             info!("embedded aivs hook disabled by configuration");
             return false;
@@ -241,12 +286,13 @@ impl AivsHookBridge {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (so_bytes, event_tx);
+            let _ = (so_bytes, _event_tx);
             return false;
         }
 
         #[cfg(target_os = "linux")]
         {
+            self.ready.store(false, Ordering::Relaxed);
             match activate_linux_hook(so_bytes, &self.triggers_path).await {
                 Ok(pid) => {
                     self.active.store(true, Ordering::Relaxed);
@@ -255,14 +301,6 @@ impl AivsHookBridge {
                         so_bytes = so_bytes.len(),
                         "embedded xa-aivs-hook.so active in mico_aivs_lab"
                     );
-                    let _ = event_tx.send(AgentMessage::PreemptEvent {
-                        stage: "hook_ready".to_string(),
-                        counts: None,
-                        dialog_id: String::new(),
-                        namespace: "Hook".to_string(),
-                        name: "Activated".to_string(),
-                        detail: format!("pid={pid}"),
-                    });
                     true
                 }
                 Err(err) => {
@@ -293,44 +331,41 @@ impl AivsHookBridge {
 
     /// Spawns the non-blocking Unix datagram socket listener receiving real-time
     /// `VoiceCommand` and `PreemptEvent` messages from `xa-aivs-hook.so`.
-    pub fn spawn_event_listener(
+    /// The socket is bound before returning so a hook restart handshake cannot race it.
+    pub async fn spawn_event_listener(
         &self,
         event_tx: broadcast::Sender<AgentMessage>,
         dedup: SharedDialogDedup,
         mut shutdown: watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         let sock_path = self.sock_path.clone();
         let active = Arc::clone(&self.active);
-        let enabled = self.enabled;
-        tokio::spawn(async move {
-            if !enabled {
-                return;
+        let ready = Arc::clone(&self.ready);
+        if !self.enabled {
+            return Ok(tokio::spawn(async move {
+                let _ = shutdown.changed().await;
+            }));
+        }
+        #[cfg(unix)]
+        let socket = {
+            if let Some(parent) = Path::new(&sock_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
+            let _ = std::fs::remove_file(&sock_path);
+            let socket = tokio::net::UnixDatagram::bind(&sock_path)?;
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&sock_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o666);
+                let _ = std::fs::set_permissions(&sock_path, perms);
+            }
+            info!(path = %sock_path, "aivs hook Unix datagram listener ready");
+            socket
+        };
+        let handle = tokio::spawn(async move {
             #[cfg(unix)]
             {
-                if let Some(parent) = Path::new(&sock_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::remove_file(&sock_path);
-                let socket = match tokio::net::UnixDatagram::bind(&sock_path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        warn!(error = %err, path = %sock_path, "failed to bind aivs hook Unix socket");
-                        return;
-                    }
-                };
-                // Allow mico_aivs_lab to send datagrams cleanly
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = std::fs::metadata(&sock_path) {
-                        let mut perms = meta.permissions();
-                        perms.set_mode(0o666);
-                        let _ = std::fs::set_permissions(&sock_path, perms);
-                    }
-                }
-                info!(path = %sock_path, "aivs hook Unix datagram listener ready");
-
+                let socket = socket;
                 let mut preempt = PreemptTracker::default();
                 let mut buf = vec![0u8; 8192];
                 loop {
@@ -377,6 +412,9 @@ impl AivsHookBridge {
                                             detail,
                                         }) => {
                                             active.store(true, Ordering::Relaxed);
+                                            if stage == "hook_ready" {
+                                                ready.store(true, Ordering::Relaxed);
+                                            }
                                             let counts = match preempt.observe(&stage, &dialog_id, &namespace, &name) {
                                                 None => continue,
                                                 Some(PreemptReport::Forward) => None,
@@ -435,7 +473,8 @@ impl AivsHookBridge {
                     }
                 }
             }
-        })
+        });
+        Ok(handle)
     }
 }
 

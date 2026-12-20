@@ -162,6 +162,10 @@ pub enum HttpRequestResponseMode {
 pub enum VoiceAction {
     Speak {
         text: String,
+        /// Optional native TTS voice id, used when the target speaker advertises
+        /// `speaker_caps.native_tts.per_request_voice`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
         #[serde(
             default,
             deserialize_with = "present",
@@ -201,6 +205,11 @@ pub enum VoiceAction {
     Pause {},
     Resume {},
     Stop {},
+    /// Request the server to open a bidirectional audio session with this skill.
+    /// Only valid as the sole action of a `/invoke/voice` response and requires the
+    /// `realtime_audio` permission plus a supporting speaker.
+    #[serde(rename = "open_audio_session")]
+    OpenAudioSession {},
     /// Invoke another running skill with a synthetic voice utterance. Only allowed in
     /// `/invoke/voice` responses; the server expands it into the target skill's actions.
     #[serde(rename = "invoke_skill")]
@@ -210,7 +219,9 @@ pub enum VoiceAction {
     },
     /// Pause the action sequence for `duration_ms` before continuing.
     #[serde(rename = "delay")]
-    Delay { duration_ms: u64 },
+    Delay {
+        duration_ms: u64,
+    },
     /// Send an HTTP request at this point in an ordered voice action sequence.
     /// Depending on `response_mode`, the response may yield speech or follow-up actions
     /// executed in place; any failure stops later actions.
@@ -256,10 +267,12 @@ impl VoiceAction {
         if actions.iter().any(|action| {
             matches!(
                 action,
-                Self::InvokeSkill { .. } | Self::HttpRequest { .. }
+                Self::InvokeSkill { .. }
+                    | Self::HttpRequest { .. }
+                    | Self::OpenAudioSession {}
             )
         }) {
-            return Err("只有语音响应可以调用其他技能或发送 HTTP 请求");
+            return Err("只有语音响应可以调用其他技能、发送 HTTP 请求或开启实时音频会话");
         }
         Ok(())
     }
@@ -267,6 +280,7 @@ impl VoiceAction {
     pub fn permission(&self) -> Option<&'static str> {
         match self {
             Self::Speak { .. } | Self::Audio { .. } => None,
+            Self::OpenAudioSession {} => Some("realtime_audio"),
             Self::PlayMedia { .. } => Some("play_media"),
             Self::SendUdp { .. } => Some("send_udp"),
             Self::SetVolume { .. } => Some("set_volume"),
@@ -291,6 +305,13 @@ impl VoiceAction {
             } else {
                 "动作数量超出限制"
             });
+        }
+        if actions
+            .iter()
+            .any(|action| matches!(action, Self::OpenAudioSession {}))
+            && actions.len() != 1
+        {
+            return Err("开启实时音频会话必须作为唯一动作");
         }
         for (i, action) in actions.iter().enumerate() {
             if action.reply_options().is_some() && i + 1 != actions.len() {
@@ -438,11 +459,9 @@ pub struct CoreDeviceSummary {
     #[serde(default)]
     pub speaker_caps: SpeakerCapabilities,
     #[serde(default)]
-    pub input_provider_id: Option<String>,
+    pub voice_input_mode: Option<VoiceInputMode>,
     #[serde(default)]
-    pub input_provider_active: Option<String>,
-    #[serde(default)]
-    pub input_provider_detail: Option<String>,
+    pub tts_voice: Option<String>,
     #[serde(default)]
     pub agent_connected: bool,
     #[serde(default)]
@@ -601,10 +620,7 @@ mod tests {
                 "format": "S16_LE"
             })
         );
-        assert_eq!(
-            serde_json::from_value::<AudioSource>(json).unwrap(),
-            source
-        );
+        assert_eq!(serde_json::from_value::<AudioSource>(json).unwrap(), source);
     }
 
     #[test]
@@ -662,6 +678,52 @@ mod tests {
     }
 
     #[test]
+    fn open_audio_session_is_sole_voice_action_with_permission() {
+        use serde_json::json;
+        let action: VoiceAction =
+            serde_json::from_value(json!({"type":"open_audio_session"})).unwrap();
+        assert!(matches!(action, VoiceAction::OpenAudioSession {}));
+        assert_eq!(action.permission(), Some("realtime_audio"));
+        assert_eq!(
+            serde_json::to_value(&action).unwrap(),
+            json!({"type":"open_audio_session"})
+        );
+        assert!(VoiceAction::validate_sequence(std::slice::from_ref(&action)).is_ok());
+        assert!(VoiceAction::validate_non_voice(std::slice::from_ref(&action)).is_err());
+        let with_speak = vec![
+            action,
+            VoiceAction::Speak {
+                text: "你好".into(),
+                voice: None,
+                expect_reply: None,
+            },
+        ];
+        assert!(VoiceAction::validate_sequence(&with_speak).is_err());
+    }
+
+    #[test]
+    fn speak_voice_is_optional_on_the_wire() {
+        use serde_json::json;
+        let plain: VoiceAction =
+            serde_json::from_value(json!({"type":"speak","text":"你好"})).unwrap();
+        assert!(matches!(plain, VoiceAction::Speak { voice: None, .. }));
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("voice").is_none());
+
+        let voiced: VoiceAction =
+            serde_json::from_value(json!({"type":"speak","text":"你好","voice":"XiaoMi_M88"}))
+                .unwrap();
+        assert!(matches!(
+            &voiced,
+            VoiceAction::Speak { voice: Some(voice), .. } if voice == "XiaoMi_M88"
+        ));
+        assert_eq!(
+            serde_json::to_value(&voiced).unwrap()["voice"],
+            "XiaoMi_M88"
+        );
+    }
+
+    #[test]
     fn invoke_skill_wire_and_context_rules() {
         use serde_json::json;
         let action: VoiceAction = serde_json::from_value(json!({
@@ -678,6 +740,7 @@ mod tests {
         // Allowed as part of a voice sequence, including a final follow-up from the target.
         let voice = vec![
             VoiceAction::Speak {
+                voice: None,
                 text: "早上好".into(),
                 expect_reply: None,
             },
@@ -750,6 +813,7 @@ mod tests {
         );
         assert!(VoiceAction::validate_sequence(&[
             VoiceAction::Speak {
+                voice: None,
                 text: "稍等".into(),
                 expect_reply: None
             },
@@ -757,10 +821,7 @@ mod tests {
             http.clone()
         ])
         .is_ok());
-        assert!(VoiceAction::validate_sequence(&[VoiceAction::Delay {
-            duration_ms: 0
-        }])
-        .is_err());
+        assert!(VoiceAction::validate_sequence(&[VoiceAction::Delay { duration_ms: 0 }]).is_err());
         let too_many_retries: VoiceAction = serde_json::from_value(json!({
             "type": "http_request",
             "url": "http://example.local",
@@ -779,6 +840,7 @@ mod tests {
         assert!(VoiceAction::validate_sequence(&[ignore]).is_ok());
         assert!(VoiceAction::validate_sequence(&[
             VoiceAction::Speak {
+                voice: None,
                 text: "打游戏".into(),
                 expect_reply: None
             },
@@ -878,6 +940,7 @@ impl VoiceInvokeResponse {
         Self {
             handled: true,
             actions: vec![VoiceAction::Speak {
+                voice: None,
                 text: text.into(),
                 expect_reply: None,
             }],
