@@ -9,6 +9,7 @@ const permissionInfo: Record<string, [string, string]> = {
   set_volume: ['音量控制', '允许技能修改音箱音量。'],
   send_udp: ['局域网发包', '允许通过服务器或音箱向局域网设备发送 UDP 数据。'],
   pcm_stream: ['实时音频', '允许技能建立实时 PCM 音频播放通道。'],
+  compose: ['组合调用', '允许技能在语音响应中调用其他已安装技能或发送 HTTP 步骤，并按各自授权执行动作。'],
 }
 
 export function requestedPermissions(skill: SkillSummary) {

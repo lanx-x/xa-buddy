@@ -694,6 +694,7 @@ async fn handle_voice_command(
         in_session,
     };
 
+    let req_for_expand = req.clone();
     let dispatched = state
         .skills
         .dispatch_voice(req, effective_target_skill.as_deref())
@@ -704,24 +705,66 @@ async fn handle_voice_command(
         xa_log::set("skill_id", skill.clone());
         turn.0 = Some(xa_log::current());
     }
-    let transcript = response.transcript();
     let mut reply = None;
     let mut failed = false;
-    let expect_reply = response.reply_options();
+    let VoiceInvokeResponse { handled, actions } = response;
+    let mut steps = Vec::new();
+    if handled && !actions.is_empty() {
+        match access.as_ref() {
+            Some(caller) => {
+                match state
+                    .skills
+                    .expand_voice_actions(caller, actions, &req_for_expand)
+                    .await
+                {
+                    Ok(expanded) => steps = expanded,
+                    Err(err) => {
+                        failed = true;
+                        warn!(
+                            category = "conversation",
+                            event_name = "dialog.error",
+                            %device_id,
+                            %dialog_id,
+                            error = %format!("{err:#}"),
+                            "技能编排展开失败"
+                        );
+                    }
+                }
+            }
+            None => {
+                failed = true;
+                warn!(
+                    category = "conversation",
+                    event_name = "dialog.error",
+                    %device_id,
+                    %dialog_id,
+                    "技能动作缺少调用方身份"
+                );
+            }
+        }
+    }
+    let expect_reply = steps
+        .last()
+        .and_then(|step| step.action.reply_options())
+        .cloned();
     let awaiting_reply = expect_reply.is_some();
+    let followup_skill = if awaiting_reply {
+        steps.last().map(|step| step.access.id.clone())
+    } else {
+        None
+    };
     let idle_timeout = Duration::from_secs(
         expect_reply
             .and_then(|e| e.timeout_secs)
             .unwrap_or(10)
             .clamp(5, 300),
     );
-    let VoiceInvokeResponse { handled, actions } = response;
     // Keep capture active while playing, with a bounded fallback if the turn is abandoned.
     let timeout = idle_timeout + Duration::from_secs(330);
     // Update multi-turn voice session state BEFORE speaking so capture-all is already active
     // if the user interrupts or speaks immediately.
     let session_gen = if handled && awaiting_reply {
-        if let Some(ref skill_id) = matched_skill {
+        if let Some(ref skill_id) = followup_skill {
             Some(
                 sessions
                     .activate(
@@ -771,31 +814,23 @@ async fn handle_voice_command(
                     .await;
             }
 
-            let has_output = actions.iter().any(|a| {
-                matches!(
-                    a,
-                    xa_skill_protocol::VoiceAction::Audio { .. }
-                        | xa_skill_protocol::VoiceAction::Speak { .. }
-                )
-            });
             let mut reply_ok = false;
-            if let Some(access) = access.as_ref().filter(|_| !actions.is_empty()) {
+            if !steps.is_empty() {
                 match state
                     .speaker_runtime
-                    .deliver_sequence(
+                    .deliver_sequence_steps(
                         &state.devices,
                         backend.clone(),
                         speaker::Invocation::Voice(&dialog_id),
-                        actions,
+                        steps,
                         &state.audio_proxy,
-                        access,
                     )
                     .await
                 {
-                    Ok(()) => {
-                        reply_ok = has_output;
-                        if !transcript.is_empty() {
-                            reply = Some(transcript);
+                    Ok(summary) => {
+                        reply_ok = summary.had_output;
+                        if !summary.transcript.is_empty() {
+                            reply = Some(summary.transcript);
                         }
                     }
                     Err(err) => {

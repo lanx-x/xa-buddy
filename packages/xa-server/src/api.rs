@@ -171,6 +171,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/agent/ws", get(api_agent_reverse_ws))
         // Internal Skill -> Core API
         .route("/internal/v1/devices", get(internal_list_devices))
+        .route("/internal/v1/skills", get(internal_list_skills))
         .route("/internal/v1/triggers", put(internal_update_triggers))
         .route("/internal/v1/actions", post(internal_action))
         .route(
@@ -1273,6 +1274,13 @@ async fn internal_list_devices(State(state): State<AppState>, headers: HeaderMap
         return resp;
     }
     Json(speaker_snapshots(&state)).into_response()
+}
+
+async fn internal_list_skills(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_internal_skill_auth(&state.skills, &headers).await {
+        return resp;
+    }
+    Json(state.skills.list_internal_skills().await).into_response()
 }
 
 async fn internal_update_triggers(

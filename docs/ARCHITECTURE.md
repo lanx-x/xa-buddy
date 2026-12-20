@@ -43,13 +43,11 @@
 3. 第二轮请求带有 `in_session: true`。技能返回第二段音频并省略 `expect_reply`。播放结束后释放前台，按策略恢复音乐。
 4. 中转令牌只对应一个固定来源。在系统设置中填写音箱实际可访问的服务端地址。令牌可重复读取，按敏感信息处理，避免记录完整 URL。只安装可信技能，服务端可以访问技能提供的内网来源。
 
-## 语音规则与 Webhook 音频中转
+## 规则与编排与 HTTP 步骤
 
-`rules` 统一维护关键词与正则。首轮按列表顺序匹配，本地响应返回有序动作。远端响应只有在动作明确请求追问后才记录设备和会话对应的规则，重载会清除关联。
+`rules`（规则与编排）统一维护关键词、正则和有序步骤列表。步骤可使用内置动作、用 `invoke_skill` 调用其他已安装技能，或用 `http_request` 发送 HTTP 请求；调用方需要 `compose` 权限。服务端展开 `invoke_skill`：目标技能使用自己的实例密钥和独立媒体预留编号执行 `/invoke/voice`，其动作按目标技能的权限校验，媒体会话仍归目标技能所有；展开后的静态动作先整体校验再依次执行，最后一步目标技能可以请求追问并把后续会话所有权切换到目标技能。`http_request` 在步骤位置、前一个动作完成后才发送；`response_mode=auto` 会在当前位置把文本响应转为播报、JSON 响应转为受限制的动作（不能追问、不能调用技能或嵌套 HTTP）、音频响应转为播放，失败则终止整条规则。定时任务、事件/媒体回调、主动操作不允许 `invoke_skill` 或 `http_request`。
 
-音箱只从 xa-server 的 `/audio/reply/{token}` 取音频。Webhook 直接收到音频时，通过 SDK 的本地 `/audio/{token}` 提供这次响应，用 `play_audio` 的 `stream` 来源交给服务端管理对话。这个本地接口不挂在技能面板的 `/api` 下。
-
-Webhook 将 JSON 单动作和组合动作统一转换为技能响应的 `actions`。服务端逐项提交给对应音箱，每段 `play_audio` 单独登记播放编号和中转地址，收到匹配的播放结束事件后才继续。`play_media` 放在最后，交给服务端管理媒体会话。普通 URL 由服务端拉取，带鉴权头的短音频由技能取流后交给服务端转发。`send_udp` 默认关闭，需按规则开启。音箱可达的地址在系统设置中配置。
+音箱只从 xa-server 的 `/audio/reply/{token}` 取音频，音频来源由服务端校验并创建临时中转地址，按播放结束、取消或过期回收。HTTP 步骤返回的音频响应由服务端直接通过中转地址播放，不重新请求远端接口。每段 `play_audio` 单独登记播放编号，收到匹配的播放结束事件后才继续。`play_media` 放在整条步骤最后，交给服务端管理媒体会话。音箱可达的地址在系统设置中配置。
 
 ## 日志与对话追踪
 
@@ -112,5 +110,5 @@ python3 scripts/release.py checksums
 - 测试外部技能前，先在同级 `xa-buddy-skills` 仓库运行 `cargo build --workspace --locked` 和 `cargo build --locked -p xa-skill-sdk --example greeting`。运行 `python tests/integration/skill_sdk.py` 可验证六个 Rust 技能的启动、API 及主动请求授权。
 - `python tests/integration/webhook_audio.py` 验证 GET、POST、一次性流、普通与带鉴权的播放动作、中转地址回收、组合动作顺序、过期事件和整组校验。
 - `python tests/integration/dialog_audio.py` 在临时目录启动真实服务端、独立测试技能和模拟音箱。
-- 编译同级目录 xa-buddy-skills 的工作区后，可运行 `tests/integration/integration-test-phase2.py` 与 `integration-test-phase3.py`，验证 Webhook、局域网唤醒、模拟音乐库和日程播报。
+- 编译同级目录 xa-buddy-skills 的工作区后，可运行 `tests/integration/integration-test-phase2.py` 与 `integration-test-phase3.py`，验证规则 HTTP 步骤、局域网唤醒、模拟音乐库和日程播报。
 - 模拟音箱只验证通信与状态流转。实际播放结束上报、麦克风和云端在线状态仍需真机验证。

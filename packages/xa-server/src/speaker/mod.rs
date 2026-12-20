@@ -37,6 +37,21 @@ pub enum Invocation<'a> {
     Proactive,
 }
 
+/// One leaf action paired with the skill instance that owns it.
+#[derive(Clone, Debug)]
+pub struct OwnedAction {
+    pub access: crate::skills::SkillAccess,
+    pub action: xa_skill_protocol::VoiceAction,
+}
+
+/// Outcome summary of an executed action sequence, including dynamically inserted
+/// speech from HTTP response steps.
+#[derive(Debug, Clone, Default)]
+pub struct DeliverySummary {
+    pub transcript: String,
+    pub had_output: bool,
+}
+
 pub enum Clip {
     Direct(String),
     Skill(crate::audio_proxy::AudioProxy, crate::audio_proxy::Source),
@@ -102,6 +117,371 @@ fn estimate_tts_duration(text: &str) -> Duration {
     let chars = text.chars().filter(|c| !c.is_whitespace()).count() as u64;
     let ms = (chars.saturating_mul(260) + 2_500).clamp(3_000, 30_000);
     Duration::from_millis(ms)
+}
+
+const MAX_HTTP_TEXT_BYTES: usize = 256 * 1024;
+const MAX_HTTP_JSON_BYTES: usize = 1024 * 1024;
+const MAX_HTTP_AUDIO_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SEQUENCE_ACTIONS: usize = 32;
+const MAX_HTTP_RESPONSE_ACTIONS: usize = 16;
+
+fn parse_http_action_method(raw: &str) -> Result<reqwest::Method> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok(reqwest::Method::GET),
+        "POST" => Ok(reqwest::Method::POST),
+        "PUT" => Ok(reqwest::Method::PUT),
+        "PATCH" => Ok(reqwest::Method::PATCH),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        _ => bail!("不支持的 HTTP 请求方法"),
+    }
+}
+
+fn validate_http_action(
+    method: &str,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    parse_http_action_method(method)?;
+    let parsed =
+        reqwest::Url::parse(url.trim()).map_err(|_| anyhow::anyhow!("HTTP 请求地址无效"))?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none(),
+        "HTTP 请求地址无效"
+    );
+    for (key, value) in headers {
+        reqwest::header::HeaderName::from_bytes(key.as_bytes())?;
+        reqwest::header::HeaderValue::from_str(value)?;
+    }
+    Ok(())
+}
+
+fn http_action_source(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|host| {
+                u.port()
+                    .map(|port| format!("{host}:{port}"))
+                    .unwrap_or_else(|| host.to_string())
+            })
+        })
+        .unwrap_or_else(|| "invalid-url".into())
+}
+
+enum HttpActionOutcome {
+    Ignored,
+    Empty,
+    Text(String),
+    Json(String),
+    Audio {
+        bytes: axum::body::Bytes,
+        content_type: String,
+    },
+}
+
+async fn read_limited_http_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| anyhow::anyhow!("读取 HTTP 响应失败：{}", err.without_url()))?
+    {
+        anyhow::ensure!(
+            out.len().saturating_add(chunk.len()) <= limit,
+            "HTTP 响应体过大（{label} 上限 {limit} 字节）"
+        );
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn execute_http_request(
+    http: reqwest::Client,
+    method: String,
+    url: String,
+    headers: std::collections::BTreeMap<String, String>,
+    body: String,
+    timeout_ms: Option<u64>,
+    response_mode: xa_skill_protocol::HttpRequestResponseMode,
+) -> Result<HttpActionOutcome> {
+    let method = parse_http_action_method(&method)?;
+    let parsed_url =
+        reqwest::Url::parse(url.trim()).map_err(|_| anyhow::anyhow!("HTTP 请求地址无效"))?;
+    let source_host = http_action_source(&url);
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 60_000));
+    let mut request = http.request(method.clone(), parsed_url).timeout(timeout);
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    if !body.is_empty() {
+        request = request.body(body);
+    }
+    let response = request.send().await.map_err(|err| {
+        if err.is_timeout() {
+            anyhow::anyhow!(
+                "HTTP 请求失败（{} {source_host}）：请求超时",
+                method.as_str()
+            )
+        } else {
+            anyhow::anyhow!(
+                "HTTP 请求失败（{} {source_host}）：{}",
+                method.as_str(),
+                err.without_url()
+            )
+        }
+    })?;
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "HTTP 请求失败（{} {source_host}）：HTTP {}",
+        method.as_str(),
+        status.as_u16()
+    );
+    let content_type_raw = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mime = content_type_raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let outcome = match response_mode {
+        xa_skill_protocol::HttpRequestResponseMode::Ignore => HttpActionOutcome::Ignored,
+        xa_skill_protocol::HttpRequestResponseMode::Auto => {
+            if status == reqwest::StatusCode::NO_CONTENT {
+                HttpActionOutcome::Empty
+            } else if mime.is_empty() || mime.starts_with("text/") {
+                let bytes = read_limited_http_body(response, MAX_HTTP_TEXT_BYTES, "文本").await?;
+                let text = String::from_utf8_lossy(&bytes).trim().to_string();
+                if text.is_empty() {
+                    HttpActionOutcome::Empty
+                } else {
+                    HttpActionOutcome::Text(text)
+                }
+            } else if mime == "application/json" || mime.ends_with("+json") {
+                let bytes = read_limited_http_body(response, MAX_HTTP_JSON_BYTES, "JSON").await?;
+                let text = String::from_utf8_lossy(&bytes).trim().to_string();
+                if text.is_empty() {
+                    HttpActionOutcome::Empty
+                } else {
+                    HttpActionOutcome::Json(text)
+                }
+            } else if mime.starts_with("audio/") || mime == "application/octet-stream" {
+                let bytes = read_limited_http_body(response, MAX_HTTP_AUDIO_BYTES, "音频").await?;
+                anyhow::ensure!(!bytes.is_empty(), "HTTP 音频响应为空");
+                HttpActionOutcome::Audio {
+                    bytes: axum::body::Bytes::from(bytes),
+                    content_type: if mime.is_empty() {
+                        "application/octet-stream".into()
+                    } else {
+                        mime
+                    },
+                }
+            } else {
+                bail!("不支持的 HTTP 响应类型：{mime}");
+            }
+        }
+    };
+    info!(
+        event_name = "http.requested",
+        method = %method,
+        host = %source_host,
+        status = status.as_u16(),
+        response_mode = match response_mode {
+            xa_skill_protocol::HttpRequestResponseMode::Ignore => "ignore",
+            xa_skill_protocol::HttpRequestResponseMode::Auto => "auto",
+        },
+        "HTTP 请求完成"
+    );
+    Ok(outcome)
+}
+
+fn parse_http_response_actions(
+    body: &str,
+    allow_udp: bool,
+    has_more: bool,
+) -> Result<Vec<xa_skill_protocol::VoiceAction>> {
+    use xa_skill_protocol::{AudioSource, VoiceAction};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Batch {
+        actions: Vec<VoiceAction>,
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|err| anyhow::anyhow!("HTTP JSON 响应解析失败：{err}"))?;
+    let actions = if value.get("actions").is_some() {
+        serde_json::from_value::<Batch>(value)
+            .map_err(|err| anyhow::anyhow!("HTTP JSON 响应动作无效：{err}"))?
+            .actions
+    } else {
+        vec![serde_json::from_value::<VoiceAction>(value)
+            .map_err(|err| anyhow::anyhow!("HTTP JSON 响应动作无效：{err}"))?]
+    };
+    if actions.is_empty() {
+        return Ok(actions);
+    }
+    anyhow::ensure!(
+        actions.len() <= MAX_HTTP_RESPONSE_ACTIONS,
+        "HTTP 响应动作数量超出限制"
+    );
+    for action in &actions {
+        if matches!(
+            action,
+            VoiceAction::InvokeSkill { .. } | VoiceAction::HttpRequest { .. }
+        ) {
+            bail!("HTTP 响应不允许调用其他技能或发送 HTTP 请求");
+        }
+        if action.reply_options().is_some() {
+            bail!("HTTP 响应不支持追问");
+        }
+        match action {
+            VoiceAction::SendUdp { .. } => {
+                anyhow::ensure!(allow_udp, "此 HTTP 步骤未允许响应动作发送 UDP 数据包");
+            }
+            VoiceAction::Audio { source, .. } | VoiceAction::PlayMedia { source, .. } => {
+                let AudioSource::Url {
+                    url,
+                    direct: false,
+                } = source
+                else {
+                    bail!("HTTP 响应仅支持服务器中转的 HTTP(S) URL 音频");
+                };
+                crate::audio_proxy::validate(url)?;
+            }
+            _ => {}
+        }
+    }
+    VoiceAction::validate_sequence(&actions).map_err(anyhow::Error::msg)?;
+    if has_more
+        && actions.iter().any(|action| {
+            matches!(
+                action,
+                VoiceAction::PlayMedia { .. } | VoiceAction::Resume {} | VoiceAction::Stop {}
+            )
+        })
+    {
+        bail!("HTTP 响应中的播放媒体、恢复或停止动作必须位于整条规则最后");
+    }
+    Ok(actions)
+}
+
+enum PreparedAction {
+    Voice(xa_skill_protocol::VoiceAction),
+    InlineAudio(crate::audio_proxy::Source),
+}
+
+struct PreparedStep {
+    access: crate::skills::SkillAccess,
+    action: PreparedAction,
+    audio: Option<crate::audio_proxy::Source>,
+    udp_target: Arc<dyn SpeakerBackend>,
+}
+
+fn prepare_owned_step(
+    owned: OwnedAction,
+    devices: &crate::devices::SpeakerRegistry,
+    backend: &Arc<dyn SpeakerBackend>,
+) -> Result<PreparedStep> {
+    use crate::audio_proxy::Source;
+    use xa_skill_protocol::VoiceAction as Step;
+    let OwnedAction { access, action } = owned;
+    if matches!(action, Step::InvokeSkill { .. }) {
+        bail!("skill invocation was not expanded");
+    }
+    if let Step::HttpRequest {
+        method,
+        url,
+        headers,
+        ..
+    } = &action
+    {
+        validate_http_action(method, url, headers)?;
+    }
+    access.check(&action)?;
+    let mut udp_target = backend.clone();
+    let audio = match &action {
+        Step::PlayMedia { source, .. }
+            if matches!(source, xa_skill_protocol::AudioSource::PcmStream { .. }) =>
+        {
+            bail!("PCM stream audio is only supported for play_audio")
+        }
+        Step::Audio { source, .. } | Step::PlayMedia { source, .. } => {
+            Some(Source::bind(source, &access)?)
+        }
+        Step::SendUdp {
+            via: Some(via), ..
+        } if via == "server" => None,
+        Step::SendUdp { via, .. } => {
+            if let Some(via) = via
+                .as_ref()
+                .filter(|via| via.as_str() != backend.device_id())
+            {
+                udp_target = devices
+                    .get_backend(via)
+                    .ok_or_else(|| anyhow::anyhow!("unknown speaker {via}"))?;
+            }
+            anyhow::ensure!(
+                udp_target
+                    .device_info()
+                    .is_some_and(|d| d.speaker_caps.send_udp),
+                "音箱不支持局域网发包"
+            );
+            None
+        }
+        _ => None,
+    };
+    Ok(PreparedStep {
+        access,
+        action: PreparedAction::Voice(action),
+        audio,
+        udp_target,
+    })
+}
+
+fn enqueue_dynamic_actions(
+    actions: Vec<xa_skill_protocol::VoiceAction>,
+    access: &crate::skills::SkillAccess,
+    devices: &crate::devices::SpeakerRegistry,
+    backend: &Arc<dyn SpeakerBackend>,
+    prepared: &mut std::collections::VecDeque<PreparedStep>,
+    executed: usize,
+) -> Result<()> {
+    if actions.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        executed
+            .saturating_add(prepared.len())
+            .saturating_add(actions.len())
+            <= MAX_SEQUENCE_ACTIONS,
+        "动态动作数量超出限制"
+    );
+    let mut new_steps = Vec::with_capacity(actions.len());
+    for action in actions {
+        new_steps.push(prepare_owned_step(
+            OwnedAction {
+                access: access.clone(),
+                action,
+            },
+            devices,
+            backend,
+        )?);
+    }
+    for step in new_steps.into_iter().rev() {
+        prepared.push_front(step);
+    }
+    Ok(())
 }
 
 async fn play_dialog_pcm(
@@ -443,6 +823,7 @@ pub struct SpeakerRuntime {
     dnd: Arc<RwLock<DndPolicy>>,
     dnd_write_lock: Mutex<()>,
     queues: Mutex<HashMap<String, Arc<SpeakerHandle>>>,
+    http: reqwest::Client,
 
     playback: Option<Arc<PlaybackCoordinator>>,
 }
@@ -462,11 +843,17 @@ impl SpeakerRuntime {
         if let Some(ref coord) = playback {
             coord.set_resume_after_interrupt(dnd.resume_music_after_interrupt);
         }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
         Ok(Self {
             store,
             dnd: Arc::new(RwLock::new(dnd)),
             dnd_write_lock: Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
+            http,
 
             playback,
         })
@@ -655,12 +1042,34 @@ impl SpeakerRuntime {
         proxy: &crate::audio_proxy::AudioProxy,
         access: &crate::skills::SkillAccess,
     ) -> Result<()> {
+        let steps = actions
+            .into_iter()
+            .map(|action| OwnedAction {
+                access: access.clone(),
+                action,
+            })
+            .collect();
+        self.deliver_sequence_steps(devices, backend, invoke, steps, proxy)
+            .await
+            .map(|_| ())
+    }
+
+    /// Execute already-expanded actions owned by one or more skill instances.
+    pub async fn deliver_sequence_steps(
+        &self,
+        devices: &crate::devices::SpeakerRegistry,
+        backend: Arc<dyn SpeakerBackend>,
+        invoke: Invocation<'_>,
+        steps: Vec<OwnedAction>,
+        proxy: &crate::audio_proxy::AudioProxy,
+    ) -> Result<DeliverySummary> {
         use crate::audio_proxy::Source;
         use crate::playback::CoreMediaPlayRequest;
         use xa_agent_protocol::PlaybackAction;
         use xa_skill_protocol::{priority, VoiceAction as Step};
+        let actions: Vec<Step> = steps.iter().map(|step| step.action.clone()).collect();
         match invoke {
-            Invocation::Voice(_) => Step::validate_sequence(&actions),
+            Invocation::Voice(_) => Step::validate_expanded_sequence(&actions),
             _ => Step::validate_non_voice(&actions),
         }
         .map_err(anyhow::Error::msg)?;
@@ -678,46 +1087,39 @@ impl SpeakerRuntime {
             Invocation::Voice(id) => Some(id.to_string()),
             _ => None,
         };
-        let mut prepared = Vec::new();
-        for step in actions {
-            access.check(&step)?;
-            let mut udp_target = backend.clone();
-            let audio = match &step {
-                Step::PlayMedia { source, .. }
-                    if matches!(source, xa_skill_protocol::AudioSource::PcmStream { .. }) =>
-                {
-                    bail!("PCM stream audio is only supported for play_audio")
-                }
-                Step::Audio { source, .. } | Step::PlayMedia { source, .. } => {
-                    Some(Source::bind(source, access)?)
-                }
-                Step::SendUdp { via: Some(via), .. } if via == "server" => None,
-                Step::SendUdp { via, .. } => {
-                    if let Some(via) = via
-                        .as_ref()
-                        .filter(|via| via.as_str() != backend.device_id())
-                    {
-                        udp_target = devices
-                            .get_backend(via)
-                            .ok_or_else(|| anyhow::anyhow!("unknown speaker {via}"))?;
-                    }
-                    anyhow::ensure!(
-                        udp_target
-                            .device_info()
-                            .is_some_and(|d| d.speaker_caps.send_udp),
-                        "音箱不支持局域网发包"
-                    );
-                    None
-                }
-                _ => None,
-            };
-            prepared.push((step, audio, udp_target));
+        let mut prepared: std::collections::VecDeque<PreparedStep> = std::collections::VecDeque::new();
+        for owned in steps {
+            prepared.push_back(prepare_owned_step(owned, devices, &backend)?);
         }
         let id = backend.device_id();
-        let total = prepared.len();
-        for (index, (step, audio, udp_target)) in prepared.into_iter().enumerate() {
-            async {
-                access.check(&step)?;
+        let mut executed = 0usize;
+        let mut summary = DeliverySummary::default();
+        let mut spoken_texts: Vec<String> = Vec::new();
+        while let Some(prep) = prepared.pop_front() {
+            executed += 1;
+            let index = executed;
+            let total = executed + prepared.len();
+            let PreparedStep {
+                access,
+                action,
+                audio,
+                udp_target,
+            } = prep;
+            let owner_id = access.id.clone();
+            let mut log_fields = xa_log::current();
+            if let Some(caller) = log_fields
+                .get("skill_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .filter(|caller| caller != &owner_id)
+            {
+                log_fields.insert("invoked_by".into(), caller.into());
+            }
+            log_fields.insert("skill_id".into(), owner_id.clone().into());
+            let result: Result<()> = xa_log::scope(log_fields, async {
+                if let PreparedAction::Voice(step) = &action {
+                    access.check(step)?;
+                }
                 if source == TriggerSource::Proactive {
                     anyhow::ensure!(access.allows("proactive"), "missing proactive permission");
                     anyhow::ensure!(
@@ -725,39 +1127,17 @@ impl SpeakerRuntime {
                         "dnd_active"
                     );
                 }
-                let name = serde_json::to_value(&step)?["type"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                info!(event_name="action.started",action=%name,step=index+1,total,"执行技能动作");
-                match step {
-                    Step::Speak { text, .. } => {
-                        let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
-                        let duration = estimate_tts_duration(&text);
-                        let outcome = self
-                            .submit(
-                                backend.clone(),
-                                AudioAction::Speak {
-                                    text,
-                                    dialog_id: dialog.clone(),
-                                    interrupt_first: cloud && dialog.is_some(),
-                                },
-                                priority,
-                                source,
-                                false,
-                            )
-                            .await?;
-                        anyhow::ensure!(
-                            outcome.accepted,
-                            "播报被跳过 {:?}",
-                            outcome.skipped_reason
-                        );
-                        if cloud && index + 1 < total {
-                            tokio::time::sleep(duration).await;
-                        }
-                    }
-                    Step::Audio { .. } => {
-                        let clip = Clip::Skill(proxy.clone(), audio.unwrap());
+                let name: String = match &action {
+                    PreparedAction::InlineAudio(_) => "play_audio".to_string(),
+                    PreparedAction::Voice(step) => serde_json::to_value(step)?["type"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                };
+                info!(event_name="action.started",action=%name,step=index,total,"执行技能动作");
+                match action {
+                    PreparedAction::InlineAudio(clip_source) => {
+                        let clip = Clip::Skill(proxy.clone(), clip_source);
                         let action = if let Some(dialog_id) = dialog.clone() {
                             AudioAction::DialogAudio { clip, dialog_id }
                         } else {
@@ -775,91 +1155,221 @@ impl SpeakerRuntime {
                             "播放被跳过 {:?}",
                             outcome.skipped_reason
                         );
+                        summary.had_output = true;
                     }
-                    Step::PlayMedia {
-                        title,
-                        duration_sec,
-                        seek_ms,
-                        resumable,
-                        ..
-                    } => {
-                        let (session_id, ticket) = match invoke {
-                            Invocation::Media(s, t) => (Some(s.to_owned()), Some(t)),
-                            _ => (None, None),
-                        };
-                        let focus = self.focus(id);
-                        let owner = access.id.clone();
-                        let reserved = access.media_id.clone();
-                        let target = backend.clone();
-                        let proxy = proxy.clone();
-                        let dialog_id = dialog.clone();
-                        let outcome = self
-                            .run(id, source, priority::MUSIC, async move {
-                                let (url, lease) = proxy.register(audio.unwrap(), true)?;
-                                let req = CoreMediaPlayRequest {
-                                    session_id,
-                                    url,
-                                    title,
-                                    duration_sec,
-                                    seek_ms,
-                                    resumable,
-                                    dialog_id,
-                                };
-                                focus
-                                    .play_bound(&owner, target, req, reserved, ticket, lease)
+                    PreparedAction::Voice(step) => match step {
+                        Step::Speak { text, .. } => {
+                            let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
+                            let duration = estimate_tts_duration(&text);
+                            let spoken_text = text.clone();
+                            let outcome = self
+                                .submit(
+                                    backend.clone(),
+                                    AudioAction::Speak {
+                                        text,
+                                        dialog_id: dialog.clone(),
+                                        interrupt_first: cloud && dialog.is_some(),
+                                    },
+                                    priority,
+                                    source,
+                                    false,
+                                )
+                                .await?;
+                            anyhow::ensure!(
+                                outcome.accepted,
+                                "播报被跳过 {:?}",
+                                outcome.skipped_reason
+                            );
+                            spoken_texts.push(spoken_text);
+                            summary.had_output = true;
+                            if cloud && !prepared.is_empty() {
+                                // Cloud MiNA speaks asynchronously; wait an estimated duration before
+                                // the next action so the sequence does not overlap.
+                                tokio::time::sleep(duration).await;
+                            }
+                        }
+                        Step::Audio { .. } => {
+                            let clip = Clip::Skill(proxy.clone(), audio.unwrap());
+                            let action = if let Some(dialog_id) = dialog.clone() {
+                                AudioAction::DialogAudio { clip, dialog_id }
+                            } else {
+                                AudioAction::PlayUrl {
+                                    clip,
+                                    dialog_id: None,
+                                    interrupt_first: false,
+                                }
+                            };
+                            let outcome = self
+                                .submit(backend.clone(), action, priority, source, false)
+                                .await?;
+                            anyhow::ensure!(
+                                outcome.accepted,
+                                "播放被跳过 {:?}",
+                                outcome.skipped_reason
+                            );
+                            summary.had_output = true;
+                        }
+                        Step::PlayMedia {
+                            title,
+                            duration_sec,
+                            seek_ms,
+                            resumable,
+                            ..
+                        } => {
+                            let (session_id, ticket) = match invoke {
+                                Invocation::Media(s, t) => (Some(s.to_owned()), Some(t)),
+                                _ => (None, None),
+                            };
+                            let focus = self.focus(id);
+                            let owner = access.id.clone();
+                            let reserved = access.media_id.clone();
+                            let target = backend.clone();
+                            let proxy = proxy.clone();
+                            let dialog_id = dialog.clone();
+                            let outcome = self
+                                .run(id, source, priority::MUSIC, async move {
+                                    let (url, lease) = proxy.register(audio.unwrap(), true)?;
+                                    let req = CoreMediaPlayRequest {
+                                        session_id,
+                                        url,
+                                        title,
+                                        duration_sec,
+                                        seek_ms,
+                                        resumable,
+                                        dialog_id,
+                                    };
+                                    focus
+                                        .play_bound(&owner, target, req, reserved, ticket, lease)
+                                        .await
+                                        .map_err(anyhow::Error::msg)
+                                })
+                                .await??;
+                            anyhow::ensure!(
+                                outcome.accepted,
+                                "媒体请求被拒绝 {:?}",
+                                outcome.skipped_reason
+                            );
+                        }
+                        Step::HttpRequest {
+                            method,
+                            url,
+                            headers,
+                            body,
+                            timeout_ms,
+                            response_mode,
+                            allow_udp,
+                        } => {
+                            let http = self.http.clone();
+                            let outcome = self
+                                .run(id, source, priority, async move {
+                                    execute_http_request(
+                                        http,
+                                        method,
+                                        url,
+                                        headers,
+                                        body,
+                                        timeout_ms,
+                                        response_mode,
+                                    )
                                     .await
-                                    .map_err(anyhow::Error::msg)
+                                })
+                                .await??;
+                            match outcome {
+                                HttpActionOutcome::Ignored | HttpActionOutcome::Empty => {}
+                                HttpActionOutcome::Text(text) => {
+                                    enqueue_dynamic_actions(
+                                        vec![Step::Speak {
+                                            text,
+                                            expect_reply: None,
+                                        }],
+                                        &access,
+                                        devices,
+                                        &backend,
+                                        &mut prepared,
+                                        executed,
+                                    )?;
+                                }
+                                HttpActionOutcome::Json(body) => {
+                                    let has_more = !prepared.is_empty();
+                                    let actions =
+                                        parse_http_response_actions(&body, allow_udp, has_more)?;
+                                    enqueue_dynamic_actions(
+                                        actions,
+                                        &access,
+                                        devices,
+                                        &backend,
+                                        &mut prepared,
+                                        executed,
+                                    )?;
+                                }
+                                HttpActionOutcome::Audio {
+                                    bytes,
+                                    content_type,
+                                } => {
+                                    anyhow::ensure!(
+                                        executed
+                                            .saturating_add(prepared.len())
+                                            .saturating_add(1)
+                                            <= MAX_SEQUENCE_ACTIONS,
+                                        "动态动作数量超出限制"
+                                    );
+                                    let clip_source = Source::Bytes { bytes, content_type };
+                                    prepared.push_front(PreparedStep {
+                                        access: access.clone(),
+                                        action: PreparedAction::InlineAudio(clip_source),
+                                        audio: None,
+                                        udp_target: backend.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
+                        other => {
+                            let focus = self.focus(id);
+                            let target = backend.clone();
+                            self.run(id, source, priority, async move {
+                                let id = target.device_id();
+                                match other {
+                                    Step::SendUdp { packet, via } => {
+                                        if via.as_deref() == Some("server") {
+                                            server_udp(&packet).await?
+                                        } else {
+                                            udp_target.send_udp(packet).await?
+                                        }
+                                    }
+                                    Step::SetVolume { value } => {
+                                        target
+                                            .playback_ctrl(PlaybackAction::SetVolume {
+                                                volume: value,
+                                            })
+                                            .await?
+                                    }
+                                    Step::Pause {} => {
+                                        target.playback_ctrl(PlaybackAction::Pause).await?;
+                                        focus.user_pause(id);
+                                    }
+                                    Step::Resume {} => {
+                                        target.playback_ctrl(PlaybackAction::Play).await?;
+                                        focus.user_resume(id);
+                                    }
+                                    Step::Stop {} => {
+                                        focus.on_global_stop(id, Some(target.clone())).await
+                                    }
+                                    _ => bail!("unsupported skill action"),
+                                }
+                                Ok::<_, anyhow::Error>(())
                             })
                             .await??;
-                        anyhow::ensure!(
-                            outcome.accepted,
-                            "媒体请求被拒绝 {:?}",
-                            outcome.skipped_reason
-                        );
-                    }
-                    Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
-                    other => {
-                        let focus = self.focus(id);
-                        let target = backend.clone();
-                        self.run(id, source, priority, async move {
-                            let id = target.device_id();
-                            match other {
-                                Step::SendUdp { packet, via } => {
-                                    if via.as_deref() == Some("server") {
-                                        server_udp(&packet).await?
-                                    } else {
-                                        udp_target.send_udp(packet).await?
-                                    }
-                                }
-                                Step::SetVolume { value } => {
-                                    target
-                                        .playback_ctrl(PlaybackAction::SetVolume { volume: value })
-                                        .await?
-                                }
-                                Step::Pause {} => {
-                                    target.playback_ctrl(PlaybackAction::Pause).await?;
-                                    focus.user_pause(id);
-                                }
-                                Step::Resume {} => {
-                                    target.playback_ctrl(PlaybackAction::Play).await?;
-                                    focus.user_resume(id);
-                                }
-                                Step::Stop {} => {
-                                    focus.on_global_stop(id, Some(target.clone())).await
-                                }
-                                _ => unreachable!(),
-                            }
-                            Ok::<_, anyhow::Error>(())
-                        })
-                        .await??;
-                    }
+                        }
+                    },
                 }
                 Ok::<_, anyhow::Error>(())
-            }
-            .await
-            .map_err(|e| anyhow::anyhow!("action {}: {e:#}", index + 1))?;
+            })
+            .await;
+            result.map_err(|e| anyhow::anyhow!("action {index}: {e:#}"))?;
         }
-        Ok(())
+        summary.transcript = spoken_texts.join(" ");
+        Ok(summary)
     }
 
     pub async fn submit(
@@ -1066,11 +1576,35 @@ mod tests {
     use xa_skill_protocol::priority;
     use xa_skill_protocol::BackendKind;
 
+    #[derive(Clone)]
+    struct HttpHitState {
+        hits: Arc<std::sync::Mutex<Vec<(std::time::Instant, Option<String>, String)>>>,
+    }
+
+    async fn http_hit_handler(
+        axum::extract::State(state): axum::extract::State<HttpHitState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> axum::http::StatusCode {
+        let header = headers
+            .get("x-test")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        state
+            .hits
+            .lock()
+            .unwrap()
+            .push((std::time::Instant::now(), header, String::from_utf8_lossy(&body).into_owned()));
+        axum::http::StatusCode::NO_CONTENT
+    }
+
     struct MockBackend {
         id: String,
         mode: BackendKind,
         status: RwLock<PlaybackStatus>,
         log: Mutex<Vec<String>>,
+        speak_timings: Mutex<Vec<(String, std::time::Instant, std::time::Instant)>>,
+        speak_delay: Mutex<Duration>,
         online: AtomicBool,
     }
 
@@ -1085,12 +1619,22 @@ mod tests {
                 mode,
                 status: RwLock::new(status),
                 log: Mutex::new(Vec::new()),
+                speak_timings: Mutex::new(Vec::new()),
+                speak_delay: Mutex::new(Duration::ZERO),
                 online: AtomicBool::new(true),
             })
         }
 
         fn events(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
+        }
+
+        fn set_speak_delay(&self, delay: Duration) {
+            *self.speak_delay.lock().unwrap() = delay;
+        }
+
+        fn speak_timings(&self) -> Vec<(String, std::time::Instant, std::time::Instant)> {
+            self.speak_timings.lock().unwrap().clone()
         }
     }
 
@@ -1112,6 +1656,15 @@ mod tests {
             *self.status.read().unwrap()
         }
         async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()> {
+            let started = std::time::Instant::now();
+            let delay = *self.speak_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.speak_timings
+                .lock()
+                .unwrap()
+                .push((cmd.text.clone(), started, std::time::Instant::now()));
             self.log.lock().unwrap().push(format!("speak:{}", cmd.text));
             Ok(())
         }
@@ -1324,6 +1877,362 @@ mod tests {
         assert_eq!(backend.events(), vec!["speak:urgent", "speak:voice-reply",]);
 
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn deliver_sequence_waits_for_previous_skill_speak_completion() {
+        let tmp =
+            std::env::temp_dir().join(format!("xa-speaker_runtime-wait-{}", uuid::Uuid::new_v4()));
+        let store = PersistentStore::new(tmp.clone()).unwrap();
+        let speaker_runtime = SpeakerRuntime::new(store.clone()).unwrap();
+        let (backend_event_tx, _) = tokio::sync::broadcast::channel(8);
+        let devices =
+            crate::devices::SpeakerRegistry::new(store.clone(), backend_event_tx).unwrap();
+        let proxy =
+            crate::audio_proxy::AudioProxy::new("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/switch", axum::routing::post(http_hit_handler))
+            .with_state(HttpHitState { hits: hits.clone() });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = MockBackend::new("spk-wait", PlaybackStatus::Idle);
+        backend.set_speak_delay(Duration::from_millis(120));
+        let steps = vec![
+            OwnedAction {
+                access: crate::skills::SkillAccess::for_test("schedule", tmp.join("schedule")),
+                action: xa_skill_protocol::VoiceAction::Speak {
+                    text: "今天有一项日程".into(),
+                    expect_reply: None,
+                },
+            },
+            OwnedAction {
+                access: crate::skills::SkillAccess::for_test("radio", tmp.join("radio")),
+                action: xa_skill_protocol::VoiceAction::Speak {
+                    text: "接下来播放电台".into(),
+                    expect_reply: None,
+                },
+            },
+            OwnedAction {
+                access: crate::skills::SkillAccess::for_test("rules", tmp.join("rules")),
+                action: xa_skill_protocol::VoiceAction::HttpRequest {
+                    method: "POST".into(),
+                    url: format!("http://{http_addr}/switch?token=secret"),
+                    headers: [("X-Test".into(), "ok".into())].into_iter().collect(),
+                    body: "{\"input\":\"hdmi1\"}".into(),
+                    timeout_ms: Some(5_000),
+                    response_mode: xa_skill_protocol::HttpRequestResponseMode::Ignore,
+                    allow_udp: false,
+                },
+            },
+        ];
+        speaker_runtime
+            .deliver_sequence_steps(
+                &devices,
+                backend.clone(),
+                Invocation::Voice("dlg-wait"),
+                steps,
+                &proxy,
+            )
+            .await
+            .unwrap();
+        let timings = backend.speak_timings();
+        assert_eq!(timings.len(), 2);
+        let (first_text, first_start, first_end) = &timings[0];
+        let (second_text, second_start, second_end) = &timings[1];
+        assert_eq!(first_text, "今天有一项日程");
+        assert_eq!(second_text, "接下来播放电台");
+        assert!(
+            first_end.duration_since(*first_start) >= Duration::from_millis(100),
+            "mock speak delay was not applied"
+        );
+        assert!(
+            *second_start >= *first_end,
+            "next skill action started before the previous speak completed"
+        );
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].0 >= *second_end,
+            "HTTP request ran before the previous speak completed"
+        );
+        assert_eq!(hits[0].1.as_deref(), Some("ok"));
+        assert_eq!(hits[0].2, "{\"input\":\"hdmi1\"}");
+        drop(hits);
+        server.abort();
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn deliver_sequence_expands_http_text_response_into_speech() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/text",
+            axum::routing::get(|| async {
+                ([(axum::http::header::CONTENT_TYPE, "text/plain")], "动态播报")
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp =
+            std::env::temp_dir().join(format!("xa-speaker_runtime-http-{}", uuid::Uuid::new_v4()));
+        let store = PersistentStore::new(tmp.clone()).unwrap();
+        let speaker_runtime = SpeakerRuntime::new(store.clone()).unwrap();
+        let (backend_event_tx, _) = tokio::sync::broadcast::channel(8);
+        let devices =
+            crate::devices::SpeakerRegistry::new(store.clone(), backend_event_tx).unwrap();
+        let proxy =
+            crate::audio_proxy::AudioProxy::new("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let backend = MockBackend::new("spk-http", PlaybackStatus::Idle);
+        let steps = vec![OwnedAction {
+            access: crate::skills::SkillAccess::for_test("rules", tmp.join("rules")),
+            action: xa_skill_protocol::VoiceAction::HttpRequest {
+                method: "GET".into(),
+                url: format!("http://{addr}/text"),
+                headers: Default::default(),
+                body: String::new(),
+                timeout_ms: Some(5_000),
+                response_mode: xa_skill_protocol::HttpRequestResponseMode::Auto,
+                allow_udp: false,
+            },
+        }];
+        let summary = speaker_runtime
+            .deliver_sequence_steps(
+                &devices,
+                backend.clone(),
+                Invocation::Voice("dlg-http"),
+                steps,
+                &proxy,
+            )
+            .await
+            .unwrap();
+        assert!(summary.had_output);
+        assert_eq!(summary.transcript, "动态播报");
+        let timings = backend.speak_timings();
+        assert_eq!(timings.len(), 1);
+        assert_eq!(timings[0].0, "动态播报");
+        server.abort();
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn http_action_supports_response_modes_and_restrictions() {
+        use xa_skill_protocol::HttpRequestResponseMode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/text",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        "来自接口的播报",
+                    )
+                }),
+            )
+            .route(
+                "/json",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"actions":[{"type":"set_volume","value":30},{"type":"speak","text":"动作播报"}]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/json-invoke",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"actions":[{"type":"invoke_skill","skill_id":"radio","text":"x"}]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/json-expect",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"actions":[{"type":"speak","text":"继续吗","expect_reply":{}}]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/json-http",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"actions":[{"type":"http_request","url":"http://example.local"}]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/json-media",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"actions":[{"type":"play_media","source":{"type":"url","url":"http://example.local/a.mp3"}}]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/json-udp",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"actions":[{"type":"send_udp","packet":{"address":"192.168.1.255","port":9,"payload":[1]}}]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/audio",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "audio/mpeg")],
+                        vec![1u8, 2, 3, 4],
+                    )
+                }),
+            )
+            .route(
+                "/empty",
+                axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/fail",
+                axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    ([(axum::http::header::CONTENT_TYPE, "text/plain")], "slow")
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let call = |path: &str, mode: HttpRequestResponseMode, h: reqwest::Client| {
+            let url = format!("http://{addr}{path}");
+            async move {
+                execute_http_request(
+                    h,
+                    "GET".into(),
+                    url,
+                    Default::default(),
+                    String::new(),
+                    Some(3_000),
+                    mode,
+                )
+                .await
+            }
+        };
+
+        let ignored = call("/text", HttpRequestResponseMode::Ignore, http.clone())
+            .await
+            .unwrap();
+        assert!(matches!(ignored, HttpActionOutcome::Ignored));
+
+        let text = call("/text", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .unwrap();
+        assert!(matches!(text, HttpActionOutcome::Text(v) if v == "来自接口的播报"));
+
+        let json = call("/json", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .unwrap();
+        let body = match json {
+            HttpActionOutcome::Json(body) => body,
+            _ => panic!("expected JSON outcome"),
+        };
+        let actions = parse_http_response_actions(&body, false, false).unwrap();
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[1],
+            xa_skill_protocol::VoiceAction::Speak { text, .. } if text == "动作播报"
+        ));
+
+        for (path, needle) in [
+            ("/json-invoke", "不允许调用"),
+            ("/json-expect", "不支持追问"),
+            ("/json-http", "不允许调用"),
+            ("/json-udp", "未允许响应动作发送 UDP"),
+        ] {
+            let outcome = call(path, HttpRequestResponseMode::Auto, http.clone())
+                .await
+                .unwrap();
+            let body = match outcome {
+                HttpActionOutcome::Json(body) => body,
+                _ => panic!("expected JSON outcome"),
+            };
+            let err = parse_http_response_actions(&body, false, false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(needle), "{path}: {err}");
+        }
+        let udp = call("/json-udp", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .unwrap();
+        let HttpActionOutcome::Json(body) = udp else {
+            panic!("expected JSON outcome");
+        };
+        assert!(parse_http_response_actions(&body, true, false).is_ok());
+
+        let media = call("/json-media", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .unwrap();
+        let HttpActionOutcome::Json(body) = media else {
+            panic!("expected JSON outcome");
+        };
+        let err = parse_http_response_actions(&body, false, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("必须位于整条规则最后"), "{err}");
+
+        let audio = call("/audio", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            audio,
+            HttpActionOutcome::Audio { ref bytes, ref content_type }
+            if bytes.as_ref() == [1, 2, 3, 4] && content_type == "audio/mpeg"
+        ));
+        let empty = call("/empty", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .unwrap();
+        assert!(matches!(empty, HttpActionOutcome::Empty));
+        let err = call("/fail", HttpRequestResponseMode::Auto, http.clone())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("HTTP 500"), "{err}");
+        let err = execute_http_request(
+            http,
+            "GET".into(),
+            format!("http://{addr}/slow"),
+            Default::default(),
+            String::new(),
+            Some(500),
+            HttpRequestResponseMode::Auto,
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        let lower = err.to_lowercase();
+        assert!(
+            err.contains("超时") || lower.contains("timed out") || lower.contains("timeout"),
+            "{err}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

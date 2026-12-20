@@ -13,17 +13,25 @@
   9.  勿扰模式（DND）：主动播报被跳过，force 强制播报可通过
   10. 勿扰模式（DND）：语音技能回复仍可通过
   11. 勿扰策略关闭“中断后自动续播” → 打断后不自动恢复音乐
-  12. 复杂语音规则：本地规则按顺序返回多个播报动作并依次播报
-  13. 复杂语音规则：远端请求返回追问，后续回答沿用同一 session 连续对话
+  12. 复杂语音规则：有序步骤按顺序执行多个播报动作并依次播报
+  13. 复杂语音规则：HTTP 步骤响应自动转为播报和动作，按顺序执行
   14. 打断原厂播报：原厂回答较长问题时，语音执行技能指令，原厂播报立即停止
   15. 被原厂播报打断：音乐播放中询问原厂问题，原厂回答结束后音乐从原位置续播并继续播放一段时间
   16. 原厂播放音乐被本地技能打断：原厂开始播放音乐后唤醒并执行本地固定回复
   17. 自定义唤醒词（通过 xa-voice 独立语音引擎 + xiaomi_aec_uplink）
+ 18. 组合编排：本地规则通过 invoke_skill 顺序调用目标技能并渲染模板变量
+ 19. 组合编排：日程播报完成后调用电台播放（需 schedule 和 radio 技能）
+ 20. 组合编排：目标技能未接管或不存在时失败停止，不执行后续动作
+ 21. 组合编排：HTTP 步骤响应包含 invoke_skill 被拒绝并终止后续步骤
+ 22. 组合编排：最后一步目标技能追问后，下一轮会话切换到目标技能（需 gua-rust 技能）
+ 23. 组合编排：本地动作与 HTTP 接口步骤混排，等待前一步完成后才发送请求
 
 运行前请确保：
   - Mac 音频输出到音箱附近可清晰听见的扬声器，音量足够让音箱拾音；
   - xa-server 正在运行（默认 http://127.0.0.1:37890），且目标音箱在线；
-  - 语音规则（rules） 技能处于 running 状态；
+  - 规则与编排（rules） 技能处于 running 状态并已授权 compose（组合调用）权限；
+  - 场景 19 需安装并启用 schedule 和 radio 技能（可使用 E2E_COMBO_RADIO_TEXT 覆盖电台指令）；
+  - 场景 22 需安装并启用 gua-rust 技能；缺少对应技能时该场景会标记跳过；
   - 如要测试音乐/中断场景，需安装并启用 music（或 radio）技能并配置至少一首可播放曲目；
   - 原厂交互测试（14、15、16）支持 cloud 模式，或 agent 模式且语音输入为 xiaomi_aivs_hook；
   - 每条本地技能回复都会校验本地播报请求/发送文本，并在 cloud 模式下轮询音箱播放状态，
@@ -53,6 +61,7 @@ report.md / report.json（各测试时间点、耗时、失败原因）以及本
   E2E_FACTORY_REPLY_TIMEOUT 等待原厂对话结束的超时秒数（默认 30）
   E2E_FACTORY_RESUME_TIMEOUT 原厂对话结束后等待媒体续播的超时秒数（默认 30）
   E2E_FACTORY_MUSIC_TIMEOUT 等待原厂音乐开始播放的超时秒数（默认 25）
+  E2E_COMBO_RADIO_TEXT     场景 19 组合调用电台技能时传入的指令文本（默认 播放中国之声）
 """
 
 from __future__ import annotations
@@ -89,11 +98,34 @@ E2E_MULTI_RULE_FIRST = "多动作规则第一段播报"
 E2E_MULTI_RULE_SECOND = "多动作规则第二段播报"
 E2E_MULTI_RULE_REPLY = f"{E2E_MULTI_RULE_FIRST} {E2E_MULTI_RULE_SECOND}"
 E2E_MULTI_RULE_ID = "e2e-multi-action-rule"
-E2E_REMOTE_RULE_KEYWORD = "远端连续对话测试"
-E2E_REMOTE_RULE_PROMPT = "远端请求成功，要继续吗"
-E2E_REMOTE_RULE_ANSWER = "继续测试"
-E2E_REMOTE_RULE_REPLY = "连续对话测试成功"
-E2E_REMOTE_RULE_ID = "e2e-remote-followup-rule"
+E2E_HTTP_RULE_KEYWORD = "HTTP响应规则测试"
+E2E_HTTP_TEXT_REPLY = "HTTP文本播报成功"
+E2E_HTTP_ACTION_REPLY = "HTTP动作播报成功"
+E2E_HTTP_RULE_REPLY = f"{E2E_HTTP_TEXT_REPLY} {E2E_HTTP_ACTION_REPLY}"
+E2E_HTTP_RULE_ID = "e2e-http-response-rule"
+E2E_INVOKE_TARGET_RULE_ID = "e2e-compose-target-rule"
+E2E_INVOKE_TARGET_KEYWORD = "组合目标播报"
+E2E_INVOKE_TARGET_TEMPLATE = "目标收到：{{text}}"
+E2E_INVOKE_RULE_ID = "e2e-compose-rule"
+E2E_INVOKE_RULE_KEYWORD = "组合编排测试"
+E2E_INVOKE_RULE_PREFIX = "开始组合测试"
+E2E_INVOKE_EXPECTED_REPLY = "开始组合测试 目标收到：组合目标播报"
+E2E_INVOKE_FAIL_RULE_ID = "e2e-compose-fail-rule"
+E2E_INVOKE_FAIL_KEYWORD = "组合失败测试"
+E2E_INVOKE_FAIL_FORBIDDEN = "失败后不应执行"
+E2E_INVOKE_UNMATCHED_TEXT = "e2e-unmatched-compose-target-9f3a"
+E2E_INVOKE_MISSING_RULE_ID = "e2e-compose-missing-rule"
+E2E_INVOKE_MISSING_KEYWORD = "组合缺失技能测试"
+E2E_INVOKE_MISSING_SKILL = "e2e-missing-skill"
+E2E_INVOKE_WEBHOOK_RULE_ID = "e2e-compose-webhook-rule"
+E2E_INVOKE_WEBHOOK_KEYWORD = "HTTP响应禁止调用测试"
+E2E_INVOKE_FOLLOWUP_RULE_ID = "e2e-compose-followup-rule"
+E2E_INVOKE_FOLLOWUP_KEYWORD = "组合追问测试"
+E2E_INVOKE_FOLLOWUP_FIRST = "这瓜保熟吗"
+E2E_INVOKE_FOLLOWUP_ANSWER = "我问你这瓜保熟吗"
+E2E_INVOKE_HTTP_RULE_ID = "e2e-compose-http-rule"
+E2E_INVOKE_HTTP_KEYWORD = "组合接口测试"
+E2E_INVOKE_HTTP_SPEAK = "开始接口测试"
 LONG_TTS_TEXT = (
     "这是一段用于验证长文本播报被语音指令打断的测试内容，音箱会持续朗读这些文字较长时间。"
     "如果在朗读过程中出现新的唤醒指令，旧的长文本播报应当立即终止，而不应该继续播放，"
@@ -522,6 +554,12 @@ class VoiceE2E:
         self.skip_custom_wake = bool(args.skip_custom_wake)
         self.skip_music = bool(args.skip_music)
         self.skip_factory = bool(args.skip_factory)
+        self.skip_orchestration = bool(args.skip_orchestration)
+        self.combo_radio_text = (
+            getattr(args, "combo_radio_text", "")
+            or os.environ.get("E2E_COMBO_RADIO_TEXT")
+            or "播放中国之声"
+        )
         self.dry_run = bool(args.dry_run)
         self.keep_artifacts = bool(args.keep_artifacts)
 
@@ -561,6 +599,9 @@ class VoiceE2E:
         self.deploy_json: Dict[str, Any] = {}
         self.has_music = False
         self.has_radio = False
+        self.has_schedule = False
+        self.has_gua_rust = False
+        self.rules_compose_granted = False
 
         self.media_skill = ""
         self.media_item_path: Optional[Path] = None
@@ -909,17 +950,31 @@ class VoiceE2E:
     # ------------------------------------------------------------------
     # Config snapshots / mutations
     # ------------------------------------------------------------------
-    def set_rule(self, rule_id: str, keyword: str, response: Dict[str, Any]) -> Dict[str, Any]:
+    def set_rule(self, rule_id: str, keyword: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
         cfg = self.api("GET", "/skills/rules/api/config")
         keep = [r for r in cfg["rules"] if r["id"] != rule_id]
-        rule = {"id": rule_id, "enabled": True, "keywords": [keyword], "response": response}
+        rule = {"id": rule_id, "enabled": True, "keywords": [keyword], "steps": steps}
         return self.api("PUT", "/skills/rules/api/config", {"rules": [rule, *keep]})
 
     def echo_add_rule(self, keyword: str, reply: str, rule_id: str) -> Dict[str, Any]:
-        return self.set_rule(rule_id, keyword, {"mode": "local", "actions": [{"type": "speak", "text": reply}]})
+        return self.set_rule(rule_id, keyword, [{"type": "speak", "text": reply}])
 
     def webhook_set_rule(self, url: str, keyword: str, rule_id: str) -> Dict[str, Any]:
-        return self.set_rule(rule_id, keyword, {"mode": "remote", "url": url, "timeout_ms": 5000})
+        return self.set_rule(
+            rule_id,
+            keyword,
+            [
+                {
+                    "type": "http_request",
+                    "method": "POST",
+                    "url": url,
+                    "headers": {"Content-Type": "application/json"},
+                    "body": "{\"text\":\"{{text}}\",\"device_id\":\"{{device_id}}\"}",
+                    "timeout_ms": 5000,
+                    "response_mode": "auto",
+                }
+            ],
+        )
 
     def dnd_apply(
         self,
@@ -1444,17 +1499,25 @@ class VoiceE2E:
             # Agent backend only ACKs Speak after waiting for native TTS playback
             # to finish; tie the reply text to the skill response for this dialog.
             if dialog_id:
-                self.server_log_wait(
-                    {"event": "skill.responded", "dialog_id": dialog_id},
-                    since_ms,
-                    timeout,
-                    predicate=lambda e: e.get("backend") == mode
-                    and (e.get("fields") or {}).get("reply") == expected_text,
-                    error=(
-                        f"技能回复文本与预期不符（dialog_id={dialog_id}，"
-                        f"预期文本：{expected_text}）"
-                    ),
+                responded = self.server_logs(
+                    {"event": "skill.responded", "dialog_id": dialog_id}, since_ms
                 )
+                if not any(
+                    e.get("backend") == mode
+                    and (e.get("fields") or {}).get("reply") == expected_text
+                    for e in responded
+                ):
+                    # HTTP step responses can generate speech dynamically after the
+                    # initial skill response; confirm the HTTP step ran for this turn.
+                    self.server_log_wait(
+                        {"event": "http.requested", "dialog_id": dialog_id},
+                        since_ms,
+                        timeout,
+                        error=(
+                            f"技能回复文本与预期不符且未检测到 HTTP 步骤执行"
+                            f"（dialog_id={dialog_id}，预期文本：{expected_text}）"
+                        ),
+                    )
             ack_entries = self.server_log_wait(
                 {**req_params, "event": "tts.ack"},
                 req_ts,
@@ -1506,17 +1569,23 @@ class VoiceE2E:
         # Cross-check the skill response and the MiNA ack in addition to the
         # single send log, so a stray cloud log cannot be treated as playback.
         if dialog_id:
-            self.server_log_wait(
-                {"event": "skill.responded", "dialog_id": dialog_id},
-                since_ms,
-                timeout,
-                predicate=lambda e: e.get("backend") == mode
-                and (e.get("fields") or {}).get("reply") == expected_text,
-                error=(
-                    f"技能回复文本与预期不符（dialog_id={dialog_id}，"
-                    f"预期文本：{expected_text}）"
-                ),
+            responded = self.server_logs(
+                {"event": "skill.responded", "dialog_id": dialog_id}, since_ms
             )
+            if not any(
+                e.get("backend") == mode
+                and (e.get("fields") or {}).get("reply") == expected_text
+                for e in responded
+            ):
+                self.server_log_wait(
+                    {"event": "http.requested", "dialog_id": dialog_id},
+                    since_ms,
+                    timeout,
+                    error=(
+                        f"技能回复文本与预期不符且未检测到 HTTP 步骤执行"
+                        f"（dialog_id={dialog_id}，预期文本：{expected_text}）"
+                    ),
+                )
         ack_entries = self.server_log_wait(
             {**cloud_params, "event": "tts.ack"},
             send_ts,
@@ -1705,38 +1774,19 @@ class VoiceE2E:
         if not self.start_mock_webhook():
             return False
         self.modified_rules = True
-        chosen = ""
-        for host in self.local_host_candidates():
-            url = f"http://{host}:{self.mock_port}/hook"
-            try:
-                self.webhook_set_rule(url, E2E_WEBHOOK_KEYWORD, E2E_WEBHOOK_RULE_ID)
-            except Exception as exc:
-                print(f"  [warn] 写入 webhook 规则失败（{url}）: {exc}", file=sys.stderr)
-                continue
-            assert self.mock is not None
-            self.mock.clear()
-            payload = {
-                "text": E2E_WEBHOOK_KEYWORD,
-                "rule_id": E2E_WEBHOOK_RULE_ID,
-                "dry_run": False,
-            }
-            try:
-                probe = self.api("POST", "/skills/rules/api/test", payload)
-            except Exception:
-                continue
-            if (
-                isinstance(probe, dict)
-                and probe.get("ok") is True
-                and probe.get("matched") is True
-                and (probe.get("reply") or "") == E2E_WEBHOOK_REPLY
-            ):
-                chosen = host
-                break
-        if not chosen:
+        candidates = self.local_host_candidates()
+        if not candidates:
             print(
-                "  [warn] xa-server 无法访问本机 mock webhook（可尝试指定 --mock-host <主机/IP>）",
+                "  [warn] 无法确定 xa-server 访问本机 mock webhook 的地址（可尝试指定 --mock-host <主机/IP>）",
                 file=sys.stderr,
             )
+            return False
+        chosen = candidates[0]
+        url = f"http://{chosen}:{self.mock_port}/hook"
+        try:
+            self.webhook_set_rule(url, E2E_WEBHOOK_KEYWORD, E2E_WEBHOOK_RULE_ID)
+        except Exception as exc:
+            print(f"  [warn] 写入 webhook 规则失败（{url}）: {exc}", file=sys.stderr)
             return False
         self.webhook_host = chosen
         print(f"  mock webhook: http://{self.webhook_host}:{self.mock_port}/hook")
@@ -1957,8 +2007,22 @@ class VoiceE2E:
 
         self.has_music = running("music")
         self.has_radio = running("radio")
+        self.has_schedule = running("schedule")
+        self.has_gua_rust = running("gua-rust")
+        rules_skill = next(
+            (
+                s
+                for s in skills
+                if isinstance(s, dict) and s.get("id") == "rules"
+            ),
+            None,
+        )
+        self.rules_compose_granted = bool(
+            rules_skill
+            and "compose" in (rules_skill.get("granted_permissions") or [])
+        )
         if not running("rules"):
-            raise DieError("请先安装并启用语音规则技能（rules）")
+            raise DieError("请先安装并启用规则与编排技能（rules）")
 
         try:
             dep = self.api("GET", "/api/v1/skills/deploy/info")
@@ -2001,8 +2065,8 @@ class VoiceE2E:
         print("  [执行] 9. 勿扰模式：主动播报跳过与 force 强制播报")
         print("  [执行] 10. 勿扰模式：语音技能回复不受限")
         print("  [执行] 11. 勿扰模式：关闭自动续播")
-        print("  [执行] 12. 复杂语音规则：本地规则返回多个播报动作并依次执行")
-        print("  [执行] 13. 复杂语音规则：远端请求 + 连续对话（追问与 in_session）")
+        print("  [执行] 12. 复杂语音规则：有序步骤依次执行多个播报动作")
+        print("  [执行] 13. 复杂语音规则：HTTP 步骤响应转为播报和动作")
         if self.skip_factory:
             print("  [跳过] 14-16. 原厂响应交互（已指定 --skip-factory）")
         else:
@@ -2027,6 +2091,39 @@ class VoiceE2E:
                 print(
                     f"  [尝试] 17. 自定义唤醒词（将启用 xa-voice 并等待连接，唤醒词：{self.custom_wake_word}）"
                 )
+        if self.skip_orchestration:
+            print("  [跳过] 18-23. 组合编排（已指定 --skip-orchestration）")
+        else:
+            if not self.rules_compose_granted:
+                print(
+                    "  [跳过] 18-23. 组合编排（rules 未授权 compose 权限，请先在技能权限中授权）"
+                )
+            else:
+                print(
+                    "  [执行] 18. 组合编排：顺序调用目标技能并渲染模板变量"
+                )
+                if self.has_schedule and self.has_radio:
+                    print(
+                        f"  [执行] 19. 组合编排：日程 → 电台（指令：{self.combo_radio_text}）"
+                    )
+                else:
+                    missing = [
+                        name
+                        for name, ok in (("schedule", self.has_schedule), ("radio", self.has_radio))
+                        if not ok
+                    ]
+                    print(
+                        "  [跳过] 19. 组合编排：日程 → 电台（缺少 "
+                        + "/".join(missing)
+                        + " 技能）"
+                    )
+                print("  [执行] 20. 组合编排：目标未接管/不存在时失败停止")
+                print("  [执行] 21. 组合编排：HTTP 步骤响应禁止调用技能")
+                if self.has_gua_rust:
+                    print("  [执行] 22. 组合编排：最后一步追问切换到目标技能")
+                else:
+                    print("  [跳过] 22. 组合编排：最后一步追问（gua-rust 技能未运行）")
+                print("  [执行] 23. 组合编排：本地动作与 HTTP 接口步骤混排")
         print()
         print("预检查通过。去掉 --dry-run 即可开始真机测试。")
 
@@ -3302,13 +3399,10 @@ class VoiceE2E:
             self.set_rule(
                 E2E_MULTI_RULE_ID,
                 E2E_MULTI_RULE_KEYWORD,
-                {
-                    "mode": "local",
-                    "actions": [
-                        {"type": "speak", "text": E2E_MULTI_RULE_FIRST},
-                        {"type": "speak", "text": E2E_MULTI_RULE_SECOND},
-                    ],
-                },
+                [
+                    {"type": "speak", "text": E2E_MULTI_RULE_FIRST},
+                    {"type": "speak", "text": E2E_MULTI_RULE_SECOND},
+                ],
             )
         except Exception as exc:
             self.fail_test(f"写入多动作语音规则失败: {exc}")
@@ -3408,250 +3502,137 @@ class VoiceE2E:
             f"{E2E_MULTI_RULE_FIRST} / {E2E_MULTI_RULE_SECOND}"
         )
 
-    def test_rule_remote_followup(self) -> None:
-        self.test_name = "复杂语音规则（远端连续对话）"
+    def test_rule_http_response(self) -> None:
+        self.test_name = "复杂语音规则（HTTP 响应转播报与动作）"
         if not self.ensure_webhook_ready():
             self.fail_test("无法准备本地 mock webhook 服务或规则")
             return
         assert self.mock is not None
         assert self.mock_port is not None
-        url = f"http://{self.webhook_host}:{self.mock_port}/hook"
+        base = f"http://{self.webhook_host}:{self.mock_port}"
 
         def responder(rec: Dict[str, Any]) -> Tuple[str, str]:
-            try:
-                req = json.loads(rec.get("body") or "")
-            except Exception:
-                req = {}
-            if isinstance(req, dict) and req.get("in_session") is True:
+            if rec.get("path") == "/http-text":
+                return "text/plain; charset=utf-8", E2E_HTTP_TEXT_REPLY
+            if rec.get("path") == "/http-json":
                 return "application/json", json.dumps(
-                    {"actions": [{"type": "speak", "text": E2E_REMOTE_RULE_REPLY}]},
+                    {
+                        "actions": [
+                            {"type": "set_volume", "value": 33},
+                            {"type": "speak", "text": E2E_HTTP_ACTION_REPLY},
+                        ]
+                    },
                     ensure_ascii=False,
                 )
-            return "application/json", json.dumps(
-                {
-                    "type": "speak",
-                    "text": E2E_REMOTE_RULE_PROMPT,
-                    "expect_reply": {"timeout_secs": 30},
-                },
-                ensure_ascii=False,
-            )
+            return "text/plain; charset=utf-8", "unexpected"
 
         self.mock.responder = responder
         self.mock.clear()
         try:
             try:
                 self.set_rule(
-                    E2E_REMOTE_RULE_ID,
-                    E2E_REMOTE_RULE_KEYWORD,
-                    {
-                        "mode": "remote",
-                        "method": "POST",
-                        "url": url,
-                        "timeout_ms": 8000,
-                    },
+                    E2E_HTTP_RULE_ID,
+                    E2E_HTTP_RULE_KEYWORD,
+                    [
+                        {
+                            "type": "http_request",
+                            "method": "POST",
+                            "url": f"{base}/http-text",
+                            "headers": {"Content-Type": "application/json"},
+                            "body": "{\"text\":\"{{text}}\"}",
+                            "timeout_ms": 5000,
+                            "response_mode": "auto",
+                        },
+                        {
+                            "type": "http_request",
+                            "method": "POST",
+                            "url": f"{base}/http-json",
+                            "headers": {"Content-Type": "application/json"},
+                            "body": "{\"text\":\"{{text}}\"}",
+                            "timeout_ms": 5000,
+                            "response_mode": "auto",
+                        },
+                    ],
                 )
+                self.modified_rules = True
             except Exception as exc:
-                self.fail_test(f"写入远端语音规则失败: {exc}")
+                self.fail_test(f"写入 HTTP 响应规则失败: {exc}")
                 return
             time.sleep(0.6)
             self.announce_test(
                 "测试十三",
-                "复杂语音规则（远端请求与连续对话）",
-                "说出触发关键词，规则向远端 mock 发起请求并播报带追问的回复，"
-                "随后回答追问，远端收到同一 session 的第二次请求并返回最终回复",
+                "复杂语音规则（HTTP 响应转播报与动作）",
+                "说出触发关键词，规则依次请求两个 HTTP 步骤：第一个返回纯文本并转为播报，"
+                "第二个返回 JSON 动作设置音量并继续播报，不进入追问",
             )
 
-            def pred_first(e: Dict[str, Any]) -> bool:
+            def pred(e: Dict[str, Any]) -> bool:
                 return (
                     e.get("matched_skill") == "rules"
                     and e.get("handled") is True
                     and e.get("failed") is False
-                    and (e.get("reply") or "") == E2E_REMOTE_RULE_PROMPT
-                    and E2E_REMOTE_RULE_KEYWORD in (e.get("text") or "")
+                    and (e.get("reply") or "") == E2E_HTTP_RULE_REPLY
+                    and E2E_HTTP_RULE_KEYWORD in (e.get("text") or "")
                 )
 
             watcher = self.start_playback_watch()
             mark = now_ms()
-            assert self.sse is not None
-            sse_mark = self.sse.mark()
-            ev = self.voice_say_expect(E2E_REMOTE_RULE_KEYWORD, pred_first)
+            ev = self.voice_say_expect(E2E_HTTP_RULE_KEYWORD, pred)
             if ev is None:
                 self.fail_test(
-                    f"远端规则首次请求未按预期响应（最后事件：{self.last_event_str()}）"
+                    f"HTTP 响应规则未按预期执行（最后事件：{self.last_event_str()}）"
                 )
                 return
-            dialog1 = str(ev.get("dialog_id") or "")
-            session1 = str(ev.get("session_id") or "")
-            self.assert_local_tts_played(
-                dialog1, E2E_REMOTE_RULE_PROMPT, mark, watcher=watcher
-            )
-
-            requests: List[Dict[str, Any]] = []
-            deadline = time.time() + 4.0
+            dialog_id = str(ev.get("dialog_id") or "")
+            actions: List[str] = []
+            deadline = time.time() + 5.0
             while True:
-                requests = []
-                for rec in self.mock.snapshot():
-                    try:
-                        parsed = json.loads(rec.get("body") or "")
-                    except Exception:
-                        continue
-                    if (
-                        isinstance(parsed, dict)
-                        and parsed.get("rule_id") == E2E_REMOTE_RULE_ID
-                    ):
-                        requests.append(parsed)
-                if requests or time.time() >= deadline:
-                    break
-                time.sleep(0.2)
-            if not requests:
-                self.fail_test("mock webhook 未收到远端规则的首次请求")
-                return
-            first = requests[0]
-            if (
-                first.get("in_session") is not False
-                or E2E_REMOTE_RULE_KEYWORD not in str(first.get("text") or "")
-                or str(first.get("device_id") or "") != self.device_id
-                or str(first.get("dialog_id") or "") != dialog1
-            ):
-                self.fail_test(
-                    f"首次远端请求内容不符：{json.dumps(first, ensure_ascii=False)}"
+                entries = sorted(
+                    self.server_logs(
+                        {"event": "action.started", "dialog_id": dialog_id}, mark
+                    ),
+                    key=lambda e: (int(e.get("id") or 0), int(e.get("ts_ms") or 0)),
                 )
-                return
-            if session1 and str(first.get("session_id") or "") != session1:
-                self.fail_test(
-                    f"首次远端请求 session_id 与事件不一致：{first.get('session_id')} != {session1}"
-                )
-                return
-
-            auto_mic = (
-                not self.is_cloud()
-                and bool(dig(self.device_json, "speaker_caps.reopen_mic"))
-                and not self.device_json.get("mic_muted")
-            )
-            mic_ready = False
-            if auto_mic:
-                try:
-                    self.sse.wait(
-                        sse_mark,
-                        5.0,
-                        "mic_opened",
-                        lambda e: e.get("device_id") == self.device_id
-                        and e.get("dialog_id") == dialog1,
-                    )
-                    mic_ready = True
-                except WaitError as exc:
-                    print(
-                        f"  [warn] 未检测到自动开麦事件，改用唤醒词继续追问: {exc}",
-                        file=sys.stderr,
-                    )
-
-            watcher2 = self.start_playback_watch()
-            ev2: Optional[Dict[str, Any]] = None
-            mark2 = now_ms()
-            for attempt in range(1, 3):
-                assert self.sse is not None
-                sse_answer_mark = self.sse.mark()
-                mark2 = now_ms()
-                mode_label = "自动开麦" if mic_ready else "唤醒词"
-                print(
-                    f"  追问语音（第 {attempt}/2 次，{mode_label}）："
-                    f"{E2E_REMOTE_RULE_ANSWER}"
-                )
-                if mic_ready:
-                    time.sleep(0.3)
-                    self.say_text(E2E_REMOTE_RULE_ANSWER)
-                else:
-                    self.say_text(self.wake_word)
-                    time.sleep(self.wake_delay)
-                    self.say_text(E2E_REMOTE_RULE_ANSWER)
-                try:
-                    ev2 = self.sse.wait(
-                        sse_answer_mark,
-                        self.reply_timeout,
-                        "voice_activity",
-                        lambda e: e.get("device_id") == self.device_id
-                        and e.get("matched_skill") == "rules"
-                        and e.get("handled") is True
-                        and e.get("failed") is False
-                        and (e.get("reply") or "") == E2E_REMOTE_RULE_REPLY,
-                    )
-                    self.last_voice_event = ev2
-                    break
-                except WaitError:
-                    print(
-                        f"  [warn] 第 {attempt}/2 次追问未命中连续对话",
-                        file=sys.stderr,
-                    )
-                    time.sleep(0.5)
-            if ev2 is None:
-                self.fail_test(
-                    f"连续对话追问未按预期响应（最后事件：{self.last_event_str()}）"
-                )
-                return
-            dialog2 = str(ev2.get("dialog_id") or "")
-            session2 = str(ev2.get("session_id") or "")
-            if not dialog2 or dialog2 == dialog1:
-                self.fail_test(
-                    f"连续对话未生成新的 dialog_id（原={dialog1} 现={dialog2}）"
-                )
-                return
-            if session1 and session2 and session2 != session1:
-                self.fail_test(
-                    f"连续对话未复用 session_id（原={session1} 现={session2}）"
-                )
-                return
-            self.assert_local_tts_played(
-                dialog2, E2E_REMOTE_RULE_REPLY, mark2, watcher=watcher2
-            )
-            self.server_log_wait(
-                {"event": "dialog.started", "dialog_id": dialog2},
-                mark2,
-                4.0,
-                predicate=lambda e: dig(e, "fields.in_session") is True,
-                error="追问轮次未被标记为 in_session=true",
-            )
-            second: Optional[Dict[str, Any]] = None
-            deadline = time.time() + 4.0
-            while True:
-                requests = []
-                for rec in self.mock.snapshot():
-                    try:
-                        parsed = json.loads(rec.get("body") or "")
-                    except Exception:
-                        continue
-                    if (
-                        isinstance(parsed, dict)
-                        and parsed.get("rule_id") == E2E_REMOTE_RULE_ID
-                    ):
-                        requests.append(parsed)
-                if len(requests) >= 2:
-                    second = requests[1]
+                actions = [str(dig(e, "fields.action") or "") for e in entries]
+                if actions == ["http_request", "speak", "http_request", "set_volume", "speak"]:
                     break
                 if time.time() >= deadline:
                     break
                 time.sleep(0.2)
-            if second is None:
-                self.fail_test("mock webhook 未收到连续对话的第二次请求")
+            if actions != ["http_request", "speak", "http_request", "set_volume", "speak"]:
+                self.fail_test(f"HTTP 响应动作执行顺序不符：{actions}")
                 return
-            answer_text = str(second.get("text") or "")
-            if (
-                second.get("in_session") is not True
-                or str(second.get("session_id") or "") != str(first.get("session_id") or "")
-                or str(second.get("dialog_id") or "") != dialog2
-                or str(second.get("device_id") or "") != self.device_id
-                or (
-                    E2E_REMOTE_RULE_ANSWER not in answer_text
-                    and "继续" not in answer_text
-                )
-            ):
-                self.fail_test(
-                    f"追问远端请求内容不符：{json.dumps(second, ensure_ascii=False)}"
-                )
+            records = self.mock.snapshot()
+            paths = [rec.get("path") for rec in records]
+            if paths.count("/http-text") < 1 or paths.count("/http-json") < 1:
+                self.fail_test(f"mock HTTP 接口未收到两次请求：{paths}")
                 return
-            self.wait_activity_idle(6.0)
+            for path in ("/http-text", "/http-json"):
+                rec = next(r for r in records if r.get("path") == path)
+                try:
+                    body = json.loads(str(rec.get("body") or ""))
+                except Exception:
+                    body = {}
+                if not isinstance(body, dict) or body.get("text") != E2E_HTTP_RULE_KEYWORD:
+                    self.fail_test(
+                        f"{path} 请求体模板渲染不符：{json.dumps(rec, ensure_ascii=False)}"
+                    )
+                    return
+            tts_reqs = self.server_logs(
+                {"event": "tts.requested", "dialog_id": dialog_id}, mark
+            )
+            if len(tts_reqs) < 2:
+                self.fail_test(f"HTTP 响应转播报只发起了 {len(tts_reqs)} 次 TTS（预期 2 次）")
+                return
+            if watcher is not None:
+                samples = watcher.snapshot()
+                if not any(ts >= mark and status == "playing" for ts, status in samples):
+                    self.fail_test("HTTP 响应播报在 cloud 模式下未观察到播放状态")
+                    return
+            self.wait_activity_idle(8.0)
             self.pass_test(
-                "远端规则首次请求返回追问，追问复用同一 session_id / 新 dialog_id，"
-                f"并返回最终回复：{E2E_REMOTE_RULE_REPLY}"
+                "HTTP 步骤响应纯文本转为播报、JSON 动作按顺序执行："
+                f"{E2E_HTTP_RULE_REPLY}"
             )
         finally:
             if self.mock is not None:
@@ -4176,9 +4157,784 @@ class VoiceE2E:
             f"自定义唤醒词 {self.custom_wake_word} 唤醒并执行固定回复成功"
         )
 
+    def restore_custom_wake_setup(self) -> None:
+        """Restore input provider / voice engine before tests that follow case 17."""
+        if self.modified_provider and self.orig_provider:
+            try:
+                self.api(
+                    "PUT",
+                    f"/api/v1/devices/{self.device_id}/input-provider",
+                    {"provider_id": self.orig_provider},
+                )
+                try:
+                    self.wait_device(
+                        12.0,
+                        lambda dev: dev.get("input_provider_active")
+                        == self.orig_provider,
+                    )
+                except WaitError:
+                    print(
+                        f"  [warn] 语音输入方案恢复等待超时（目标：{self.orig_provider}）",
+                        file=sys.stderr,
+                    )
+            except Exception:
+                print(
+                    f"  [warn] 恢复语音输入方案失败（目标：{self.orig_provider}）",
+                    file=sys.stderr,
+                )
+            self.modified_provider = False
+            time.sleep(0.4)
+        if self.modified_voice and self.voice_backup is not None:
+            try:
+                self.voice_engine_restore(self.voice_backup)
+            except Exception:
+                print("  [warn] 恢复独立语音引擎配置失败", file=sys.stderr)
+            self.modified_voice = False
+
     # ------------------------------------------------------------------
     # Orchestration
     # ------------------------------------------------------------------
+    def orchestration_ready(self) -> bool:
+        if self.skip_orchestration:
+            self.skip_test("已指定 --skip-orchestration")
+            return False
+        if not self.rules_compose_granted:
+            self.fail_test(
+                "rules 未授权 compose 权限，请先在技能权限中授权后重试"
+            )
+            return False
+        return True
+
+    def set_target_rule(self) -> None:
+        self.set_rule(
+            E2E_INVOKE_TARGET_RULE_ID,
+            E2E_INVOKE_TARGET_KEYWORD,
+            [{"type": "speak", "text": E2E_INVOKE_TARGET_TEMPLATE}],
+        )
+
+    def test_rule_invoke_order(self) -> None:
+        self.test_name = "组合编排（顺序调用与模板）"
+        if not self.orchestration_ready():
+            return
+        try:
+            self.set_target_rule()
+            self.set_rule(
+                E2E_INVOKE_RULE_ID,
+                E2E_INVOKE_RULE_KEYWORD,
+                [
+                    {"type": "speak", "text": E2E_INVOKE_RULE_PREFIX},
+                    {
+                        "type": "invoke_skill",
+                        "skill_id": "rules",
+                        "text": E2E_INVOKE_TARGET_KEYWORD,
+                    },
+                ],
+            )
+            self.modified_rules = True
+        except Exception as exc:
+            self.fail_test(f"写入组合编排规则失败: {exc}")
+            return
+        time.sleep(0.6)
+        self.announce_test(
+            "测试十八",
+            "组合编排（顺序调用与模板）",
+            "说出触发关键词，本地规则先播报前缀，再调用目标规则播报带模板变量的内容",
+        )
+
+        def pred(e: Dict[str, Any]) -> bool:
+            return (
+                e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is False
+                and (e.get("reply") or "") == E2E_INVOKE_EXPECTED_REPLY
+                and E2E_INVOKE_RULE_KEYWORD in (e.get("text") or "")
+            )
+
+        watcher = self.start_playback_watch()
+        mark = now_ms()
+        ev = self.voice_say_expect(E2E_INVOKE_RULE_KEYWORD, pred)
+        if ev is None:
+            self.fail_test(
+                f"组合编排未按预期响应（最后事件：{self.last_event_str()}）"
+            )
+            return
+        dialog_id = str(ev.get("dialog_id") or "")
+        expected_target_reply = "目标收到：组合目标播报"
+        self.server_log_wait(
+            {"event": "skill.responded", "skill_id": "rules", "dialog_id": dialog_id},
+            mark,
+            4.0,
+            predicate=lambda e: dig(e, "fields.invoked_by") == "rules"
+            and dig(e, "fields.handled") is True
+            and (e.get("fields") or {}).get("reply") == expected_target_reply,
+            error="未检测到被调用目标技能的 skill.responded（缺少 invoked_by 或文本不符）",
+        )
+        deadline = time.time() + 10.0
+        tts_req: List[Dict[str, Any]] = []
+        tts_ack: List[Dict[str, Any]] = []
+        while True:
+            tts_req = self.server_logs(
+                {"event": "tts.requested", "dialog_id": dialog_id}, mark
+            )
+            tts_ack = self.server_logs(
+                {"event": "tts.ack", "dialog_id": dialog_id}, mark
+            )
+            if (len(tts_req) >= 2 and len(tts_ack) >= 2) or time.time() >= deadline:
+                break
+            time.sleep(0.2)
+        if len(tts_req) < 2:
+            self.fail_test(
+                f"组合编排只发起了 {len(tts_req)} 次本地播报请求（预期 2 次）"
+            )
+            return
+        if len(tts_ack) < 2:
+            self.fail_test(
+                f"组合编排只确认了 {len(tts_ack)} 次本地播报（预期 2 次）"
+            )
+            return
+        steps = self.server_log_wait(
+            {"event": "action.started", "dialog_id": dialog_id},
+            mark,
+            4.0,
+            error="未检测到组合编排的动作执行日志",
+        )
+        speak_steps = [
+            e for e in steps if dig(e, "fields.action") == "speak"
+        ]
+        if len(speak_steps) < 2 or int(speak_steps[-1].get("ts_ms") or 0) < int(
+            speak_steps[0].get("ts_ms") or 0
+        ):
+            self.fail_test("组合编排动作执行顺序不符合预期")
+            return
+        if watcher is not None:
+            samples = watcher.snapshot()
+            if not any(ts >= mark and status == "playing" for ts, status in samples):
+                self.fail_test("组合编排在 cloud 模式下未观察到本地播报播放状态")
+                return
+        self.wait_activity_idle(8.0)
+        self.pass_test(
+            "组合编排按顺序执行前缀播报与目标规则播报，展开文本和日志均正确："
+            f"{E2E_INVOKE_EXPECTED_REPLY}"
+        )
+
+    def test_rule_invoke_schedule_radio(self) -> None:
+        self.test_name = "组合编排（日程 → 电台）"
+        if not self.orchestration_ready():
+            return
+        missing = [
+            name
+            for name, ok in (
+                ("schedule", self.has_schedule),
+                ("radio", self.has_radio),
+            )
+            if not ok
+        ]
+        if missing:
+            self.skip_test(
+                "缺少技能：" + "/".join(missing) + "（场景 19 需要 schedule 和 radio）"
+            )
+            return
+        try:
+            self.set_rule(
+                E2E_INVOKE_RULE_ID,
+                E2E_INVOKE_RULE_KEYWORD,
+                [
+                    {
+                        "type": "invoke_skill",
+                        "skill_id": "schedule",
+                        "text": "今天有什么日程",
+                    },
+                    {
+                        "type": "invoke_skill",
+                        "skill_id": "radio",
+                        "text": self.combo_radio_text,
+                    },
+                ],
+            )
+            self.modified_rules = True
+        except Exception as exc:
+            self.fail_test(f"写入日程/电台组合规则失败: {exc}")
+            return
+        time.sleep(0.6)
+        self.announce_test(
+            "测试十九",
+            "组合编排（日程 → 电台）",
+            f"说出触发关键词，先让日程技能播报今天日程，播报完成后由电台技能处理「{self.combo_radio_text}」并开始播放",
+        )
+        mark = now_ms()
+        try:
+            ev = self.voice_say_expect(
+                E2E_INVOKE_RULE_KEYWORD,
+                lambda e: e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is False
+                and E2E_INVOKE_RULE_KEYWORD in (e.get("text") or ""),
+            )
+            if ev is None:
+                self.fail_test(
+                    f"日程/电台组合未按预期响应（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog_id = str(ev.get("dialog_id") or "")
+            self.server_log_wait(
+                {"event": "skill.responded", "skill_id": "schedule", "dialog_id": dialog_id},
+                mark,
+                8.0,
+                predicate=lambda e: dig(e, "fields.invoked_by") == "rules"
+                and dig(e, "fields.handled") is True,
+                error="未检测到 schedule 被组合调用并响应",
+            )
+            self.server_log_wait(
+                {"event": "skill.responded", "skill_id": "radio", "dialog_id": dialog_id},
+                mark,
+                25.0,
+                predicate=lambda e: dig(e, "fields.invoked_by") == "rules"
+                and dig(e, "fields.handled") is True,
+                error="未检测到 radio 被组合调用并响应（请检查网络和电台技能）",
+            )
+            schedule_steps = self.server_log_wait(
+                {"event": "action.started", "skill_id": "schedule", "dialog_id": dialog_id},
+                mark,
+                6.0,
+                error="未检测到 schedule 动作执行日志",
+            )
+            radio_media_steps = self.server_log_wait(
+                {"event": "action.started", "skill_id": "radio", "dialog_id": dialog_id},
+                mark,
+                15.0,
+                predicate=lambda e: dig(e, "fields.action") == "play_media",
+                error="未检测到 radio 的 play_media 动作（电台可能未返回播放动作）",
+            )
+            sched_ts = int(schedule_steps[-1].get("ts_ms") or 0)
+            radio_ts = int(radio_media_steps[0].get("ts_ms") or 0)
+            if sched_ts > radio_ts:
+                self.fail_test("组合执行顺序不符：电台播放早于日程播报")
+                return
+            ack_logs = self.server_log_wait(
+                {"event": "tts.ack", "dialog_id": dialog_id},
+                mark,
+                8.0,
+                predicate=lambda e: e.get("backend") == self.device_mode()
+                and int(e.get("ts_ms") or 0) >= sched_ts,
+                error="未检测到日程播报完成确认（tts.ack）",
+            )
+            schedule_ack_ts = min(int(e.get("ts_ms") or 0) for e in ack_logs)
+            if radio_ts < schedule_ack_ts:
+                self.fail_test(
+                    "组合执行未等待前一个播报完成："
+                    f"日程播报确认时间 {schedule_ack_ts} 晚于电台动作开始时间 {radio_ts}"
+                )
+                return
+            if self.is_cloud():
+                schedule_logs = self.server_log_wait(
+                    {"event": "skill.responded", "skill_id": "schedule", "dialog_id": dialog_id},
+                    mark,
+                    4.0,
+                    predicate=lambda e: dig(e, "fields.invoked_by") == "rules"
+                    and dig(e, "fields.handled") is True,
+                    error="未检测到 schedule 响应日志，无法校验云端等待时长",
+                )
+                schedule_reply = str(
+                    (schedule_logs[-1].get("fields") or {}).get("reply") or ""
+                )
+                chars = len([c for c in schedule_reply if not c.isspace()])
+                expected_ms = min(30_000, max(3_000, chars * 260 + 2_500))
+                waited_ms = radio_ts - schedule_ack_ts
+                if waited_ms + 300 < expected_ms:
+                    self.fail_test(
+                        "云端模式下日程播报未等待预计时长："
+                        f"预计 {expected_ms}ms，实际仅等待 {waited_ms}ms"
+                    )
+                    return
+            try:
+                self.wait_device(
+                    25.0,
+                    lambda dev: (dev.get("active_media") or {}).get("owner_kind") == "skill"
+                    and (dev.get("active_media") or {}).get("owner_id") == "radio"
+                    and (dev.get("active_media") or {}).get("state") == "playing",
+                    error=lambda: (
+                        "组合调用电台后媒体未进入 radio 所有的 playing 状态"
+                        f"（active_media={self.dev_fmt('active_media')}）"
+                    ),
+                )
+            except WaitError as exc:
+                self.fail_test(str(exc))
+                return
+            self.pass_test(
+                "组合规则先调用日程技能播报，确认播报完成后电台技能才开始播放，且媒体会话归 radio 所有"
+            )
+        finally:
+            self.stop_all_playback()
+
+    def test_rule_invoke_failure_stop(self) -> None:
+        self.test_name = "组合编排（失败即停止）"
+        if not self.orchestration_ready():
+            return
+        try:
+            self.set_rule(
+                E2E_INVOKE_FAIL_RULE_ID,
+                E2E_INVOKE_FAIL_KEYWORD,
+                [
+                    {
+                        "type": "invoke_skill",
+                        "skill_id": "rules",
+                        "text": E2E_INVOKE_UNMATCHED_TEXT,
+                    },
+                    {"type": "speak", "text": E2E_INVOKE_FAIL_FORBIDDEN},
+                ],
+            )
+            self.set_rule(
+                E2E_INVOKE_MISSING_RULE_ID,
+                E2E_INVOKE_MISSING_KEYWORD,
+                [
+                    {
+                        "type": "invoke_skill",
+                        "skill_id": E2E_INVOKE_MISSING_SKILL,
+                        "text": E2E_INVOKE_UNMATCHED_TEXT,
+                    },
+                    {"type": "speak", "text": E2E_INVOKE_FAIL_FORBIDDEN},
+                ],
+            )
+            self.modified_rules = True
+        except Exception as exc:
+            self.fail_test(f"写入失败场景组合规则失败: {exc}")
+            return
+        time.sleep(0.6)
+        self.announce_test(
+            "测试二十",
+            "组合编排（失败即停止）",
+            "分别说出两个会调用未接管技能和不存在技能的触发词，本轮应失败停机，"
+            "不播报后续的“失败后不应执行”",
+        )
+        for keyword in (E2E_INVOKE_FAIL_KEYWORD, E2E_INVOKE_MISSING_KEYWORD):
+            mark = now_ms()
+            ev = self.voice_say_expect(
+                keyword,
+                lambda e, kw=keyword: e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is True
+                and kw in (e.get("text") or ""),
+            )
+            if ev is None:
+                self.fail_test(
+                    f"失败场景「{keyword}」未按预期返回 failed=true（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog_id = str(ev.get("dialog_id") or "")
+            try:
+                self.server_log_wait(
+                    {"event": "dialog.error", "dialog_id": dialog_id},
+                    mark,
+                    4.0,
+                    predicate=lambda e: "编排" in json.dumps(e, ensure_ascii=False),
+                    error=f"失败场景「{keyword}」缺少编排展开失败日志",
+                )
+            except WaitError as exc:
+                self.fail_test(str(exc))
+                return
+            time.sleep(0.4)
+            forbidden_tts = self.server_logs(
+                {"event": "tts.requested", "dialog_id": dialog_id}, mark
+            )
+            if forbidden_tts:
+                self.fail_test(
+                    f"失败场景「{keyword}」仍然发起了播报："
+                    f"{json.dumps(forbidden_tts, ensure_ascii=False)[:500]}"
+                )
+                return
+        self.wait_activity_idle(8.0)
+        self.pass_test(
+            "目标未接管和目标技能不存在两种失败场景均停止执行后续动作且无 TTS 播报"
+        )
+
+    def test_rule_invoke_webhook_forbidden(self) -> None:
+        self.test_name = "组合编排（HTTP 响应禁止调用技能）"
+        if not self.orchestration_ready():
+            return
+        if not self.ensure_webhook_ready():
+            self.fail_test("无法准备本地 mock webhook 服务或规则")
+            return
+        assert self.mock is not None
+        assert self.mock_port is not None
+        url = f"http://{self.webhook_host}:{self.mock_port}/forbidden-invoke"
+
+        def responder(rec: Dict[str, Any]) -> Tuple[str, str]:
+            return "application/json", json.dumps(
+                {
+                    "actions": [
+                        {
+                            "type": "invoke_skill",
+                            "skill_id": "rules",
+                            "text": E2E_INVOKE_TARGET_KEYWORD,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        self.mock.responder = responder
+        self.mock.clear()
+        try:
+            try:
+                self.set_target_rule()
+                self.set_rule(
+                    E2E_INVOKE_WEBHOOK_RULE_ID,
+                    E2E_INVOKE_WEBHOOK_KEYWORD,
+                    [
+                        {
+                            "type": "http_request",
+                            "method": "POST",
+                            "url": url,
+                            "timeout_ms": 5000,
+                            "response_mode": "auto",
+                        }
+                    ],
+                )
+                self.modified_rules = True
+            except Exception as exc:
+                self.fail_test(f"写入 HTTP 响应禁止调用规则失败: {exc}")
+                return
+            time.sleep(0.6)
+            self.announce_test(
+                "测试二十一",
+                "组合编排（HTTP 响应禁止调用技能）",
+                "HTTP 步骤返回包含 invoke_skill 的 JSON 时，服务端应拒绝响应动作并终止本规则，"
+                "不调用任何目标技能",
+            )
+            mark = now_ms()
+            ev = self.voice_say_expect(
+                E2E_INVOKE_WEBHOOK_KEYWORD,
+                lambda e: e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is True
+                and E2E_INVOKE_WEBHOOK_KEYWORD in (e.get("text") or ""),
+            )
+            if ev is None:
+                self.fail_test(
+                    f"HTTP 响应包含 invoke_skill 时未按预期失败终止（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog_id = str(ev.get("dialog_id") or "")
+            error_logs = self.server_log_wait(
+                {"event": "dialog.error", "dialog_id": dialog_id},
+                mark,
+                5.0,
+                predicate=lambda e: "不允许调用其他技能" in json.dumps(e, ensure_ascii=False),
+                error="未检测到 HTTP 响应拒绝 invoke_skill 的错误日志",
+            )
+            if not error_logs:
+                self.fail_test("缺少 HTTP 响应拒绝 invoke_skill 的错误日志")
+                return
+            time.sleep(0.4)
+            entries = self.server_logs({"dialog_id": dialog_id}, mark)
+            invoked = [
+                e
+                for e in entries
+                if e.get("event") in ("skill.invoke", "skill.responded")
+                and dig(e, "fields.invoked_by") == "rules"
+            ]
+            if invoked:
+                self.fail_test(
+                    "HTTP 响应返回的 invoke_skill 被错误执行："
+                    + json.dumps(invoked[:3], ensure_ascii=False)
+                )
+                return
+            if not any(rec.get("path") == "/forbidden-invoke" for rec in self.mock.snapshot()):
+                self.fail_test("mock HTTP 接口未收到请求")
+                return
+            if self.server_logs({"event": "tts.requested", "dialog_id": dialog_id}, mark):
+                self.fail_test("HTTP 响应禁止调用场景不应发起播报")
+                return
+            self.wait_activity_idle(8.0)
+            self.pass_test(
+                "HTTP 步骤响应包含 invoke_skill 被拒绝并终止，未触发任何目标技能"
+            )
+        finally:
+            if self.mock is not None:
+                self.mock.responder = None
+
+    def test_rule_invoke_followup_handoff(self) -> None:
+        self.test_name = "组合编排（最后一步追问切换会话）"
+        if not self.orchestration_ready():
+            return
+        if not self.has_gua_rust:
+            self.skip_test("gua-rust 技能未运行（场景 22 需要该技能）")
+            return
+        try:
+            self.set_rule(
+                E2E_INVOKE_FOLLOWUP_RULE_ID,
+                E2E_INVOKE_FOLLOWUP_KEYWORD,
+                [
+                    {
+                        "type": "invoke_skill",
+                        "skill_id": "gua-rust",
+                        "text": E2E_INVOKE_FOLLOWUP_FIRST,
+                    }
+                ],
+            )
+            self.modified_rules = True
+        except Exception as exc:
+            self.fail_test(f"写入追问组合规则失败: {exc}")
+            return
+        time.sleep(0.6)
+        self.announce_test(
+            "测试二十二",
+            "组合编排（最后一步追问切换会话）",
+            "说出触发关键词，组合规则调用 gua-rust 播放并请求追问，"
+            "回答「我问你这瓜保熟吗」后下一轮应直接路由到 gua-rust",
+        )
+        assert self.sse is not None
+        sse_mark = self.sse.mark()
+        mark = now_ms()
+        ev = self.voice_say_expect(
+            E2E_INVOKE_FOLLOWUP_KEYWORD,
+            lambda e: e.get("matched_skill") == "rules"
+            and e.get("handled") is True
+            and e.get("failed") is False
+            and E2E_INVOKE_FOLLOWUP_KEYWORD in (e.get("text") or ""),
+        )
+        if ev is None:
+            self.fail_test(
+                f"追问组合首轮未按预期响应（最后事件：{self.last_event_str()}）"
+            )
+            return
+        dialog1 = str(ev.get("dialog_id") or "")
+        session1 = str(ev.get("session_id") or "")
+        self.server_log_wait(
+            {"event": "skill.responded", "skill_id": "gua-rust", "dialog_id": dialog1},
+            mark,
+            5.0,
+            predicate=lambda e: dig(e, "fields.invoked_by") == "rules"
+            and dig(e, "fields.handled") is True
+            and dig(e, "fields.expect_reply") is True,
+            error="未检测到 gua-rust 被组合调用并返回 expect_reply",
+        )
+        auto_mic = (
+            not self.is_cloud()
+            and bool(dig(self.device_json, "speaker_caps.reopen_mic"))
+            and not self.device_json.get("mic_muted")
+        )
+        mic_ready = False
+        if auto_mic:
+            try:
+                self.sse.wait(
+                    sse_mark,
+                    5.0,
+                    "mic_opened",
+                    lambda e: e.get("device_id") == self.device_id
+                    and e.get("dialog_id") == dialog1,
+                )
+                mic_ready = True
+            except WaitError as exc:
+                print(
+                    f"  [warn] 未检测到自动开麦事件，改用唤醒词继续追问: {exc}",
+                    file=sys.stderr,
+                )
+        ev2: Optional[Dict[str, Any]] = None
+        mark2 = now_ms()
+        for attempt in range(1, 3):
+            assert self.sse is not None
+            sse_answer_mark = self.sse.mark()
+            mark2 = now_ms()
+            mode_label = "自动开麦" if mic_ready else "唤醒词"
+            print(
+                f"  追问语音（第 {attempt}/2 次，{mode_label}）："
+                f"{E2E_INVOKE_FOLLOWUP_ANSWER}"
+            )
+            if mic_ready:
+                time.sleep(0.3)
+                self.say_text(E2E_INVOKE_FOLLOWUP_ANSWER)
+            else:
+                self.say_text(self.wake_word)
+                time.sleep(self.wake_delay)
+                self.say_text(E2E_INVOKE_FOLLOWUP_ANSWER)
+            try:
+                ev2 = self.sse.wait(
+                    sse_answer_mark,
+                    self.reply_timeout,
+                    "voice_activity",
+                    lambda e: e.get("device_id") == self.device_id
+                    and e.get("matched_skill") == "gua-rust"
+                    and e.get("handled") is True
+                    and e.get("failed") is False,
+                )
+                self.last_voice_event = ev2
+                break
+            except WaitError:
+                print(
+                    f"  [warn] 第 {attempt}/2 次追问未命中目标技能 gua-rust",
+                    file=sys.stderr,
+                )
+                time.sleep(0.5)
+        if ev2 is None:
+            self.fail_test(
+                f"追问轮次未切换到 gua-rust（最后事件：{self.last_event_str()}）"
+            )
+            return
+        dialog2 = str(ev2.get("dialog_id") or "")
+        session2 = str(ev2.get("session_id") or "")
+        if not dialog2 or dialog2 == dialog1:
+            self.fail_test(
+                f"追问轮次未生成新的 dialog_id（原={dialog1} 现={dialog2}）"
+            )
+            return
+        if session1 and session2 and session2 != session1:
+            self.fail_test(
+                f"追问轮次未复用 session_id（原={session1} 现={session2}）"
+            )
+            return
+        self.server_log_wait(
+            {"event": "dialog.started", "dialog_id": dialog2},
+            mark2,
+            4.0,
+            predicate=lambda e: dig(e, "fields.in_session") is True,
+            error="追问轮次未被标记为 in_session=true",
+        )
+        self.server_log_wait(
+            {"event": "skill.responded", "skill_id": "gua-rust", "dialog_id": dialog2},
+            mark2,
+            5.0,
+            predicate=lambda e: dig(e, "fields.handled") is True
+            and dig(e, "fields.expect_reply") is not True,
+            error="追问轮次未由 gua-rust 处理并返回最终音频动作",
+        )
+        wrong = self.server_logs(
+            {"event": "skill.responded", "skill_id": "rules", "dialog_id": dialog2},
+            mark2,
+        )
+        if wrong:
+            self.fail_test("追问轮次仍被路由回 rules 技能")
+            return
+        self.wait_activity_idle(8.0)
+        self.pass_test(
+            "组合规则最后一步触发追问，下一轮语音直接路由到 gua-rust 且复用 session_id"
+        )
+
+    def test_rule_local_http_mix(self) -> None:
+        self.test_name = "组合编排（本地动作 + HTTP 接口混排）"
+        if not self.orchestration_ready():
+            return
+        if not self.ensure_webhook_ready():
+            self.fail_test("无法准备本地 mock webhook 服务或规则")
+            return
+        assert self.mock is not None
+        assert self.mock_port is not None
+        url = f"http://{self.webhook_host}:{self.mock_port}/combo-http"
+        self.mock.responder = None
+        self.mock.clear()
+        try:
+            try:
+                self.set_rule(
+                    E2E_INVOKE_HTTP_RULE_ID,
+                    E2E_INVOKE_HTTP_KEYWORD,
+                    [
+                        {"type": "speak", "text": E2E_INVOKE_HTTP_SPEAK},
+                        {
+                            "type": "http_request",
+                            "method": "POST",
+                            "url": url,
+                            "headers": {"X-E2E": "combo"},
+                            "body": "{\"text\":\"{{text}}\"}",
+                            "timeout_ms": 5000,
+                            "response_mode": "ignore",
+                        },
+                    ],
+                )
+                self.modified_rules = True
+            except Exception as exc:
+                self.fail_test(f"写入本地+HTTP 混排规则失败: {exc}")
+                return
+            time.sleep(0.6)
+            self.announce_test(
+                "测试二十三",
+                "组合编排（本地动作 + HTTP 接口混排）",
+                "说出触发关键词，先播报本地文字，待播报完成后由服务端请求本机 mock HTTP 接口；"
+                "接口应收到包含本轮语音文本的 POST 请求",
+            )
+            mark = now_ms()
+            ev = self.voice_say_expect(
+                E2E_INVOKE_HTTP_KEYWORD,
+                lambda e: e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is False
+                and (e.get("reply") or "") == E2E_INVOKE_HTTP_SPEAK
+                and E2E_INVOKE_HTTP_KEYWORD in (e.get("text") or ""),
+            )
+            if ev is None:
+                self.fail_test(
+                    f"本地+HTTP 混排规则未按预期响应（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog_id = str(ev.get("dialog_id") or "")
+            http_step_logs = self.server_log_wait(
+                {"event": "action.started", "dialog_id": dialog_id},
+                mark,
+                6.0,
+                predicate=lambda e: dig(e, "fields.action") == "http_request",
+                error="未检测到服务端执行的 http_request 动作日志",
+            )
+            record: Optional[Dict[str, Any]] = None
+            parsed_body: Dict[str, Any] = {}
+            deadline = time.time() + 5.0
+            while True:
+                for rec in self.mock.snapshot():
+                    if rec.get("path") != "/combo-http":
+                        continue
+                    record = rec
+                    try:
+                        body = json.loads(str(rec.get("body") or ""))
+                    except Exception:
+                        body = {}
+                    parsed_body = body if isinstance(body, dict) else {}
+                    if record is not None:
+                        break
+                if record is not None or time.time() >= deadline:
+                    break
+                time.sleep(0.2)
+            if record is None:
+                self.fail_test("mock HTTP 接口未收到本地规则发出的请求")
+                return
+            if record.get("method") != "POST" or parsed_body.get("text") != E2E_INVOKE_HTTP_KEYWORD:
+                self.fail_test(
+                    "mock HTTP 接口收到的请求内容不符："
+                    + json.dumps(record, ensure_ascii=False)
+                )
+                return
+            ack_logs = self.server_log_wait(
+                {"event": "tts.ack", "dialog_id": dialog_id},
+                mark,
+                8.0,
+                predicate=lambda e: e.get("backend") == self.device_mode(),
+                error="未检测到本地播报完成确认（tts.ack）",
+            )
+            ack_ts = min(int(e.get("ts_ms") or 0) for e in ack_logs)
+            request_ts = int(record.get("ts_ms") or 0)
+            if request_ts < ack_ts:
+                self.fail_test(
+                    "HTTP 接口请求早于本地播报完成："
+                    f"播报确认 {ack_ts}，请求 {request_ts}"
+                )
+                return
+            if self.is_cloud():
+                chars = len([c for c in E2E_INVOKE_HTTP_SPEAK if not c.isspace()])
+                expected_ms = min(30_000, max(3_000, chars * 260 + 2_500))
+                if request_ts - ack_ts + 300 < expected_ms:
+                    self.fail_test(
+                        "云端模式下 HTTP 请求未等待本地播报预计时长："
+                        f"预计 {expected_ms}ms，实际 {request_ts - ack_ts}ms"
+                    )
+                    return
+            if not http_step_logs:
+                self.fail_test("缺少 http_request 执行日志")
+                return
+            self.wait_activity_idle(8.0)
+            self.pass_test(
+                "本地播报完成后服务端才向 mock HTTP 接口发送 POST 请求，混排顺序正确"
+            )
+        finally:
+            if self.mock is not None:
+                self.mock.responder = None
+
     def run_case(self, fn: Callable[[], None]) -> None:
         self._case_start_wall_ms = int(time.time() * 1000)
         self._case_start_ms = now_ms()
@@ -4226,11 +4982,17 @@ class VoiceE2E:
             self.test_dnd_voice_reply,
             self.test_dnd_no_resume,
             self.test_rule_multi_action,
-            self.test_rule_remote_followup,
+            self.test_rule_http_response,
             self.test_factory_interrupt,
             self.test_factory_interruption_music_resume,
             self.test_factory_music_interrupted_by_skill,
             self.test_custom_wake_word,
+            self.test_rule_invoke_order,
+            self.test_rule_invoke_schedule_radio,
+            self.test_rule_invoke_failure_stop,
+            self.test_rule_invoke_webhook_forbidden,
+            self.test_rule_invoke_followup_handoff,
+            self.test_rule_local_http_mix,
         ]
         if self.only:
             selected = [
@@ -4245,6 +5007,8 @@ class VoiceE2E:
             if not self.select_case(index, fn):
                 continue
             self.run_case(fn)
+            if fn == self.test_custom_wake_word:
+                self.restore_custom_wake_setup()
             # 恢复 DND 为关闭状态供后续测试使用（最终由 cleanup 还原原始策略）
             if fn == self.test_dnd_no_resume and self.modified_dnd and self.dnd_backup is not None:
                 try:
@@ -4327,6 +5091,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--skip-factory", action="store_true", help="跳过原厂响应交互测试"
+    )
+    parser.add_argument(
+        "--skip-orchestration",
+        action="store_true",
+        help="跳过 18-22 组合编排测试",
+    )
+    parser.add_argument(
+        "--combo-radio-text",
+        default=os.environ.get("E2E_COMBO_RADIO_TEXT", ""),
+        help="组合编排调用电台技能时传入的指令文本（默认 播放中国之声）",
     )
     parser.add_argument(
         "--dry-run",

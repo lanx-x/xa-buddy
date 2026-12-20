@@ -3,7 +3,7 @@ use crate::api::AppState;
 use crate::skills::SkillAccess;
 use anyhow::{ensure, Context, Result};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, State},
     http::{header, HeaderMap, Method, StatusCode},
     response::Response,
@@ -24,6 +24,10 @@ pub enum Source {
     Remote(Url, bool),
     File(PathBuf),
     Stream(Url, String),
+    Bytes {
+        bytes: Bytes,
+        content_type: String,
+    },
     PcmStream {
         url: Url,
         secret: String,
@@ -295,6 +299,9 @@ impl AudioProxy {
         let mut req = match source {
             Source::Remote(url, _) => self.client.request(method, url),
             Source::Stream(url, secret) => self.client.request(method, url).bearer_auth(secret),
+            Source::Bytes { bytes, content_type } => {
+                return bytes_response(&bytes, &content_type, method, &headers);
+            }
             Source::PcmStream { .. } => return Err(StatusCode::NOT_IMPLEMENTED),
             Source::File(file) => {
                 // The skill may have been updated between issuing and fetching the URL.
@@ -372,6 +379,92 @@ impl AudioProxy {
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
 }
+fn bytes_response(
+    bytes: &Bytes,
+    content_type: &str,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response, StatusCode> {
+    if method != Method::GET && method != Method::HEAD {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let total = bytes.len();
+    let content_type = if content_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        content_type
+    };
+    let mut builder = Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header("x-content-type-options", "nosniff");
+    if let Some(range) = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .filter(|_| method == Method::GET)
+    {
+        let Some((start, end)) = parse_single_byte_range(range, total) else {
+            return Ok(builder
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .body(Body::empty())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+        };
+        let length = end - start + 1;
+        return builder
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .header(header::CONTENT_LENGTH, length)
+            .body(Body::from(bytes.slice(start..=end)))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    builder = builder.header(header::CONTENT_LENGTH, total);
+    if method == Method::HEAD {
+        builder
+            .status(StatusCode::OK)
+            .body(Body::empty())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    } else {
+        builder
+            .status(StatusCode::OK)
+            .body(Body::from(bytes.clone()))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+fn parse_single_byte_range(raw: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') || total == 0 {
+        return None;
+    }
+    let (start_raw, end_raw) = spec.split_once('-')?;
+    let start_raw = start_raw.trim();
+    let end_raw = end_raw.trim();
+    let (start, end) = if start_raw.is_empty() {
+        let suffix: usize = end_raw.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        (total.saturating_sub(suffix), total - 1)
+    } else {
+        let start: usize = start_raw.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if end_raw.is_empty() {
+            total - 1
+        } else {
+            end_raw.parse::<usize>().ok()?.min(total - 1)
+        };
+        if end < start {
+            return None;
+        }
+        (start, end)
+    };
+    Some((start, end))
+}
+
 pub async fn relay(
     State(state): State<AppState>,
     Path(token): Path<String>,
@@ -468,5 +561,49 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn serves_inline_bytes_with_head_and_ranges() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let proxy = AudioProxy::new(addr, Some(test_base(addr))).unwrap();
+        let (url, lease) = proxy
+            .register(
+                Source::Bytes {
+                    bytes: Bytes::from_static(b"abcdef"),
+                    content_type: "audio/mpeg".into(),
+                },
+                false,
+            )
+            .unwrap();
+        let token = url.rsplit('/').next().unwrap();
+        assert_eq!(
+            proxy
+                .serve(token, Method::HEAD, HeaderMap::new())
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=1-3".parse().unwrap());
+        let response = proxy.serve(token, Method::GET, headers).await.unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 1-3/6"
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 10)
+                .await
+                .unwrap(),
+            "bcd"
+        );
+        drop(lease);
+    }
+
+    fn test_base(addr: SocketAddr) -> String {
+        // AudioProxy only parses the configured server base URL; use a valid dummy root.
+        format!("http://{addr}/")
     }
 }

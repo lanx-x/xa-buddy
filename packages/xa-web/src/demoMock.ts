@@ -276,7 +276,7 @@ export function installDemoMock() {
   // Synthetic declarations for the demo's known skill types (not registry authorization).
   const demoPermissions = (id: string): string[] => ({
     schedule: ['proactive'], radio: ['proactive', 'play_media', 'media_control'],
-    wol: ['proactive', 'send_udp'], rules: ['media_control', 'set_volume', 'play_media', 'send_udp'],
+    wol: ['proactive', 'send_udp'], rules: ['compose', 'media_control', 'set_volume', 'play_media', 'send_udp'],
     music: ['proactive', 'play_media', 'media_control'], llm: ['proactive'],
   } as Record<string, string[]>)[id] ?? []
   const presets = new Map(__DEMO_INSTALLED__.map(skill => [skill.id, skill]))

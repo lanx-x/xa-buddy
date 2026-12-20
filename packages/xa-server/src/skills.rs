@@ -16,8 +16,8 @@ use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use xa_skill_protocol::{
-    env_vars, CoreDynamicTriggersRequest, MediaEventRequest, SkillManifest, SkillTriggers,
-    VoiceInvokeRequest, VoiceInvokeResponse,
+    env_vars, CoreDynamicTriggersRequest, CoreSkillSummary, MediaEventRequest, SkillManifest,
+    SkillTriggers, VoiceAction, VoiceInvokeRequest, VoiceInvokeResponse,
 };
 
 mod callbacks;
@@ -217,7 +217,7 @@ struct ManagedSkill {
 }
 
 /// Authority is derived from the running process, never from a skill response.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SkillAccess {
     generation: u64,
     pub id: String,
@@ -230,6 +230,20 @@ pub struct SkillAccess {
     builtin: bool,
 }
 impl SkillAccess {
+    #[cfg(test)]
+    pub(crate) fn for_test(id: &str, dir: PathBuf) -> Self {
+        Self {
+            generation: 1,
+            id: id.into(),
+            addr: String::new(),
+            secret: String::new(),
+            dir,
+            media_id: format!("ms-test-{id}"),
+            permissions: ["compose".to_string()].into_iter().collect(),
+            grants: Default::default(),
+            builtin: true,
+        }
+    }
     pub fn allows(&self, name: &str) -> bool {
         self.permissions.contains(name)
             && self
@@ -644,6 +658,26 @@ impl SkillManager {
         let map = self.skills.read().await;
         let mut list: Vec<SkillSummary> =
             map.values().map(|skill| self.to_summary(skill)).collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    /// Minimal installed-skill list for skill panels and orchestration pickers.
+    pub async fn list_internal_skills(&self) -> Vec<CoreSkillSummary> {
+        let map = self.skills.read().await;
+        let mut list: Vec<CoreSkillSummary> = map
+            .values()
+            .map(|skill| CoreSkillSummary {
+                id: skill.manifest.id.clone(),
+                name: skill.manifest.name.clone(),
+                version: skill.manifest.version.clone(),
+                description: skill.manifest.description.clone(),
+                enabled: skill.enabled,
+                running: skill.enabled
+                    && skill.status == SkillRunStatus::Running
+                    && skill.running.is_some(),
+            })
+            .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
@@ -1169,6 +1203,175 @@ impl SkillManager {
             grants: self.grants.clone(),
             builtin: skill.source == "builtin",
         })
+    }
+
+    /// Expands `invoke_skill` entries in a voice response into executable leaf actions,
+    /// each paired with its owning skill access. All invocations are resolved and the
+    /// flattened sequence is validated before any action is executed.
+    pub async fn expand_voice_actions(
+        &self,
+        caller: &SkillAccess,
+        actions: Vec<VoiceAction>,
+        req: &VoiceInvokeRequest,
+    ) -> Result<Vec<crate::speaker::OwnedAction>> {
+        if actions
+            .iter()
+            .any(|action| matches!(action, VoiceAction::InvokeSkill { .. }))
+        {
+            let placeholder = VoiceAction::InvokeSkill {
+                skill_id: "placeholder".into(),
+                text: "placeholder".into(),
+            };
+            caller.check(&placeholder).with_context(|| {
+                format!("skill `{}` is not allowed to compose actions", caller.id)
+            })?;
+            // Fail on missing/stopped targets before invoking any earlier target skill.
+            for action in &actions {
+                if let VoiceAction::InvokeSkill { skill_id, .. } = action {
+                    anyhow::ensure!(
+                        self.access(skill_id).await.is_some(),
+                        "目标技能 `{skill_id}` 不存在或未运行"
+                    );
+                }
+            }
+        }
+        let mut expanded = Vec::new();
+        for (index, action) in actions.into_iter().enumerate() {
+            match action {
+                VoiceAction::InvokeSkill { skill_id, text } => {
+                    let invoke_action = VoiceAction::InvokeSkill {
+                        skill_id: skill_id.clone(),
+                        text: text.clone(),
+                    };
+                    caller.check(&invoke_action).with_context(|| {
+                        format!("skill `{}` is not allowed to compose actions", caller.id)
+                    })?;
+                    let target = self
+                        .access(&skill_id)
+                        .await
+                        .with_context(|| format!("目标技能 `{skill_id}` 不存在或未运行"))?;
+                    let target_req = VoiceInvokeRequest {
+                        backend: req.backend.clone(),
+                        session_id: req.session_id.clone(),
+                        device_id: req.device_id.clone(),
+                        dialog_id: req.dialog_id.clone(),
+                        text,
+                        voiceprint_name: req.voiceprint_name.clone(),
+                        in_session: false,
+                    };
+                    let response = self
+                        .invoke_voice_target(&target, &target_req, &caller.id, index + 1)
+                        .await
+                        .with_context(|| format!("调用目标技能 `{skill_id}` 失败"))?;
+                    if !response.handled {
+                        bail!("目标技能 `{skill_id}` 未接管指令");
+                    }
+                    if response
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, VoiceAction::InvokeSkill { .. }))
+                    {
+                        bail!("目标技能 `{skill_id}` 不允许嵌套调用其他技能");
+                    }
+                    for leaf in response.actions {
+                        target
+                            .check(&leaf)
+                            .with_context(|| format!("目标技能 `{skill_id}` 权限校验失败"))?;
+                        expanded.push(crate::speaker::OwnedAction {
+                            access: target.clone(),
+                            action: leaf,
+                        });
+                        if expanded.len() > 32 {
+                            bail!("组合动作数量超出限制");
+                        }
+                    }
+                }
+                other => {
+                    caller.check(&other)?;
+                    expanded.push(crate::speaker::OwnedAction {
+                        access: caller.clone(),
+                        action: other,
+                    });
+                }
+            }
+        }
+        if !expanded.is_empty() {
+            let flattened: Vec<VoiceAction> =
+                expanded.iter().map(|step| step.action.clone()).collect();
+            VoiceAction::validate_expanded_sequence(&flattened).map_err(anyhow::Error::msg)?;
+        }
+        Ok(expanded)
+    }
+
+    async fn invoke_voice_target(
+        &self,
+        target: &SkillAccess,
+        req: &VoiceInvokeRequest,
+        invoked_by: &str,
+        step: usize,
+    ) -> Result<VoiceInvokeResponse> {
+        let mut fields = xa_log::current();
+        fields.insert("skill_id".into(), target.id.clone().into());
+        fields.insert("invoked_by".into(), invoked_by.to_string().into());
+        fields.insert("step".into(), serde_json::json!(step));
+        let target_id = target.id.clone();
+        let addr = target.addr.clone();
+        let secret = target.secret.clone();
+        let media_id = target.media_id.clone();
+        let request = req.clone();
+        let caller = invoked_by.to_string();
+        let local_http = self.local_http.clone();
+        xa_log::scope(fields, async move {
+            info!(
+                event_name = "skill.invoke",
+                %caller,
+                step,
+                text = %request.text,
+                "调用目标技能"
+            );
+            let started = std::time::Instant::now();
+            let url = format!("http://{addr}/invoke/voice");
+            let resp = local_http
+                .post(&url)
+                .header("authorization", format!("Bearer {secret}"))
+                .header("x-xa-media-session", &media_id)
+                .json(&request)
+                .send()
+                .await
+                .with_context(|| format!("target skill `{target_id}` request failed"))?;
+            if !resp.status().is_success() {
+                bail!(
+                    "target skill `{target_id}` returned error status {}",
+                    resp.status()
+                );
+            }
+            let result = resp
+                .json::<VoiceInvokeResponse>()
+                .await
+                .with_context(|| format!("decode target skill `{target_id}` response failed"))?;
+            if !result.actions.is_empty() {
+                VoiceAction::validate_sequence(&result.actions).map_err(anyhow::Error::msg)?;
+            }
+            let mut log_fields = xa_log::current();
+            log_fields.insert("response".into(), serde_json::json!(&result));
+            let transcript = result.transcript();
+            xa_log::with_fields(log_fields, || {
+                info!(
+                    category = "skill",
+                    event_name = "skill.responded",
+                    %target_id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    handled = result.handled,
+                    actions = result.actions.len(),
+                    reply = %transcript,
+                    expect_reply = result.reply_options().is_some(),
+                    "{}",
+                    if result.handled { "目标技能已响应" } else { "目标技能未接管" }
+                )
+            });
+            Ok(result)
+        })
+        .await
     }
 
     /// Routes a `VoiceCommand` across enabled & running skills ordered by `triggers.priority DESC`.
@@ -3148,6 +3351,272 @@ mod tests {
         assert!(validate_binary_for_host(&elf_arm64, &linux_x64).is_err());
 
         assert!(validate_binary_for_host(b"#!/bin/sh\necho hi\n", &linux_x64).is_ok());
+    }
+
+    #[derive(Clone)]
+    struct MockSkillState {
+        records: Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>, VoiceInvokeRequest)>>>,
+    }
+
+    async fn mock_skill_invoke(
+        axum::extract::State(state): axum::extract::State<MockSkillState>,
+        headers: axum::http::HeaderMap,
+        axum::Json(req): axum::Json<VoiceInvokeRequest>,
+    ) -> axum::Json<VoiceInvokeResponse> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let media = headers
+            .get("x-xa-media-session")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        state
+            .records
+            .lock()
+            .unwrap()
+            .push((auth, media, req.clone()));
+        let reply = |text: String, expect_reply: Option<xa_skill_protocol::ExpectReply>| {
+            VoiceInvokeResponse {
+                handled: true,
+                actions: vec![VoiceAction::Speak { text, expect_reply }],
+            }
+        };
+        let response = match req.text.as_str() {
+            "unhandled" => VoiceInvokeResponse::default(),
+            "nested" => VoiceInvokeResponse {
+                handled: true,
+                actions: vec![VoiceAction::InvokeSkill {
+                    skill_id: "target".into(),
+                    text: "hello".into(),
+                }],
+            },
+            "media" => VoiceInvokeResponse {
+                handled: true,
+                actions: vec![VoiceAction::PlayMedia {
+                    source: xa_skill_protocol::AudioSource::stream("track"),
+                    title: String::new(),
+                    duration_sec: None,
+                    seek_ms: None,
+                    resumable: true,
+                }],
+            },
+            "expect" => reply("请继续".into(), Some(Default::default())),
+            "empty" => VoiceInvokeResponse {
+                handled: true,
+                actions: Vec::new(),
+            },
+            other => reply(format!("目标：{other}"), None),
+        };
+        axum::Json(response)
+    }
+
+    fn mock_skill(
+        id: &str,
+        permissions: Vec<&str>,
+        addr: &str,
+        secret: &str,
+        dir: &Path,
+    ) -> ManagedSkill {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("60").kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        ManagedSkill {
+            dir: dir.to_path_buf(),
+            source: "builtin".into(),
+            manifest: SkillManifest {
+                min_server_version: None,
+                permissions: permissions.into_iter().map(str::to_owned).collect(),
+                id: id.into(),
+                name: id.into(),
+                version: "0.1.0".into(),
+                description: String::new(),
+                icon: None,
+                entrypoint: "bin/skill".into(),
+                runtime: None,
+                setup: None,
+                ui_dir: None,
+                triggers: SkillTriggers::default(),
+                crons: Vec::new(),
+                config_schema: None,
+            },
+            effective_triggers: SkillTriggers::default(),
+            triggers_customized: false,
+            compiled_regex: Vec::new(),
+            dynamic_triggers: CoreDynamicTriggersRequest::default(),
+            compiled_dynamic_regex: Vec::new(),
+            enabled: true,
+            status: SkillRunStatus::Running,
+            last_error: None,
+            running: Some(RunningSkill {
+                gen: 1,
+                listen_addr: addr.into(),
+                secret: secret.into(),
+                child: Arc::new(Mutex::new(child)),
+                stop_tx: watch::channel(false).0,
+            }),
+            setup_cancel: None,
+            pending_permissions: None,
+            crons: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn expand_voice_actions_resolves_targets_and_enforces_rules() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/invoke/voice", axum::routing::post(mock_skill_invoke))
+            .with_state(MockSkillState {
+                records: records.clone(),
+            });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!("xa-expand-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = PersistentStore::new(root.join("data")).unwrap();
+        let (sse_tx, _) = broadcast::channel(8);
+        let mgr = SkillManager::new(
+            root.join("skills"),
+            root.join("custom"),
+            "http://127.0.0.1:1/internal/v1".into(),
+            store,
+            sse_tx,
+        )
+        .unwrap();
+        {
+            let mut map = mgr.skills.write().await;
+            for (id, perms, secret) in [
+                ("caller", vec!["compose"], "caller-secret"),
+                ("norole", vec![], "norole-secret"),
+                ("target", vec!["play_media"], "target-secret"),
+                ("target_noperm", vec![], "target-noperm-secret"),
+            ] {
+                map.insert(id.into(), mock_skill(id, perms, &addr, secret, &root));
+            }
+        }
+        let req = VoiceInvokeRequest {
+            backend: None,
+            session_id: "session-1".into(),
+            device_id: "speaker-1".into(),
+            dialog_id: "dialog-1".into(),
+            text: "触发".into(),
+            voiceprint_name: String::new(),
+            in_session: false,
+        };
+        let caller = mgr.access("caller").await.unwrap();
+        let no_role = mgr.access("norole").await.unwrap();
+        let invoke = |skill_id: &str, text: &str| VoiceAction::InvokeSkill {
+            skill_id: skill_id.into(),
+            text: text.into(),
+        };
+        let speak = |text: &str| VoiceAction::Speak {
+            text: text.into(),
+            expect_reply: None,
+        };
+
+        // Successful expansion: caller action + target action with its own access.
+        let steps = mgr
+            .expand_voice_actions(
+                &caller,
+                vec![speak("开始"), invoke("target", "hello")],
+                &req,
+            )
+            .await
+            .unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].access.id, "caller");
+        assert_eq!(steps[1].access.id, "target");
+        assert_ne!(steps[0].access.media_id, steps[1].access.media_id);
+        assert_eq!(
+            steps[1].action,
+            VoiceAction::Speak {
+                text: "目标：hello".into(),
+                expect_reply: None
+            }
+        );
+        {
+            let recorded = records.lock().unwrap();
+            let (auth, media, target_req) = recorded.last().unwrap();
+            assert_eq!(auth.as_deref(), Some("Bearer target-secret"));
+            assert_eq!(media.as_deref(), Some(steps[1].access.media_id.as_str()));
+            assert_eq!(target_req.text, "hello");
+            assert_eq!(target_req.device_id, "speaker-1");
+            assert_eq!(target_req.session_id, "session-1");
+            assert_eq!(target_req.dialog_id, "dialog-1");
+            assert!(!target_req.in_session);
+        }
+
+        // Empty target plan is valid when handled is true.
+        let empty = mgr
+            .expand_voice_actions(&caller, vec![invoke("target", "empty")], &req)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Target failures, missing skills and unauthorized callers must fail.
+        for (actions, needle) in [
+            (vec![invoke("target", "unhandled")], "未接管"),
+            (vec![invoke("missing-skill", "x")], "不存在或未运行"),
+            (vec![invoke("target", "nested")], "嵌套"),
+            (
+                vec![invoke("target", "expect"), invoke("target", "hello")],
+                "追问",
+            ),
+            (vec![invoke("target_noperm", "media")], "play_media"),
+        ] {
+            let err = mgr
+                .expand_voice_actions(&caller, actions, &req)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(needle), "unexpected error: {err}");
+        }
+        let denied = mgr
+            .expand_voice_actions(&no_role, vec![invoke("target", "hello")], &req)
+            .await
+            .unwrap_err();
+        let denied = format!("{denied:#}");
+        assert!(denied.contains("compose"), "unexpected error: {denied}");
+
+        // Missing target later in the sequence must not invoke earlier targets.
+        let before = records.lock().unwrap().len();
+        let preflight = mgr
+            .expand_voice_actions(
+                &caller,
+                vec![invoke("target", "hello"), invoke("missing-skill", "x")],
+                &req,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{preflight:#}").contains("不存在或未运行"));
+        assert_eq!(records.lock().unwrap().len(), before);
+
+        // A target follow-up is allowed only as the final leaf action.
+        let final_followup = mgr
+            .expand_voice_actions(&caller, vec![invoke("target", "expect")], &req)
+            .await
+            .unwrap();
+        assert_eq!(
+            final_followup
+                .last()
+                .and_then(|step| step.action.reply_options())
+                .is_some(),
+            true
+        );
+
+        // Internal skill listing includes enabled/running metadata.
+        let listed = mgr.list_internal_skills().await;
+        let target = listed.iter().find(|s| s.id == "target").unwrap();
+        assert!(target.enabled && target.running);
+        assert_eq!(target.name, "target");
+
+        drop(mgr);
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

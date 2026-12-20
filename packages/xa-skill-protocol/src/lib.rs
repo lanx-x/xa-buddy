@@ -148,6 +148,14 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpRequestResponseMode {
+    Ignore,
+    #[default]
+    Auto,
+}
+
 /// Ordered speaker operations for one voice turn. The server binds each source before execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -193,6 +201,36 @@ pub enum VoiceAction {
     Pause {},
     Resume {},
     Stop {},
+    /// Invoke another running skill with a synthetic voice utterance. Only allowed in
+    /// `/invoke/voice` responses; the server expands it into the target skill's actions.
+    #[serde(rename = "invoke_skill")]
+    InvokeSkill {
+        skill_id: String,
+        text: String,
+    },
+    /// Send an HTTP request at this point in an ordered voice action sequence.
+    /// Depending on `response_mode`, the response may yield speech or follow-up actions
+    /// executed in place; any failure stops later actions.
+    #[serde(rename = "http_request")]
+    HttpRequest {
+        #[serde(default = "default_http_method")]
+        method: String,
+        url: String,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        response_mode: HttpRequestResponseMode,
+        #[serde(default)]
+        allow_udp: bool,
+    },
+}
+
+fn default_http_method() -> String {
+    "POST".to_string()
 }
 
 impl VoiceAction {
@@ -210,6 +248,14 @@ impl VoiceAction {
         if actions.last().and_then(Self::reply_options).is_some() {
             return Err("只有语音回调可以请求追问");
         }
+        if actions.iter().any(|action| {
+            matches!(
+                action,
+                Self::InvokeSkill { .. } | Self::HttpRequest { .. }
+            )
+        }) {
+            return Err("只有语音响应可以调用其他技能或发送 HTTP 请求");
+        }
         Ok(())
     }
 
@@ -220,11 +266,25 @@ impl VoiceAction {
             Self::SendUdp { .. } => Some("send_udp"),
             Self::SetVolume { .. } => Some("set_volume"),
             Self::Pause {} | Self::Resume {} | Self::Stop {} => Some("media_control"),
+            Self::InvokeSkill { .. } | Self::HttpRequest { .. } => Some("compose"),
         }
     }
     pub fn validate_sequence(actions: &[Self]) -> Result<(), &'static str> {
-        if !(1..=16).contains(&actions.len()) {
-            return Err("需要 1 至 16 个动作");
+        Self::validate_sequence_limit(actions, 16)
+    }
+    /// Validate a flattened orchestration plan (up to 32 leaf actions).
+    pub fn validate_expanded_sequence(actions: &[Self]) -> Result<(), &'static str> {
+        Self::validate_sequence_limit(actions, 32)
+    }
+    /// Validate an ordered action sequence with an explicit maximum length.
+    /// Used for expanded skill-orchestration plans whose total exceeds one skill's 16-action limit.
+    pub fn validate_sequence_limit(actions: &[Self], max: usize) -> Result<(), &'static str> {
+        if actions.is_empty() || actions.len() > max {
+            return Err(if max == 16 {
+                "需要 1 至 16 个动作"
+            } else {
+                "动作数量超出限制"
+            });
         }
         for (i, action) in actions.iter().enumerate() {
             if action.reply_options().is_some() && i + 1 != actions.len() {
@@ -233,6 +293,39 @@ impl VoiceAction {
             match action {
                 Self::Speak { text, .. } if text.trim().is_empty() => {
                     return Err("播报文字不能为空")
+                }
+                Self::InvokeSkill { skill_id, text } => {
+                    if skill_id.is_empty()
+                        || skill_id.len() > 64
+                        || !skill_id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                    {
+                        return Err("目标技能 ID 无效");
+                    }
+                    if text.trim().is_empty() {
+                        return Err("调用技能文本不能为空");
+                    }
+                }
+                Self::HttpRequest {
+                    method,
+                    url,
+                    headers,
+                    ..
+                } => {
+                    if !matches!(
+                        method.trim().to_ascii_uppercase().as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+                    ) {
+                        return Err("不支持的 HTTP 请求方法");
+                    }
+                    let lower = url.trim().to_ascii_lowercase();
+                    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                        return Err("HTTP 请求地址无效");
+                    }
+                    if headers.keys().any(|key| key.trim().is_empty()) {
+                        return Err("HTTP 请求头名称不能为空");
+                    }
                 }
                 Self::SendUdp { packet, via } => {
                     if via.as_deref() == Some("server") {
@@ -345,6 +438,18 @@ pub struct CoreDeviceSummary {
     pub hidden: bool,
     #[serde(default)]
     pub active_media: Option<ActiveMediaSummary>,
+}
+
+/// Installed skill metadata exposed to running skills through `GET /internal/v1/skills`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreSkillSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub enabled: bool,
+    pub running: bool,
 }
 
 /// Business-agnostic summary of the current background media owner on a device.
@@ -539,6 +644,110 @@ mod tests {
         assert!(VoiceInvokeResponse::sequence(vec![Pause {}; 16]).is_ok());
         assert!(VoiceInvokeResponse::sequence(vec![Pause {}; 17]).is_err());
         assert!(VoiceInvokeResponse::sequence(vec![Resume {}, Stop {}]).is_err());
+    }
+
+    #[test]
+    fn invoke_skill_wire_and_context_rules() {
+        use serde_json::json;
+        let action: VoiceAction = serde_json::from_value(json!({
+            "type": "invoke_skill",
+            "skill_id": "schedule",
+            "text": "今天有什么日程"
+        }))
+        .unwrap();
+        assert_eq!(action.permission(), Some("compose"));
+        assert_eq!(
+            serde_json::to_value(&action).unwrap(),
+            json!({"type":"invoke_skill","skill_id":"schedule","text":"今天有什么日程"})
+        );
+        // Allowed as part of a voice sequence, including a final follow-up from the target.
+        let voice = vec![
+            VoiceAction::Speak {
+                text: "早上好".into(),
+                expect_reply: None,
+            },
+            action.clone(),
+        ];
+        assert!(VoiceAction::validate_sequence(&voice).is_ok());
+        assert!(VoiceAction::validate_expanded_sequence(&voice).is_ok());
+        // Non-voice responses reject orchestration.
+        assert!(VoiceAction::validate_non_voice(&[action]).is_err());
+        // Invalid fields.
+        for bad in [
+            json!({"type":"invoke_skill","skill_id":"","text":"x"}),
+            json!({"type":"invoke_skill","skill_id":"bad id","text":"x"}),
+            json!({"type":"invoke_skill","skill_id":"rules","text":"  "}),
+        ] {
+            assert!(serde_json::from_value::<VoiceAction>(bad).is_ok());
+        }
+        for bad in [
+            VoiceAction::InvokeSkill {
+                skill_id: String::new(),
+                text: "x".into(),
+            },
+            VoiceAction::InvokeSkill {
+                skill_id: "bad id".into(),
+                text: "x".into(),
+            },
+            VoiceAction::InvokeSkill {
+                skill_id: "rules".into(),
+                text: " ".into(),
+            },
+        ] {
+            assert!(VoiceAction::validate_sequence(&[bad]).is_err());
+        }
+        // Expanded limit allows more than 16 but rejects more than 32.
+        let many = vec![VoiceAction::Pause {}; 20];
+        assert!(VoiceAction::validate_sequence(&many).is_err());
+        assert!(VoiceAction::validate_expanded_sequence(&many).is_ok());
+        let too_many = vec![VoiceAction::Pause {}; 33];
+        assert!(VoiceAction::validate_expanded_sequence(&too_many).is_err());
+        let http: VoiceAction = serde_json::from_value(json!({
+            "type": "http_request",
+            "url": "http://example.local/api/switch",
+            "headers": {"X-Token": "secret"},
+            "body": "{\"input\":\"hdmi1\"}"
+        }))
+        .unwrap();
+        assert_eq!(http.permission(), Some("compose"));
+        assert_eq!(
+            serde_json::to_value(&http).unwrap(),
+            json!({
+                "type":"http_request",
+                "method":"POST",
+                "url":"http://example.local/api/switch",
+                "headers":{"X-Token":"secret"},
+                "body":"{\"input\":\"hdmi1\"}",
+                "response_mode":"auto",
+                "allow_udp":false
+            })
+        );
+        let ignore: VoiceAction = serde_json::from_value(json!({
+            "type":"http_request",
+            "url":"http://example.local/api/switch",
+            "timeout_ms":3000,
+            "response_mode":"ignore",
+            "allow_udp":true
+        }))
+        .unwrap();
+        assert!(VoiceAction::validate_sequence(&[ignore]).is_ok());
+        assert!(VoiceAction::validate_sequence(&[
+            VoiceAction::Speak {
+                text: "打游戏".into(),
+                expect_reply: None
+            },
+            http.clone()
+        ])
+        .is_ok());
+        assert!(VoiceAction::validate_non_voice(&[http.clone()]).is_err());
+        for bad in [
+            json!({"type":"http_request","method":"TRACE","url":"http://example.local"}),
+            json!({"type":"http_request","url":"ftp://example.local/x"}),
+            json!({"type":"http_request","url":"http://example.local","headers":{" ": "x"}}),
+        ] {
+            let action: VoiceAction = serde_json::from_value(bad).unwrap();
+            assert!(VoiceAction::validate_sequence(&[action]).is_err());
+        }
     }
 
     #[test]

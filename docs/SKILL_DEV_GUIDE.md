@@ -3,103 +3,75 @@
 基于微内核 HTTP 回调协议，本指南使用 Rust（xa-skill-sdk）或 Python 编写技能。
 
 ## 但是, 你真的需要编写技能吗?
-编写技能前先来了解"语音规则"这个技能, 说不定你的需求用它就能满足.
+编写技能前先来了解「规则与编排」这个技能, 说不定你的需求用它就能满足.
 
-安装并启用「语音规则」(`rules`)，在技能面板中填写名称、关键词或正则表达式。规则从上到下匹配，停用的规则不会同步触发词。每次只执行首条命中规则，修改顺序即可调整优先级。
+安装并启用「规则与编排」(`rules`)，在技能面板中填写规则名称、关键词或正则表达式和有序步骤列表。规则从上到下匹配，停用的规则不会同步触发词；每次只执行首条命中规则，修改顺序即可调整优先级。
 
-- **本地响应** 适合固定回复、播报短音频和音量控制等操作。可以安排 1 至 16 个动作，按顺序执行，媒体播放放在最后。执行完就结束对话，本地动作不能设置 `expect_reply`。
-- **远端响应** 适合动态查询、接入已有服务或连续对话。只有远端返回的最后一个播报或短音频动作带有 `expect_reply` 时才会等待下一句。
+一个步骤可以是：
 
-在「规则测试」中输入模拟语音，点击「测试」或按回车。面板按顺序匹配已保存且启用的规则，未命中时会直接提示。
+- **内置动作**：`speak`、`play_audio`、`play_media`、`set_volume`、`pause`、`resume`、`stop`、`send_udp`。
+- **调用技能**：`invoke_skill`，显式选择已安装目标技能并填写指令文本。服务端按目标技能自己的权限执行其返回动作，展开后的总动作数上限 32，不允许嵌套调用；目标技能最后一步可以带 `expect_reply` 追问，后续会话交给目标技能。
+- **调用 HTTP 接口**：`http_request`，服务端在前一步动作完成后才发送请求。`response_mode: "auto"`（默认）会把文本响应转为播报、JSON 响应转为后续动作、音频响应转为播放；`response_mode: "ignore"` 只检查 HTTP 2xx 并忽略响应体。HTTP 响应动作不能追问、不能调用技能或嵌套 HTTP；请求失败、非 2xx、响应无效时整条规则立即终止，后续步骤不执行。
 
-- 命中本地规则时，面板显示规则名称和替换变量后的预期动作。
-- 命中远端规则时，面板显示规则名称和 HTTP 请求预览。只有这时才会出现「发送请求」。点击并确认后，面板会发送真实请求并显示响应，外部服务可能执行实际操作。
+`invoke_skill` 和 `http_request` 需要给 `rules` 授予 `compose`（组合调用）权限；被调用技能的叶动作仍按目标技能自己的授权校验。定时任务、事件/媒体回调和主动动作接口只能返回内置动作，不允许 `invoke_skill` 或 `http_request`。
 
-测试不会在音箱上执行动作。更改模拟语音或保存规则变更后，请重新测试。
+在「规则测试」中输入模拟语音，点击「测试」或按回车。面板按顺序匹配已保存且启用的规则，只展示命中规则和替换模板变量后的预期步骤，不会操作音箱，也不会发送 HTTP 请求。规则编辑表单不显示规则 ID，新建时自动生成内部唯一 ID。
 
-配置 API 为 `GET /skills/rules/api/config` 和 `PUT /skills/rules/api/config`。保存时提交完整规则列表，每条规则只保存当前响应方式。
+配置 API 为 `GET /skills/rules/api/config` 和 `PUT /skills/rules/api/config`。保存时提交完整规则列表。
 
 ```json
 {
   "rules": [
     {
-      "id": "morning", "name": "早安", "enabled": true, "keywords": ["早上好"],
-      "response": {"mode": "local", "actions": [{"type":"speak","text":"早上好，今天也要开心！"}]}
+      "id": "game-mode", "name": "打游戏", "enabled": true, "keywords": ["我要打游戏"],
+      "steps": [
+        {"type": "invoke_skill", "skill_id": "wol", "text": "唤醒台式机"},
+        {
+          "type": "http_request", "method": "POST",
+          "url": "http://192.168.1.10/api/monitor/input",
+          "headers": {"Content-Type": "application/json"},
+          "body": "{\"input\":\"hdmi1\"}",
+          "timeout_ms": 5000, "response_mode": "ignore"
+        }
+      ]
     },
     {
       "id": "weather", "name": "天气", "enabled": true, "regex": ["^查(.+)天气$"],
-      "response": {"mode": "remote", "method": "GET", "url": "https://example.local/weather?city={{match.1}}"}
+      "steps": [
+        {
+          "type": "http_request", "method": "GET",
+          "url": "http://example.local/weather?city={{match.1}}",
+          "response_mode": "auto"
+        }
+      ]
     }
   ]
 }
 ```
 
-使用本地音量、媒体控制、媒体播放或 UDP 动作时，按需给 `rules` 授予 `set_volume`、`media_control`、`play_media` 或 `send_udp`。远端发送 UDP 还需在该规则中开启 `allow_udp`。规则本身不需要 `proactive`。音乐和电台的面板播放、LLM 面板播报、WoL 面板唤醒均通过 `Executor` 提交，需要 `proactive` 和具体动作权限。
+使用音量、媒体控制、媒体播放、UDP 动作、调用其他技能或发送 HTTP 请求时，按需给 `rules` 授予 `set_volume`、`media_control`、`play_media`、`send_udp` 或 `compose`。HTTP 响应动作发送 UDP 还需在对应 HTTP 步骤开启 `allow_udp`。规则本身不需要 `proactive`。音乐和电台的面板播放、LLM 面板播报、WoL 面板唤醒均通过 `Executor` 提交，需要 `proactive` 和具体动作权限。规则面板的技能选择列表来自内部接口 `GET /skills`。
 
-### Webhook 快速使用说明
+### HTTP 步骤响应格式
 
-选择「远端响应」，填写服务地址、请求方法和可选的请求头、请求体。默认 POST 会发送本轮语音、设备、会话、声纹和匹配结果。后续追问会送回该规则，无需重复关键词。
+`http_request` 的 `response_mode: "auto"` 按响应的 `Content-Type` 处理：
 
-- **模板变量**：URL 与 Body 模板均支持 `{{text}}`（完整语音文本）、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 以及正则捕获组 `{{match.1}}`、`{{match.2}}`…（URL 内自动编码，JSON Body 内自动转义）。
-- **调用第三方接口**：若对接 Home Assistant、飞书/钉钉或非自己掌控的 URL，勾选 **「仅触发」** 并填写「兜底回复」（如「好的，已执行」），HTTP 2xx 即播报固定回复，不解析远端返回内容。
-
-### 远端响应格式（按 `Content-Type` 自动分发）
-
-Webhook 的音频回复、`play_audio` 和 `play_media` 都由 xa-server 中转。远端 JSON 仅可使用 HTTP(S) 的 `url` 来源，不可指定 `direct:true`、`file` 或 `stream`。请在系统设置中填写音箱能访问的服务器地址。需要鉴权的短音频可在 `play_audio` 中提供 Webhook 专用的 `source.headers`，由技能向音频源发送，音箱只收到临时地址。带请求头的音频源从 Webhook 响应解析后保留 310 秒，请将整组动作控制在 5 分钟内。
-
-响应长度已知且不超过 32 MiB 时，技能缓存音频并支持 Range。其他响应按一次性流处理，HEAD 不消耗流，GET 仅可读取一次。持续直播可用 `play_media` 返回直播地址。需要自动切歌或处理恢复回调时，请开发媒体技能。
-
-| 响应 `Content-Type` | 行为说明 |
-| :--- | :--- |
-| `text/plain` | 直接将响应纯文本交给音箱 TTS 播报 |
-| `audio/*`、`application/octet-stream` | 以 `play_audio` 和私有流回复，音箱从服务端获取音频。GET 和 POST 均使用原始响应，不重新请求。 |
-| `application/json` | 按下方动作协议执行单条或多条组合指令（播报、播放、媒体控制、音量或 UDP） |
-| `204 No Content` | 视为触发成功；若配置了兜底播报则播报兜底文本 |
-
-单个动作直接返回对象，例如 `{"type":"speak","text":"当前客厅温度 24 度"}`。组合动作使用 `actions` 数组，例如先调音量，再播报并播放短音频。
-
-```json
-{
-  "actions": [
-    {"type":"set_volume","value":45},
-    {"type":"speak","text":"为你播放早间新闻"},
-    {"type":"play_audio","source":{"type":"url","url":"https://example.local/news.mp3","headers":{"Authorization":"Bearer xxx"}}}
-  ]
-}
-```
-
-| 动作 | 参数与效果 |
+| 响应类型 | 行为 |
 | --- | --- |
-| `speak` | `text` 为非空播报文字。 |
-| `play_audio` | `source` 指定短音频，播完再继续。 |
-| `play_media` | `source` 指定媒体，可带 `title`、`duration_sec`、`seek_ms`、`resumable`（默认 true）。只能放在最后。 |
-| `send_udp` | `packet` 指定目标和数据，`via` 默认当前音箱，也可填音箱 ID 或 `server`。 |
-| `set_volume` | `value` 为 0 到 100 的整数，设置绝对音量。 |
-| `pause` | 暂停媒体，保留播放任务。 |
-| `resume` | 恢复播放。音乐或电台由原技能恢复，其他情况向音箱发送播放命令。只能放在最后。 |
-| `stop` | 停止播放并结束当前媒体任务，只能放在最后。 |
+| `text/plain`、`text/*` | 非空文本转为一条 `speak`，在当前位置播报 |
+| `application/json`、`*+json` | 解析为单个动作对象或 `{"actions":[...]}`，校验后在当前位置依次执行 |
+| `audio/*`、`application/octet-stream` | 响应体作为 `play_audio` 在当前位置播放 |
+| `204 No Content` 或空响应体 | 无输出，继续后续步骤 |
+| 其他类型、非 2xx、超时或无效 JSON | 失败并终止整条规则 |
 
-需要用户继续回答时，在最后一个 `speak` 或 `play_audio` 上设置 `expect_reply`。例如远端首次收到“播放新闻”时返回以下内容。
+JSON 响应中的动作限制：
 
-```json
-{"type":"speak","text":"要听本地新闻吗？","expect_reply":{"timeout_secs":30}}
-```
+- 不能包含 `expect_reply`、`invoke_skill` 或 `http_request`。
+- `play_audio` / `play_media` 只允许 HTTP(S) 的 `source.type="url"` 且由服务器中转（`direct:false`），不支持 `file`、`stream`、`pcm_stream`。
+- `send_udp` 只在 HTTP 步骤 `allow_udp: true` 时允许。
+- `play_media`、`resume`、`stop` 只能位于整条规则最后；JSON 响应动作总数最多 16 项，整条规则动态动作总数上限 32。
+- 动作按调用技能的授权校验。
 
-用户回答“是”时无需重复关键词。Webhook 把回答发回原规则，默认 POST 请求体中的 `session_id` 保持不变，`in_session` 为 `true`，`dialog_id` 更新。自定义 JSON 模板可以写成 `{"session_id":"{{session_id}}","in_session":{{in_session}},"text":"{{text}}"}`。远端按本轮内容返回动作，省略 `expect_reply` 即可结束。规则重载后不会继续转发旧会话。
-
-播放电台可直接返回一个媒体动作。
-
-```json
-{"type":"play_media","title":"电台","source":{"type":"url","url":"https://example.local/live"},"resumable":false}
-```
-
-发送 UDP 数据包需要在对应规则勾选「允许远端服务发送 UDP 数据包」（`allow_udp` 默认关闭）。只对可信服务开启。下面的动作让服务器向局域网发送两个字节。小米云端无法代发，请使用 `via: "server"`。目标与数据长度限制见[技能协议](PROTOCOL.md)。
-
-```json
-{"type":"send_udp","via":"server","packet":{"address":"192.168.1.10","port":9000,"payload":[1,2]}}
-```
-
-每组 1 到 16 个动作。整组先校验，格式不合法时整组都不执行。执行中断或失败时跳过后续动作，已完成的操作不会回滚。每段短音频等待对应的播放结束事件，最多等待 300 秒。音箱助手等待文字播报确认，小米云端在下一步前按文字估算等待时间。
+请求超时、非 2xx、未知响应类型、JSON 解析失败或响应动作不合法时不会重试、不会执行后续步骤。模板变量支持 `{{text}}`、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 与 `{{match.1}}` 等，用于文字、HTTP 地址、请求头/请求体和调用技能文本。
 
 ## 只有开发技能才能满足我的需求
 如果是这样,  可以直接将下方提示词发给 AI 编程助手（Cursor / Claude Code / Codex），按规范生成代码、根据服务端平台自动构建并一键部署：
@@ -213,6 +185,10 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | `pause`、`resume`、`stop` | 暂停、恢复、停止。恢复和停止只能放最后 | `media_control` |
 | `set_volume` | `value` 为 0 到 100 的整数 | `set_volume` |
 | `send_udp` | `packet` 包含 `address`、`port`、`payload` 字节数组。可用 `via` 指定音箱 ID 或 `server`，默认当前音箱 | `send_udp` |
+| `invoke_skill` | 仅允许出现在 `POST /invoke/voice` 响应中。`skill_id` 必须显式指定运行中的目标技能，`text` 为非空指令文本；服务端展开目标技能返回的动作后按顺序执行 | `compose` |
+| `http_request` | 仅允许出现在 `POST /invoke/voice` 响应中。`method` 支持 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`（默认 `POST`），`url` 必填，可带 `headers`、`body`、`timeout_ms`（500 到 60000 毫秒，默认 10000）、`response_mode`（`auto`/`ignore`，默认 `auto`）、`allow_udp`（默认 `false`）。在前一步动作完成后发送请求，`auto` 可将文本转播报、JSON 转动作、音频转播放；失败或响应动作无效停止后续动作 | `compose` |
+
+**组合步骤（`invoke_skill` / `http_request`）**：服务端先为目标技能分配独立的技能实例凭据和媒体预留编号，调用其 `/invoke/voice`（复用当前 `device_id`、`backend`、`session_id`、`dialog_id`，`in_session: false`）。目标未接管、调用失败或动作无效时整组在预校验阶段失败，不执行任何动作；执行阶段失败停止后续步骤。所有静态展开后的叶动作需先通过目标技能权限、音频来源和顺序校验，总数上限 32。不允许嵌套 `invoke_skill`。只有最后一步目标可以带 `expect_reply` 追问，下一轮会话直接路由给该目标技能。定时任务、事件回调、媒体回调、主动动作接口均不允许返回 `invoke_skill` 或 `http_request`。服务端按步骤顺序执行，`http_request` 在前一步动作完成后才发送请求；HTTP 响应根据 `response_mode` 在当前位置生成播报、动作或音频，响应动作不能包含 `expect_reply`、`invoke_skill`、`http_request`，音频仅允许中转 URL，`send_udp` 需步骤 `allow_udp`，终止动作只能位于整条序列最后，任何失败终止后续步骤。
 
 **追问**仅用于 `POST /invoke/voice` 中 `handled: true` 的最后一个动作，且动作必须为 `speak` 或 `play_audio`。省略 `expect_reply` 即结束会话。`"expect_reply":{}` 默认等待 10 秒，`"expect_reply":{"timeout_secs":30}` 指定等待 30 秒。秒数为无符号整数，服务端限制在 5 到 300 秒之间。布尔值、空值、顶层追问字段和独立追问动作均无效。媒体、事件、定时任务回调以及主动执行均不可请求追问。
 
@@ -222,7 +198,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 
 两种播放动作共用以下四种 `source`。
 
-- `{"type":"url","url":"https://example.local/news.mp3"}` 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 `"direct":true` 直连。Webhook 的远端响应仅允许中转的 URL 来源。
+- `{"type":"url","url":"https://example.local/news.mp3"}` 默认由服务端拉取，不跟随重定向。确认音箱可访问远端时可加 `"direct":true` 直连。HTTP 步骤响应动作中的音频仅允许中转的 URL 来源。
 - `{"type":"file","path":"clips/intro.mp3"}` 从技能包读取相对路径。支持 mp3、wav、flac、aac、m4a、ogg、opus。禁止绝对路径、父目录和指向包外的链接。
 - `{"type":"stream","id":"clip_1"}` 从当前技能的 `/audio/clip_1` 读取。ID 限 1 至 256 个 ASCII 字母、数字、下划线或短横线。技能校验 Bearer 凭据，按需实现 GET、HEAD 和 Range。Rust 用 `#[audio("/{id}")]` 注册取流方法，或注入 `AudioStore` 托管临时音频，SDK 负责鉴权。
 - `{"type":"pcm_stream","id":"sdk_pcm","sample_rate":24000,"channels":1,"format":"S16_LE"}` 从技能私有音频接口读取原始 PCM 字节，由服务端通过音箱助手的实时 PCM 通道直推播放，不经过媒体播放器的 URL 预缓冲。采样率限 8000/12000/16000/24000/48000，声道限 1 或 2，格式目前仅 `S16_LE`。只支持音箱助手模式和语音回调中的 `play_audio`；小米云端模式不支持。Rust SDK 使用 `AudioStore::stream_pcm`。
@@ -323,11 +299,28 @@ expr = "0 * * * * *"
 ]
 ```
 
+### 5.1.1 `GET /skills`（获取已安装技能列表）
+
+返回已安装技能数组，用于规则面板的技能选择下拉框等场景。每项包含 `id`、`name`、`version`、`description`、`enabled` 和 `running`。只有 `enabled: true` 且 `running: true` 的技能可以被 `invoke_skill` 调用。
+
+```json
+[
+  {
+    "id": "radio",
+    "name": "网络电台",
+    "version": "0.2.1",
+    "description": "支持收听中国广播网（radio.cn / 云听）指定电台频道、语音点播、切台与实时直播节目展示",
+    "enabled": true,
+    "running": true
+  }
+]
+```
+
 ### 5.2 权限与主动操作
 
 #### 权限声明与可选值
 
-`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下六种：
+`permissions` 是位于 `skill.toml` 顶层（第一个 TOML 表之前）的字符串数组，用于声明技能需要调用的 **Core 额外能力**。省略该字段等价于 `permissions = []`。权限名称区分大小写，当前支持以下七种：
 
 | 权限值 | 含义 | 适用操作 |
 | --- | --- | --- |
@@ -337,6 +330,7 @@ expr = "0 * * * * *"
 | `set_volume` | 音量控制：修改音箱的绝对音量 | `set_volume` 动作，范围为 0 到 100。 |
 | `send_udp` | 局域网 UDP 发包：通过服务端或支持该能力的音箱发出数据报 | `send_udp` 动作，例如 Wake-on-LAN；仍受 UDP 地址、端口、数据长度与设备能力限制。 |
 | `pcm_stream` | 实时 PCM 播放：将技能产生的音频数据实时送往音箱 | `WS /speaker/{device_id}/stream`，必须同时拥有 `proactive`；不代表读取音箱麦克风的权限。 |
+| `compose` | 组合调用：在语音响应中调用其他已安装技能或发送服务端 HTTP 请求 | 语音响应中的 `invoke_skill`、`http_request` 动作；目标技能的动作仍按目标技能自身的授权校验，不继承调用方权限。 |
 
 这些权限彼此独立，不能相互替代；只声明实际需要的权限，不支持通配符或隐式的权限包含关系。其他字符串不是当前 Core 定义的权限，不会使技能获得额外能力。
 
@@ -352,7 +346,7 @@ Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-sk
 
 | 调用场景 | 所需权限 |
 | --- | --- |
-| 语音回调 `/invoke/voice` | `speak`、`play_audio` 不需要额外权限；其余动作需要各自对应的权限，不需要 `proactive`。 |
+| 语音回调 `/invoke/voice` | `speak`、`play_audio` 不需要额外权限；其余动作需要各自对应的权限（`invoke_skill`、`http_request` 需 `compose`），不需要 `proactive`。 |
 | 媒体回调 `/invoke/media` | 当前媒体会话的续播、恢复只允许返回一个 `play_media` 动作（需要 `play_media`，无需 `proactive`）或空数组。焦点丢失只能返回空数组。 |
 | Cron / Event 回调 | 不执行动作（例如刷新缓存、记录事件）无需额外权限；返回非空动作需要 `proactive` 加上各动作对应的权限。 |
 | 面板或后台调用 `POST /actions` | 始终需要 `proactive`，即使只执行 `speak` 或 `play_audio`；其他动作还需要各自的权限。 |
@@ -372,6 +366,7 @@ Rust 回调和能力注入见 [SDK 设计](https://github.com/lanx-x/xa-buddy-sk
 | 完整音乐面板（播放、暂停、恢复、停止） | `permissions = ["proactive", "play_media", "media_control"]` |
 | 面板发送 Wake-on-LAN | `permissions = ["proactive", "send_udp"]` |
 | 主动实时 PCM 音频播放 | `permissions = ["proactive", "pcm_stream"]` |
+| 语音组合调用其他技能或发送 HTTP 请求 | `permissions = ["compose"]`（目标技能自身仍需相应动作权限） |
 
 #### 执行约束
 
