@@ -178,7 +178,7 @@ expr = "0 * * * * *"
 - `id` 在同一技能内唯一，不能为空或带首尾空白。`expr` 固定为六字段，依次为秒、分、时、日、月、星期。星期 1 到 7 表示周日到周六，也可用 SUN 到 SAT。支持 `*`、列表、区间和步长。日与星期同时指定时必须同时匹配。五字段、带年份的七字段、重复 ID 或无效表达式会导致清单校验失败。
 - 以 server 进程的本地时区为准。按当前实际秒匹配，`triggered_at` 是带 UTC 偏移的 RFC 3339 计划时间，精确到秒。使用该字段判断业务时间。夏令时跳过的本地时间不补发，重复的本地时间可能对应两个不同的偏移。
 - 技能通过健康检查后参与调度。停用、卸载、进程退出或重启时取消旧实例的派发。重启和重新扫描读取有效清单，普通配置重载不改变调度。重启前若新清单校验失败，保留运行中的原实例。
-- 不同任务可并发。同一实例的相同 ID 从派发到动作处理结束前不再派发。忙时跳过，错过的时间不补发。HTTP 回调超时为 30 秒，失败记录日志，不自动重试。超时无法撤销技能已执行的业务操作，重要副作用由技能按任务和计划时间去重。
+- 不同任务可并发。同一实例的相同 ID 从派发到动作处理结束前不再派发。忙时跳过，错过的时间不补发。HTTP 回调超时为 60 秒，失败记录日志，不自动重试。超时无法撤销技能已执行的业务操作，重要副作用由技能按任务和计划时间去重。
 
 `POST /invoke/cron` 请求体示例
 
@@ -212,10 +212,11 @@ expr = "0 * * * * *"
 | `pause`、`resume`、`stop` | 暂停、恢复、停止。恢复和停止只能放最后 | `media_control` |
 | `set_volume` | `value` 为 0 到 100 的整数 | `set_volume` |
 | `send_udp` | `packet` 包含 `address`、`port`、`payload` 字节数组。可用 `via` 指定音箱 ID 或 `server`，默认当前音箱 | `send_udp` |
+| `delay` | 等待 `duration_ms` 毫秒（1 到 60000）后继续执行后续动作 | 基础回复 |
 | `invoke_skill` | 仅允许出现在 `/invoke/voice` 响应中。`skill_id` 必填并显式指定目标技能，`text` 为非空指令文本。服务端先展开目标技能返回的动作，再按顺序执行 | `compose` |
-| `http_request` | 仅允许出现在 `/invoke/voice` 响应中。在前一个动作完成后发送 HTTP 请求；`method` 支持 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`（默认 `POST`），`url` 必填，可带 `headers`、`body`、`timeout_ms`（500 到 60000 毫秒，默认 10000）、`response_mode`（`auto`/`ignore`，默认 `auto`）和 `allow_udp`（默认 `false`）。HTTP 失败或响应动作无效会停止后续动作 | `compose` |
+| `http_request` | 仅允许出现在 `/invoke/voice` 响应中。在前一个动作完成后发送 HTTP 请求；`method` 支持 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`（默认 `POST`），`url` 必填，可带 `headers`、`body`、`timeout_ms`（500 到 60000 毫秒，默认 10000）、`retries`（0 到 5，默认 0）、`response_mode`（`auto`/`ignore`，默认 `auto`）和 `allow_udp`（默认 `false`）。网络失败、超时或非 2xx 会按 `retries` 重试；最终失败或响应动作无效会停止后续动作 | `compose` |
 
-**组合步骤（`invoke_skill` / `http_request`）**：只有已启用且运行中的目标技能可以被 `invoke_skill` 调用。服务端用目标技能的地址、实例密钥和预留媒体编号调用其 `/invoke/voice`，复用当前 `device_id`、`backend`、`session_id`、`dialog_id` 并传入 `in_session: false`。目标技能返回 `handled: false`、HTTP 错误或无效动作时整组在预校验阶段失败，不执行任何动作；执行阶段失败时停止后续步骤。目标动作按目标技能自身的授权校验并绑定其音频来源，媒体会话归目标技能所有。所有静态步骤先展开并校验再执行，展开后的叶动作总数上限为 32。不允许嵌套调用（目标响应中不能再次出现 `invoke_skill`，HTTP 响应动作也不能包含 `invoke_skill` 或 `http_request`）。目标响应只有在整条展开序列的最后一步才可携带 `expect_reply`；此时后续追问会话归目标技能，下一轮语音直接路由给该目标技能并携带 `in_session: true`。`invoke_skill` 和 `http_request` 不允许出现在定时任务、事件回调、媒体回调或 `POST /actions` 中。服务端按步骤顺序依次执行，`http_request` 在前一步动作完成后才发出；HTTP 响应按 `response_mode` 处理：`ignore` 忽略响应体，`auto` 将文本转为播报、JSON 转为后续动作、音频转为播放并在当前位置执行。HTTP 响应动作不能追问、调用技能或嵌套 HTTP，音频来源仅允许服务器中转的 HTTP(S) URL，`send_udp` 需步骤开启 `allow_udp`；终止动作只能位于整条序列末尾；任何 HTTP/响应动作失败都会停止后续步骤。
+**组合步骤（`invoke_skill` / `http_request`）**：只有已启用且运行中的目标技能可以被 `invoke_skill` 调用。服务端用目标技能的地址、实例密钥和预留媒体编号调用其 `/invoke/voice`，复用当前 `device_id`、`backend`、`session_id`、`dialog_id` 并传入 `in_session: false`。目标技能返回 `handled: false`、HTTP 错误或无效动作时整组在预校验阶段失败，不执行任何动作；执行阶段失败时停止后续步骤。目标动作按目标技能自身的授权校验并绑定其音频来源，媒体会话归目标技能所有。所有静态步骤先展开并校验再执行，展开后的叶动作总数上限为 32。不允许嵌套调用（目标响应中不能再次出现 `invoke_skill`，HTTP 响应动作也不能包含 `invoke_skill` 或 `http_request`）。目标响应只有在整条展开序列的最后一步才可携带 `expect_reply`；此时后续追问会话归目标技能，下一轮语音直接路由给该目标技能并携带 `in_session: true`。`invoke_skill` 和 `http_request` 不允许出现在定时任务、事件回调、媒体回调或 `POST /actions` 中。服务端按步骤顺序依次执行，整条展开序列的总执行预算为 180 秒；`delay` 会暂停后续步骤指定毫秒；`http_request` 在前一步动作完成后才发出，网络失败、超时或非 2xx 会按 `retries` 重试（递增退避），HTTP 响应按 `response_mode` 处理：`ignore` 忽略响应体，`auto` 将文本转为播报、JSON 转为后续动作、音频转为播放并在当前位置执行。HTTP 响应动作不能追问、调用技能或嵌套 HTTP，音频来源仅允许服务器中转的 HTTP(S) URL，`send_udp` 需步骤开启 `allow_udp`；终止动作只能位于整条序列末尾；任何 HTTP/响应动作失败都会停止后续步骤。
 
 **追问**仅用于 `POST /invoke/voice` 中 `handled: true` 的最后一个动作，且动作必须为 `speak` 或 `play_audio`。省略 `expect_reply` 即结束会话。`"expect_reply":{}` 默认等待 10 秒，`"expect_reply":{"timeout_secs":30}` 指定等待 30 秒。秒数为无符号整数，服务端限制在 5 到 300 秒之间。布尔值、空值、顶层追问字段和独立追问动作均无效。媒体、事件、定时任务回调以及主动执行均不可请求追问。
 
@@ -241,7 +242,7 @@ UDP 限 1 至 1400 字节，目标为局域网、链路本地或广播 IPv4，�
 - JSON 响应解析为单个动作对象或 `{"actions":[...]}`，动作遵循上表的字段、权限和顺序限制，但不能包含 `expect_reply`、`invoke_skill`、`http_request`；`play_audio`/`play_media` 只允许服务器中转的 HTTP(S) URL；`send_udp` 需该 HTTP 步骤开启 `allow_udp`。
 - `audio/*` 或 `application/octet-stream` 作为 `play_audio` 在当前位置播放。
 - `204 No Content` 或空响应无输出。
-- 其他类型、非 2xx、超时或无效 JSON 均视为失败并终止整条规则；HTTP 步骤响应不支持追问。
+- 网络失败、超时或非 2xx 会按 `retries`（0～5）重试，最终仍失败、响应类型未知或 JSON 无效时终止整条规则；HTTP 步骤响应不支持追问。
 
 ### 2.5 技能调用 Server
 

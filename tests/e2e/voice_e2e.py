@@ -25,6 +25,7 @@
  21. 组合编排：HTTP 步骤响应包含 invoke_skill 被拒绝并终止后续步骤
  22. 组合编排：最后一步目标技能追问后，下一轮会话切换到目标技能（需 gua-rust 技能）
  23. 组合编排：本地动作与 HTTP 接口步骤混排，等待前一步完成后才发送请求
+ 24. 组合编排：延迟等待后再请求 HTTP 接口，并在失败后自动重试
 
 运行前请确保：
   - Mac 音频输出到音箱附近可清晰听见的扬声器，音量足够让音箱拾音；
@@ -126,6 +127,11 @@ E2E_INVOKE_FOLLOWUP_ANSWER = "我问你这瓜保熟吗"
 E2E_INVOKE_HTTP_RULE_ID = "e2e-compose-http-rule"
 E2E_INVOKE_HTTP_KEYWORD = "组合接口测试"
 E2E_INVOKE_HTTP_SPEAK = "开始接口测试"
+E2E_DELAY_RETRY_RULE_ID = "e2e-delay-retry-rule"
+E2E_DELAY_RETRY_KEYWORD = "延迟重试测试"
+E2E_DELAY_RETRY_SPEAK = "开始延迟重试"
+E2E_DELAY_RETRY_REPLY = "重试成功"
+E2E_DELAY_RETRY_EXPECTED = f"{E2E_DELAY_RETRY_SPEAK} {E2E_DELAY_RETRY_REPLY}"
 LONG_TTS_TEXT = (
     "这是一段用于验证长文本播报被语音指令打断的测试内容，音箱会持续朗读这些文字较长时间。"
     "如果在朗读过程中出现新的唤醒指令，旧的长文本播报应当立即终止，而不应该继续播放，"
@@ -370,9 +376,14 @@ class _MockHandler(http.server.BaseHTTPRequestHandler):
             "ts_ms": now_ms(),
         }
         self.server.mock_app.record(rec)  # type: ignore[attr-defined]
-        content_type, reply = self.server.mock_app.response_for(rec)  # type: ignore[attr-defined]
+        response = self.server.mock_app.response_for(rec)  # type: ignore[attr-defined]
+        if len(response) == 3:
+            status, content_type, reply = response
+        else:
+            status = 200
+            content_type, reply = response
         data = reply.encode("utf-8")
-        self.send_response(200)
+        self.send_response(int(status))
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -398,7 +409,7 @@ class MockWebhook:
     def __init__(self, reply: str) -> None:
         self.reply = reply
         self.responder: Optional[
-            Callable[[Dict[str, Any]], Tuple[str, str]]
+            Callable[[Dict[str, Any]], Any]
         ] = None
         self.records: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -406,7 +417,7 @@ class MockWebhook:
         self.thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
 
-    def response_for(self, rec: Dict[str, Any]) -> Tuple[str, str]:
+    def response_for(self, rec: Dict[str, Any]) -> Any:
         if self.responder is not None:
             return self.responder(rec)
         return "text/plain; charset=utf-8", self.reply
@@ -2124,6 +2135,7 @@ class VoiceE2E:
                 else:
                     print("  [跳过] 22. 组合编排：最后一步追问（gua-rust 技能未运行）")
                 print("  [执行] 23. 组合编排：本地动作与 HTTP 接口步骤混排")
+                print("  [执行] 24. 组合编排：延迟等待与 HTTP 失败重试")
         print()
         print("预检查通过。去掉 --dry-run 即可开始真机测试。")
 
@@ -4935,6 +4947,133 @@ class VoiceE2E:
             if self.mock is not None:
                 self.mock.responder = None
 
+    def test_rule_delay_and_http_retry(self) -> None:
+        self.test_name = "组合编排（延迟等待与 HTTP 重试）"
+        if not self.orchestration_ready():
+            return
+        if not self.ensure_webhook_ready():
+            self.fail_test("无法准备本地 mock webhook 服务或规则")
+            return
+        assert self.mock is not None
+        assert self.mock_port is not None
+        url = f"http://{self.webhook_host}:{self.mock_port}/flaky-combo"
+        state = {"attempts": 0}
+
+        def responder(rec: Dict[str, Any]):
+            if rec.get("path") != "/flaky-combo":
+                return "text/plain; charset=utf-8", "unexpected"
+            state["attempts"] += 1
+            if state["attempts"] == 1:
+                return 500, "text/plain; charset=utf-8", "first attempt failed"
+            return 200, "text/plain; charset=utf-8", E2E_DELAY_RETRY_REPLY
+
+        self.mock.responder = responder
+        self.mock.clear()
+        try:
+            try:
+                self.set_rule(
+                    E2E_DELAY_RETRY_RULE_ID,
+                    E2E_DELAY_RETRY_KEYWORD,
+                    [
+                        {"type": "speak", "text": E2E_DELAY_RETRY_SPEAK},
+                        {"type": "delay", "duration_ms": 800},
+                        {
+                            "type": "http_request",
+                            "method": "POST",
+                            "url": url,
+                            "headers": {"Content-Type": "application/json"},
+                            "body": "{\"text\":\"{{text}}\"}",
+                            "timeout_ms": 5000,
+                            "retries": 1,
+                            "response_mode": "auto",
+                        },
+                    ],
+                )
+                self.modified_rules = True
+            except Exception as exc:
+                self.fail_test(f"写入延迟重试规则失败: {exc}")
+                return
+            time.sleep(0.6)
+            self.announce_test(
+                "测试二十四",
+                "组合编排（延迟等待与 HTTP 重试）",
+                "说出触发关键词，先播报本地文字，延迟 800 毫秒后请求 HTTP 接口；"
+                "接口首次返回 500，自动重试一次成功后播报返回文本",
+            )
+            mark = now_ms()
+            ev = self.voice_say_expect(
+                E2E_DELAY_RETRY_KEYWORD,
+                lambda e: e.get("matched_skill") == "rules"
+                and e.get("handled") is True
+                and e.get("failed") is False
+                and (e.get("reply") or "") == E2E_DELAY_RETRY_EXPECTED
+                and E2E_DELAY_RETRY_KEYWORD in (e.get("text") or ""),
+            )
+            if ev is None:
+                self.fail_test(
+                    f"延迟重试规则未按预期响应（最后事件：{self.last_event_str()}）"
+                )
+                return
+            dialog_id = str(ev.get("dialog_id") or "")
+            actions: List[str] = []
+            deadline = time.time() + 5.0
+            while True:
+                entries = sorted(
+                    self.server_logs(
+                        {"event": "action.started", "dialog_id": dialog_id}, mark
+                    ),
+                    key=lambda e: (int(e.get("id") or 0), int(e.get("ts_ms") or 0)),
+                )
+                actions = [str(dig(e, "fields.action") or "") for e in entries]
+                if actions == ["speak", "delay", "http_request", "speak"]:
+                    break
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.2)
+            if actions != ["speak", "delay", "http_request", "speak"]:
+                self.fail_test(f"延迟重试动作执行顺序不符：{actions}")
+                return
+            self.server_log_wait(
+                {"event": "http.retry", "dialog_id": dialog_id},
+                mark,
+                5.0,
+                error="未检测到 HTTP 失败后的重试日志（http.retry）",
+            )
+            records = [
+                rec
+                for rec in self.mock.snapshot()
+                if rec.get("path") == "/flaky-combo"
+            ]
+            if len(records) != 2:
+                self.fail_test(f"HTTP 重试后接口请求次数不符：{len(records)}（预期 2）")
+                return
+            ack_logs = self.server_log_wait(
+                {"event": "tts.ack", "dialog_id": dialog_id},
+                mark,
+                8.0,
+                predicate=lambda e: e.get("backend") == self.device_mode(),
+                error="未检测到首次本地播报完成确认（tts.ack）",
+            )
+            ack_ts = min(int(e.get("ts_ms") or 0) for e in ack_logs)
+            first_ts = int(records[0].get("ts_ms") or 0)
+            retry_ts = int(records[1].get("ts_ms") or 0)
+            if first_ts < ack_ts + 650:
+                self.fail_test(
+                    "第一条 HTTP 请求未等待播报完成和延迟时间："
+                    f"播报确认 {ack_ts}，延迟后请求 {first_ts}"
+                )
+                return
+            if retry_ts < first_ts:
+                self.fail_test("HTTP 重试请求时间顺序异常")
+                return
+            self.wait_activity_idle(8.0)
+            self.pass_test(
+                "播报完成后延迟 800ms 再发请求，首次 500 后自动重试并播报响应内容"
+            )
+        finally:
+            if self.mock is not None:
+                self.mock.responder = None
+
     def run_case(self, fn: Callable[[], None]) -> None:
         self._case_start_wall_ms = int(time.time() * 1000)
         self._case_start_ms = now_ms()
@@ -4993,6 +5132,7 @@ class VoiceE2E:
             self.test_rule_invoke_webhook_forbidden,
             self.test_rule_invoke_followup_handoff,
             self.test_rule_local_http_mix,
+            self.test_rule_delay_and_http_retry,
         ]
         if self.only:
             selected = [

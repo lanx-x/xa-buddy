@@ -208,6 +208,9 @@ pub enum VoiceAction {
         skill_id: String,
         text: String,
     },
+    /// Pause the action sequence for `duration_ms` before continuing.
+    #[serde(rename = "delay")]
+    Delay { duration_ms: u64 },
     /// Send an HTTP request at this point in an ordered voice action sequence.
     /// Depending on `response_mode`, the response may yield speech or follow-up actions
     /// executed in place; any failure stops later actions.
@@ -222,6 +225,8 @@ pub enum VoiceAction {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        retries: u8,
         #[serde(default)]
         response_mode: HttpRequestResponseMode,
         #[serde(default)]
@@ -267,6 +272,7 @@ impl VoiceAction {
             Self::SetVolume { .. } => Some("set_volume"),
             Self::Pause {} | Self::Resume {} | Self::Stop {} => Some("media_control"),
             Self::InvokeSkill { .. } | Self::HttpRequest { .. } => Some("compose"),
+            Self::Delay { .. } => None,
         }
     }
     pub fn validate_sequence(actions: &[Self]) -> Result<(), &'static str> {
@@ -307,10 +313,16 @@ impl VoiceAction {
                         return Err("调用技能文本不能为空");
                     }
                 }
+                Self::Delay { duration_ms } => {
+                    if !(1..=60_000).contains(duration_ms) {
+                        return Err("延迟时间应在 1 到 60000 毫秒之间");
+                    }
+                }
                 Self::HttpRequest {
                     method,
                     url,
                     headers,
+                    retries,
                     ..
                 } => {
                     if !matches!(
@@ -325,6 +337,9 @@ impl VoiceAction {
                     }
                     if headers.keys().any(|key| key.trim().is_empty()) {
                         return Err("HTTP 请求头名称不能为空");
+                    }
+                    if *retries > 5 {
+                        return Err("HTTP 重试次数不能超过 5 次");
                     }
                 }
                 Self::SendUdp { packet, via } => {
@@ -718,10 +733,41 @@ mod tests {
                 "url":"http://example.local/api/switch",
                 "headers":{"X-Token":"secret"},
                 "body":"{\"input\":\"hdmi1\"}",
+                "retries":0,
                 "response_mode":"auto",
                 "allow_udp":false
             })
         );
+        let delay: VoiceAction = serde_json::from_value(json!({
+            "type": "delay",
+            "duration_ms": 1500
+        }))
+        .unwrap();
+        assert_eq!(delay.permission(), None);
+        assert_eq!(
+            serde_json::to_value(&delay).unwrap(),
+            json!({"type":"delay","duration_ms":1500})
+        );
+        assert!(VoiceAction::validate_sequence(&[
+            VoiceAction::Speak {
+                text: "稍等".into(),
+                expect_reply: None
+            },
+            delay.clone(),
+            http.clone()
+        ])
+        .is_ok());
+        assert!(VoiceAction::validate_sequence(&[VoiceAction::Delay {
+            duration_ms: 0
+        }])
+        .is_err());
+        let too_many_retries: VoiceAction = serde_json::from_value(json!({
+            "type": "http_request",
+            "url": "http://example.local",
+            "retries": 6
+        }))
+        .unwrap();
+        assert!(VoiceAction::validate_sequence(&[too_many_retries]).is_err());
         let ignore: VoiceAction = serde_json::from_value(json!({
             "type":"http_request",
             "url":"http://example.local/api/switch",

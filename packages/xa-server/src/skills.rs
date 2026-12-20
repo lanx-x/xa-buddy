@@ -295,7 +295,7 @@ impl SkillManager {
             .context("failed to build SkillManager HTTP client")?;
         let local_http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()

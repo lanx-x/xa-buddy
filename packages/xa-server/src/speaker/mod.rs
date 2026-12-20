@@ -124,6 +124,7 @@ const MAX_HTTP_JSON_BYTES: usize = 1024 * 1024;
 const MAX_HTTP_AUDIO_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQUENCE_ACTIONS: usize = 32;
 const MAX_HTTP_RESPONSE_ACTIONS: usize = 16;
+const MAX_SEQUENCE_DURATION: Duration = Duration::from_secs(180);
 
 fn parse_http_action_method(raw: &str) -> Result<reqwest::Method> {
     match raw.trim().to_ascii_uppercase().as_str() {
@@ -202,6 +203,10 @@ async fn read_limited_http_body(
     Ok(out)
 }
 
+fn http_retry_backoff(failed_attempt: u32) -> Duration {
+    Duration::from_millis(200 * u64::from(failed_attempt))
+}
+
 async fn execute_http_request(
     http: reqwest::Client,
     method: String,
@@ -209,6 +214,7 @@ async fn execute_http_request(
     headers: std::collections::BTreeMap<String, String>,
     body: String,
     timeout_ms: Option<u64>,
+    retries: u8,
     response_mode: xa_skill_protocol::HttpRequestResponseMode,
 ) -> Result<HttpActionOutcome> {
     let method = parse_http_action_method(&method)?;
@@ -216,34 +222,80 @@ async fn execute_http_request(
         reqwest::Url::parse(url.trim()).map_err(|_| anyhow::anyhow!("HTTP 请求地址无效"))?;
     let source_host = http_action_source(&url);
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 60_000));
-    let mut request = http.request(method.clone(), parsed_url).timeout(timeout);
-    for (key, value) in headers {
-        request = request.header(key, value);
-    }
-    if !body.is_empty() {
-        request = request.body(body);
-    }
-    let response = request.send().await.map_err(|err| {
-        if err.is_timeout() {
-            anyhow::anyhow!(
-                "HTTP 请求失败（{} {source_host}）：请求超时",
-                method.as_str()
-            )
-        } else {
-            anyhow::anyhow!(
-                "HTTP 请求失败（{} {source_host}）：{}",
-                method.as_str(),
-                err.without_url()
-            )
+    let attempts = u32::from(retries) + 1;
+    let mut last_error: Option<String> = None;
+    let mut response: Option<reqwest::Response> = None;
+    for attempt in 1..=attempts {
+        let mut request = http.request(method.clone(), parsed_url.clone()).timeout(timeout);
+        for (key, value) in &headers {
+            request = request.header(key, value);
         }
+        if !body.is_empty() {
+            request = request.body(body.clone());
+        }
+        match request.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                response = Some(resp);
+                break;
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                last_error = Some(format!(
+                    "HTTP 请求失败（{} {source_host}）：HTTP {}",
+                    method.as_str(),
+                    status.as_u16()
+                ));
+                if attempt < attempts {
+                    warn!(
+                        event_name = "http.retry",
+                        method = %method,
+                        host = %source_host,
+                        attempt,
+                        attempts,
+                        status = status.as_u16(),
+                        "HTTP 请求失败，准备重试"
+                    );
+                    tokio::time::sleep(http_retry_backoff(attempt)).await;
+                }
+            }
+            Err(err) => {
+                let message = if err.is_timeout() {
+                    format!(
+                        "HTTP 请求失败（{} {source_host}）：请求超时",
+                        method.as_str()
+                    )
+                } else {
+                    format!(
+                        "HTTP 请求失败（{} {source_host}）：{}",
+                        method.as_str(),
+                        err.without_url()
+                    )
+                };
+                if attempt < attempts {
+                    warn!(
+                        event_name = "http.retry",
+                        method = %method,
+                        host = %source_host,
+                        attempt,
+                        attempts,
+                        error = %message,
+                        "HTTP 请求失败，准备重试"
+                    );
+                    tokio::time::sleep(http_retry_backoff(attempt)).await;
+                }
+                last_error = Some(message);
+            }
+        }
+    }
+    let response = response.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            last_error.unwrap_or_else(|| {
+                format!("HTTP 请求失败（{} {source_host}）", method.as_str())
+            })
+        )
     })?;
     let status = response.status();
-    anyhow::ensure!(
-        status.is_success(),
-        "HTTP 请求失败（{} {source_host}）：HTTP {}",
-        method.as_str(),
-        status.as_u16()
-    );
     let content_type_raw = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -298,6 +350,7 @@ async fn execute_http_request(
         method = %method,
         host = %source_host,
         status = status.as_u16(),
+        retries,
         response_mode = match response_mode {
             xa_skill_protocol::HttpRequestResponseMode::Ignore => "ignore",
             xa_skill_protocol::HttpRequestResponseMode::Auto => "auto",
@@ -1095,7 +1148,13 @@ impl SpeakerRuntime {
         let mut executed = 0usize;
         let mut summary = DeliverySummary::default();
         let mut spoken_texts: Vec<String> = Vec::new();
+        let sequence_deadline = tokio::time::Instant::now() + MAX_SEQUENCE_DURATION;
         while let Some(prep) = prepared.pop_front() {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < sequence_deadline,
+                "组合执行超时（{} 秒）",
+                MAX_SEQUENCE_DURATION.as_secs()
+            );
             executed += 1;
             let index = executed;
             let total = executed + prepared.len();
@@ -1256,12 +1315,21 @@ impl SpeakerRuntime {
                             headers,
                             body,
                             timeout_ms,
+                            retries,
                             response_mode,
                             allow_udp,
                         } => {
                             let http = self.http.clone();
-                            let outcome = self
-                                .run(id, source, priority, async move {
+                            let remaining = sequence_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            anyhow::ensure!(
+                                !remaining.is_zero(),
+                                "组合执行超时（{} 秒）",
+                                MAX_SEQUENCE_DURATION.as_secs()
+                            );
+                            let outcome = tokio::time::timeout(
+                                remaining,
+                                self.run(id, source, priority, async move {
                                     execute_http_request(
                                         http,
                                         method,
@@ -1269,11 +1337,19 @@ impl SpeakerRuntime {
                                         headers,
                                         body,
                                         timeout_ms,
+                                        retries,
                                         response_mode,
                                     )
                                     .await
-                                })
-                                .await??;
+                                }),
+                            )
+                            .await
+                            .map_err(|_| {
+                                anyhow::anyhow!(
+                                    "组合执行超时（{} 秒）",
+                                    MAX_SEQUENCE_DURATION.as_secs()
+                                )
+                            })???;
                             match outcome {
                                 HttpActionOutcome::Ignored | HttpActionOutcome::Empty => {}
                                 HttpActionOutcome::Text(text) => {
@@ -1322,6 +1398,22 @@ impl SpeakerRuntime {
                                     });
                                 }
                             }
+                        }
+                        Step::Delay { duration_ms } => {
+                            let duration = Duration::from_millis(duration_ms);
+                            let remaining = sequence_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            anyhow::ensure!(
+                                duration <= remaining,
+                                "组合执行超时（{} 秒）",
+                                MAX_SEQUENCE_DURATION.as_secs()
+                            );
+                            info!(
+                                event_name = "delay.started",
+                                duration_ms,
+                                "延迟等待后继续执行"
+                            );
+                            tokio::time::sleep(duration).await;
                         }
                         Step::Resume {} if self.focus(id).request_skill_resume(id).await => {}
                         other => {
@@ -1918,12 +2010,17 @@ mod tests {
             },
             OwnedAction {
                 access: crate::skills::SkillAccess::for_test("rules", tmp.join("rules")),
+                action: xa_skill_protocol::VoiceAction::Delay { duration_ms: 120 },
+            },
+            OwnedAction {
+                access: crate::skills::SkillAccess::for_test("rules", tmp.join("rules")),
                 action: xa_skill_protocol::VoiceAction::HttpRequest {
                     method: "POST".into(),
                     url: format!("http://{http_addr}/switch?token=secret"),
                     headers: [("X-Test".into(), "ok".into())].into_iter().collect(),
                     body: "{\"input\":\"hdmi1\"}".into(),
                     timeout_ms: Some(5_000),
+                    retries: 0,
                     response_mode: xa_skill_protocol::HttpRequestResponseMode::Ignore,
                     allow_udp: false,
                 },
@@ -1956,8 +2053,8 @@ mod tests {
         let hits = hits.lock().unwrap();
         assert_eq!(hits.len(), 1);
         assert!(
-            hits[0].0 >= *second_end,
-            "HTTP request ran before the previous speak completed"
+            hits[0].0 >= *second_end + Duration::from_millis(100),
+            "HTTP request ran before the previous speak completed and delay elapsed"
         );
         assert_eq!(hits[0].1.as_deref(), Some("ok"));
         assert_eq!(hits[0].2, "{\"input\":\"hdmi1\"}");
@@ -1995,6 +2092,7 @@ mod tests {
                 headers: Default::default(),
                 body: String::new(),
                 timeout_ms: Some(5_000),
+                retries: 0,
                 response_mode: xa_skill_protocol::HttpRequestResponseMode::Auto,
                 allow_udp: false,
             },
@@ -2023,6 +2121,7 @@ mod tests {
         use xa_skill_protocol::HttpRequestResponseMode;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let flaky_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let app = axum::Router::new()
             .route(
                 "/text",
@@ -2110,6 +2209,29 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     ([(axum::http::header::CONTENT_TYPE, "text/plain")], "slow")
                 }),
+            )
+            .route(
+                "/flaky",
+                axum::routing::get({
+                    let attempts = flaky_attempts.clone();
+                    move || {
+                        let attempts = attempts.clone();
+                        async move {
+                            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            let status = if attempt == 1 {
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                            } else {
+                                axum::http::StatusCode::OK
+                            };
+                            let body = if attempt == 1 { "fail" } else { "retry ok" };
+                            (
+                                status,
+                                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                                body,
+                            )
+                        }
+                    }
+                }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder()
@@ -2127,6 +2249,7 @@ mod tests {
                     Default::default(),
                     String::new(),
                     Some(3_000),
+                    0,
                     mode,
                 )
                 .await
@@ -2221,6 +2344,7 @@ mod tests {
             Default::default(),
             String::new(),
             Some(500),
+            0,
             HttpRequestResponseMode::Auto,
         )
         .await
@@ -2231,6 +2355,27 @@ mod tests {
         assert!(
             err.contains("超时") || lower.contains("timed out") || lower.contains("timeout"),
             "{err}"
+        );
+        let retried = execute_http_request(
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            "GET".into(),
+            format!("http://{addr}/flaky"),
+            Default::default(),
+            String::new(),
+            Some(3_000),
+            1,
+            HttpRequestResponseMode::Auto,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(retried, HttpActionOutcome::Text(v) if v == "retry ok"));
+        assert_eq!(
+            flaky_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2
         );
         server.abort();
     }

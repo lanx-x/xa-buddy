@@ -9,9 +9,10 @@
 
 一个步骤可以是：
 
-- **内置动作**：`speak`、`play_audio`、`play_media`、`set_volume`、`pause`、`resume`、`stop`、`send_udp`。
+- **内置动作**：`speak`、`play_audio`、`play_media`、`set_volume`、`pause`、`resume`、`stop`、`send_udp`、`delay`。
 - **调用技能**：`invoke_skill`，显式选择已安装目标技能并填写指令文本。服务端按目标技能自己的权限执行其返回动作，展开后的总动作数上限 32，不允许嵌套调用；目标技能最后一步可以带 `expect_reply` 追问，后续会话交给目标技能。
-- **调用 HTTP 接口**：`http_request`，服务端在前一步动作完成后才发送请求。`response_mode: "auto"`（默认）会把文本响应转为播报、JSON 响应转为后续动作、音频响应转为播放；`response_mode: "ignore"` 只检查 HTTP 2xx 并忽略响应体。HTTP 响应动作不能追问、不能调用技能或嵌套 HTTP；请求失败、非 2xx、响应无效时整条规则立即终止，后续步骤不执行。
+- **延迟等待**：`delay`，按 `duration_ms`（1～60000 毫秒）暂停后续步骤后再继续。
+- **调用 HTTP 接口**：`http_request`，服务端在前一步动作完成后才发送请求，可通过 `retries`（0～5）配置网络失败/超时/非 2xx 的重试次数。`response_mode: "auto"`（默认）会把文本响应转为播报、JSON 响应转为后续动作、音频响应转为播放；`response_mode: "ignore"` 只检查 HTTP 2xx 并忽略响应体。HTTP 响应动作不能追问、不能调用技能或嵌套 HTTP；重试耗尽或响应无效时整条规则立即终止，后续步骤不执行。
 
 `invoke_skill` 和 `http_request` 需要给 `rules` 授予 `compose`（组合调用）权限；被调用技能的叶动作仍按目标技能自己的授权校验。定时任务、事件/媒体回调和主动动作接口只能返回内置动作，不允许 `invoke_skill` 或 `http_request`。
 
@@ -31,7 +32,7 @@
           "url": "http://192.168.1.10/api/monitor/input",
           "headers": {"Content-Type": "application/json"},
           "body": "{\"input\":\"hdmi1\"}",
-          "timeout_ms": 5000, "response_mode": "ignore"
+          "timeout_ms": 5000, "retries": 1, "response_mode": "ignore"
         }
       ]
     },
@@ -71,7 +72,7 @@ JSON 响应中的动作限制：
 - `play_media`、`resume`、`stop` 只能位于整条规则最后；JSON 响应动作总数最多 16 项，整条规则动态动作总数上限 32。
 - 动作按调用技能的授权校验。
 
-请求超时、非 2xx、未知响应类型、JSON 解析失败或响应动作不合法时不会重试、不会执行后续步骤。模板变量支持 `{{text}}`、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 与 `{{match.1}}` 等，用于文字、HTTP 地址、请求头/请求体和调用技能文本。
+网络失败、超时和非 2xx 会按 `retries`（0～5）重试；重试耗尽、响应类型未知、JSON 解析失败或响应动作不合法时终止整条规则，不执行后续步骤。模板变量支持 `{{text}}`、`{{device_id}}`、`{{dialog_id}}`、`{{session_id}}`、`{{in_session}}`、`{{voiceprint_name}}` 与 `{{match.1}}` 等，用于文字、HTTP 地址、请求头/请求体和调用技能文本。
 
 ## 只有开发技能才能满足我的需求
 如果是这样,  可以直接将下方提示词发给 AI 编程助手（Cursor / Claude Code / Codex），按规范生成代码、根据服务端平台自动构建并一键部署：
@@ -185,10 +186,11 @@ wake_words = []                       # 可选：xa-voice 独立引擎专属唤�
 | `pause`、`resume`、`stop` | 暂停、恢复、停止。恢复和停止只能放最后 | `media_control` |
 | `set_volume` | `value` 为 0 到 100 的整数 | `set_volume` |
 | `send_udp` | `packet` 包含 `address`、`port`、`payload` 字节数组。可用 `via` 指定音箱 ID 或 `server`，默认当前音箱 | `send_udp` |
+| `delay` | 等待 `duration_ms` 毫秒（1 到 60000）后继续执行后续动作 | 基础回复 |
 | `invoke_skill` | 仅允许出现在 `POST /invoke/voice` 响应中。`skill_id` 必须显式指定运行中的目标技能，`text` 为非空指令文本；服务端展开目标技能返回的动作后按顺序执行 | `compose` |
-| `http_request` | 仅允许出现在 `POST /invoke/voice` 响应中。`method` 支持 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`（默认 `POST`），`url` 必填，可带 `headers`、`body`、`timeout_ms`（500 到 60000 毫秒，默认 10000）、`response_mode`（`auto`/`ignore`，默认 `auto`）、`allow_udp`（默认 `false`）。在前一步动作完成后发送请求，`auto` 可将文本转播报、JSON 转动作、音频转播放；失败或响应动作无效停止后续动作 | `compose` |
+| `http_request` | 仅允许出现在 `POST /invoke/voice` 响应中。`method` 支持 `GET`/`POST`/`PUT`/`PATCH`/`DELETE`（默认 `POST`），`url` 必填，可带 `headers`、`body`、`timeout_ms`（500 到 60000 毫秒，默认 10000）、`retries`（0 到 5，默认 0）、`response_mode`（`auto`/`ignore`，默认 `auto`）、`allow_udp`（默认 `false`）。在前一步动作完成后发送请求，网络失败/超时/非 2xx 按 `retries` 重试；`auto` 可将文本转播报、JSON 转动作、音频转播放；最终失败或响应动作无效停止后续动作 | `compose` |
 
-**组合步骤（`invoke_skill` / `http_request`）**：服务端先为目标技能分配独立的技能实例凭据和媒体预留编号，调用其 `/invoke/voice`（复用当前 `device_id`、`backend`、`session_id`、`dialog_id`，`in_session: false`）。目标未接管、调用失败或动作无效时整组在预校验阶段失败，不执行任何动作；执行阶段失败停止后续步骤。所有静态展开后的叶动作需先通过目标技能权限、音频来源和顺序校验，总数上限 32。不允许嵌套 `invoke_skill`。只有最后一步目标可以带 `expect_reply` 追问，下一轮会话直接路由给该目标技能。定时任务、事件回调、媒体回调、主动动作接口均不允许返回 `invoke_skill` 或 `http_request`。服务端按步骤顺序执行，`http_request` 在前一步动作完成后才发送请求；HTTP 响应根据 `response_mode` 在当前位置生成播报、动作或音频，响应动作不能包含 `expect_reply`、`invoke_skill`、`http_request`，音频仅允许中转 URL，`send_udp` 需步骤 `allow_udp`，终止动作只能位于整条序列最后，任何失败终止后续步骤。
+**组合步骤（`invoke_skill` / `http_request`）**：服务端先为目标技能分配独立的技能实例凭据和媒体预留编号，调用其 `/invoke/voice`（复用当前 `device_id`、`backend`、`session_id`、`dialog_id`，`in_session: false`）。目标未接管、调用失败或动作无效时整组在预校验阶段失败，不执行任何动作；执行阶段失败停止后续步骤。所有静态展开后的叶动作需先通过目标技能权限、音频来源和顺序校验，总数上限 32。不允许嵌套 `invoke_skill`。只有最后一步目标可以带 `expect_reply` 追问，下一轮会话直接路由给该目标技能。定时任务、事件回调、媒体回调、主动动作接口均不允许返回 `invoke_skill` 或 `http_request`。服务端按步骤顺序执行，整条展开序列总执行预算为 180 秒；`delay` 会暂停后续步骤指定毫秒；`http_request` 在前一步动作完成后才发送请求，网络失败、超时或非 2xx 会按 `retries` 重试，HTTP 响应根据 `response_mode` 在当前位置生成播报、动作或音频，响应动作不能包含 `expect_reply`、`invoke_skill`、`http_request`，音频仅允许中转 URL，`send_udp` 需步骤 `allow_udp`，终止动作只能位于整条序列最后，任何失败终止后续步骤。
 
 **追问**仅用于 `POST /invoke/voice` 中 `handled: true` 的最后一个动作，且动作必须为 `speak` 或 `play_audio`。省略 `expect_reply` 即结束会话。`"expect_reply":{}` 默认等待 10 秒，`"expect_reply":{"timeout_secs":30}` 指定等待 30 秒。秒数为无符号整数，服务端限制在 5 到 300 秒之间。布尔值、空值、顶层追问字段和独立追问动作均无效。媒体、事件、定时任务回调以及主动执行均不可请求追问。
 
