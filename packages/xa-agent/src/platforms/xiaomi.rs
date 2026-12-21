@@ -1,9 +1,9 @@
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -239,98 +239,79 @@ const PNS_AEC_SOCK_PATH: &str = "/tmp/xa-agent/aec_pcm.sock";
 #[cfg(target_os = "linux")]
 const PNS_STOCK_INIT_PATH: &str = "/etc/init.d/pns";
 #[cfg(target_os = "linux")]
+const PNS_LOOPBACK_BEFORE_PATH: &str = "/tmp/xa-agent/loopback.before";
+#[cfg(target_os = "linux")]
 const PNS_HOOK_INIT_PATH: &str = "/tmp/xa-agent/pns.init";
 
 #[cfg(target_os = "linux")]
 static NEXT_AEC_STREAM_ID: AtomicU32 = AtomicU32::new(2000);
 
-/// Layout of one `xaudio_wrapper_wakeup` PCM datagram from `mipns-xiaomi`.
-///
-/// On LX06 each 10 ms `WakeupProcess` buffer has `num_samples = 320` values:
-/// two planar 16 kHz channels of 160 samples each. Channel 1 carries a scaled
-/// copy of channel 0, so treating all 320 values as one mono 20 ms frame both
-/// doubles the byte rate and introduces a 10 ms phase/gain discontinuity every
-/// frame. Other firmware builds may pass a plain mono buffer; detect that once
-/// and pass it through unchanged.
+/// Reframe synchronous 8 ms LX06 mic/loopback pairs into AEC3's 10 ms blocks.
 #[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PnsAecLayout {
-    PlanarStereo,
-    Mono,
-}
-
-const MONO_SWITCH_FRAMES: u8 = 8;
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug)]
 struct PnsAecDecoder {
-    layout: PnsAecLayout,
-    mono_votes: u8,
+    pipeline: aec3::pipelines::linear::LinearPipeline,
+    mic: [f32; 160],
+    reference: [f32; 160],
+    used: usize,
+    uplink: Vec<u8>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl PnsAecDecoder {
-    fn new() -> Self {
-        Self {
-            layout: PnsAecLayout::PlanarStereo,
-            mono_votes: 0,
-        }
+    fn new() -> Result<Self> {
+        let format = aec3::nodes::audio::AudioFormat::ten_ms(16_000, 1);
+        // The LX06 loopback is post-volume. Compensate its low level in
+        // the echo model so quiet playback still drives filter adaptation.
+        let mut config = aec3::api::config::EchoCanceller3Config::default();
+        // Both planes share a clock. The measured acoustic path is ~41
+        // samples, within the first 64-sample block even at startup.
+        config.delay.default_delay = 0;
+        config.transparent_mode.enabled = false;
+        config.render_levels.render_power_gain_db = 10.;
+        let pipeline = aec3::pipelines::linear::builder(format, format)
+            .aec3_config(config)
+            .enable_gain_controller2(false)
+            .enable_noise_suppression(false)
+            .enable_post_filter(false)
+            .build()?;
+        Ok(Self {
+            pipeline,
+            mic: [0.; 160],
+            reference: [0.; 160],
+            used: 0,
+            uplink: Vec::with_capacity(640),
+        })
     }
 
-    fn decode(&mut self, pcm: &[u8]) -> Vec<u8> {
-        let samples = pcm.len() / 2;
-        if self.layout == PnsAecLayout::PlanarStereo && samples >= 32 && samples % 2 == 0 {
-            let (first, second) = pcm.split_at(samples * 2 / 2);
-            match detect_planar_duplicate(first, second) {
-                Some(true) => self.mono_votes = 0,
-                Some(false) => {
-                    self.mono_votes = self.mono_votes.saturating_add(1);
-                    if self.mono_votes >= MONO_SWITCH_FRAMES {
-                        warn!(
-                            frames = self.mono_votes,
-                            "PNS wakeup PCM layout does not look like planar stereo; falling back to mono"
-                        );
-                        self.layout = PnsAecLayout::Mono;
+    fn decode(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>> {
+        anyhow::ensure!(packet.len() == 512, "invalid LX06 recorder packet");
+        let (mic, reference) = packet.split_at(256);
+        let sample = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.;
+        let mut frame = None;
+        for (m, r) in mic.chunks_exact(2).zip(reference.chunks_exact(2)) {
+            self.mic[self.used] = sample(m);
+            self.reference[self.used] = sample(r);
+            self.used += 1;
+            if self.used == self.mic.len() {
+                self.used = 0;
+                self.pipeline.handle_render_frame(&self.reference)?;
+                let mut out = [0.; 160];
+                if self.pipeline.process_capture_frame(&self.mic, &mut out)? {
+                    // Raw PNS microphones precede the firmware's gain stage.
+                    const MIC_GAIN: f32 = 16.;
+                    self.uplink.extend(
+                        out.into_iter()
+                            .flat_map(|x| ((x * 32768. * MIC_GAIN) as i16).to_le_bytes()),
+                    );
+                    // Send 20 ms of 16 kHz mono S16_LE per uplink packet.
+                    if self.uplink.len() == 640 {
+                        frame = Some(std::mem::replace(&mut self.uplink, Vec::with_capacity(640)));
                     }
                 }
-                None => {}
             }
         }
-        match self.layout {
-            PnsAecLayout::PlanarStereo if pcm.len() % 4 == 0 => pcm[..pcm.len() / 2].to_vec(),
-            _ => pcm.to_vec(),
-        }
+        Ok(frame)
     }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn detect_planar_duplicate(first: &[u8], second: &[u8]) -> Option<bool> {
-    if first.len() != second.len() || first.len() < 8 {
-        return None;
-    }
-    let mut energy_a = 0i64;
-    let mut energy_b = 0i64;
-    let mut dot = 0i64;
-    for (a, b) in first
-        .chunks_exact(2)
-        .zip(second.chunks_exact(2))
-    {
-        let a = i16::from_le_bytes([a[0], a[1]]) as i64;
-        let b = i16::from_le_bytes([b[0], b[1]]) as i64;
-        energy_a += a * a;
-        energy_b += b * b;
-        dot += a * b;
-    }
-    let samples = (first.len() / 2) as i64;
-    if energy_a / samples < 100 || energy_b / samples < 100 || dot <= 0 {
-        // Silence or numerically ambiguous frame; keep the current layout.
-        return None;
-    }
-    let denom = ((energy_a as f64) * (energy_b as f64)).sqrt();
-    // Planar channels carry the same mic/beam signal at different gains, so they are
-    // normally >0.999 correlated. AGC attack transients can briefly dip correlation
-    // (~0.94 observed on speech onsets); only unrelated streams should look mono.
-    Some((dot as f64) / denom > 0.5)
 }
 
 pub struct XiaomiAecUplinkInput {
@@ -369,12 +350,12 @@ impl VoiceInput for XiaomiAecUplinkInput {
 
             let so_bytes =
                 EMBEDDED_PNS_HOOK_SO.context("xa-pns-hook.so was not embedded at build time")?;
-            let pid = ensure_pns_preloaded(so_bytes).await?;
 
             std::fs::create_dir_all(PNS_HOOK_DIR)?;
             let _ = std::fs::remove_file(PNS_AEC_SOCK_PATH);
-            let socket = tokio::net::UnixDatagram::bind(PNS_AEC_SOCK_PATH)
+            let socket = std::os::unix::net::UnixDatagram::bind(PNS_AEC_SOCK_PATH)
                 .with_context(|| format!("failed to bind {PNS_AEC_SOCK_PATH}"))?;
+            socket.set_read_timeout(Some(Duration::from_millis(50)))?;
             if let Ok(meta) = std::fs::metadata(PNS_AEC_SOCK_PATH) {
                 let mut perms = meta.permissions();
                 perms.set_mode(0o666);
@@ -382,50 +363,75 @@ impl VoiceInput for XiaomiAecUplinkInput {
             }
 
             let stream_id = NEXT_AEC_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-            let _ = sink.event_tx.send(AgentMessage::AudioUplinkStart {
-                stream_id,
-                sample_rate: 16_000,
-                channels: 1,
-                format: "S16_LE".to_string(),
-                s32_shift: 0,
-            });
-
-            let (stop_tx, mut stop_rx) = watch::channel(false);
-            let handle = tokio::spawn(async move {
-                let mut decoder = PnsAecDecoder::new();
-                let mut buf = vec![0u8; 8192];
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
-                                break;
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            // Keep the thread-local DSP graph off the async control path.
+            let handle = tokio::task::spawn_blocking(move || {
+                let mut ready = Some(ready_tx);
+                let mut run = || -> Result<()> {
+                    let mut decoder = PnsAecDecoder::new()?;
+                    let mut buf = [0u8; 513];
+                    while !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
+                        let n = match socket.recv(&mut buf) {
+                            Ok(n) => n,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue
                             }
+                            Err(e) => return Err(e.into()),
+                        };
+                        let Some(pcm) = decoder.decode(&buf[..n])? else {
+                            continue;
+                        };
+                        if let Some(tx) = ready.take() {
+                            let _ = sink.event_tx.send(AgentMessage::AudioUplinkStart {
+                                stream_id,
+                                sample_rate: 16_000,
+                                channels: 1,
+                                format: "S16_LE".to_string(),
+                                s32_shift: 0,
+                            });
+                            let _ = tx.send(());
                         }
-                        res = socket.recv(&mut buf) => {
-                            match res {
-                                Ok(n) if n > 0 => {
-                                    let pcm = decoder.decode(&buf[..n]);
-                                    let frame = PcmFrame::new(stream_id, pcm).encode();
-                                    let _ = sink.audio_uplink_tx.send(frame);
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    warn!(error = %err, "aec_pcm.sock recv error");
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                }
-                            }
-                        }
+                        let _ = sink
+                            .audio_uplink_tx
+                            .send(PcmFrame::new(stream_id, pcm).encode());
                     }
+                    Ok(())
+                };
+                if let Err(err) = run() {
+                    warn!(%err, "PNS echo cancellation stopped");
                 }
-                let _ = std::fs::remove_file(PNS_AEC_SOCK_PATH);
-                let _ = sink
-                    .event_tx
-                    .send(AgentMessage::AudioUplinkStop { stream_id });
+                if ready.is_none() {
+                    let _ = sink
+                        .event_tx
+                        .send(AgentMessage::AudioUplinkStop { stream_id });
+                }
             });
 
             *self.task.lock().await = Some(RunningTask { stop_tx, handle });
-            let detail = format!("mipns-xiaomi pid={pid} -> 16000Hz mono S16_LE (AEC+BF+AGC)");
+            let start = async {
+                let pid = ensure_pns_preloaded(so_bytes).await?;
+                tokio::time::timeout(Duration::from_secs(2), ready_rx)
+                    .await
+                    .context("no LX06 recorder frames")??;
+                Ok::<_, anyhow::Error>(pid)
+            }
+            .await;
+            let pid = match start {
+                Ok(pid) => pid,
+                Err(err) => {
+                    self.stop()
+                        .await
+                        .context(format!("PNS setup failed: {err}"))?;
+                    return Err(err);
+                }
+            };
+            let detail = format!("mipns-xiaomi pid={pid} -> 16000Hz mono S16_LE (AEC3)");
             info!(%detail, "xiaomi_aec_uplink started");
             Ok(detail)
         }
@@ -452,6 +458,9 @@ impl VoiceInput for XiaomiAecUplinkInput {
                     false
                 }
             };
+            if let Err(err) = restore_pns_loopback_reference().await {
+                errors.push(err.to_string());
+            }
             if has_hook || has_init || mounted {
                 info!("unmounting xa-pns-hook.so and restoring stock pns");
                 if let Err(err) = crate::hook_bridge::restore_stock_service(
@@ -468,7 +477,10 @@ impl VoiceInput for XiaomiAecUplinkInput {
         if errors.is_empty() {
             Ok(())
         } else {
-            bail!("无法恢复原厂 pns，麦克风采集可能仍被占用: {}", errors.join("; "))
+            bail!(
+                "无法恢复原厂 pns，麦克风采集可能仍被占用: {}",
+                errors.join("; ")
+            )
         }
     }
 }
@@ -496,11 +508,10 @@ async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
         std::fs::rename(&tmp_so, PNS_HOOK_SO_PATH)?;
     }
 
-    if existing_matches {
-        if let Some(pid) = find_mipns_pid_with_hook() {
-            return Ok(pid);
-        }
-    }
+    // The patched init script enables loopback before opening capture.
+    // Save the original setting across agent restarts until stop restores it.
+    let previous = read_pns_loopback_reference().await?;
+    std::fs::write(PNS_LOOPBACK_BEFORE_PATH, previous)?;
 
     crate::hook_bridge::unmount_if_mounted(PNS_STOCK_INIT_PATH).await?;
 
@@ -528,25 +539,65 @@ async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
         .status()
         .await;
     if !matches!(restart_status, Ok(s) if s.success()) {
-        crate::hook_bridge::restore_stock_service(
-            PNS_STOCK_INIT_PATH,
-            PNS_HOOK_INIT_PATH,
-            "pns",
-        )
-        .await?;
-        bail!("/etc/init.d/pns restart failed; rolled back bind mount");
+        bail!("/etc/init.d/pns restart failed");
     }
 
     for _ in 0..25 {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if let Some(pid) = find_mipns_pid_with_hook() {
+            if read_pns_loopback_reference().await? != "Enable" {
+                bail!("PNS started without a playback reference");
+            }
             return Ok(pid);
         }
     }
 
-    crate::hook_bridge::restore_stock_service(PNS_STOCK_INIT_PATH, PNS_HOOK_INIT_PATH, "pns")
-        .await?;
-    bail!("mipns-xiaomi did not load xa-pns-hook.so within 5s; rolled back to stock");
+    bail!("mipns-xiaomi did not load xa-pns-hook.so within 5s");
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_loopback_enable(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("Item0:")?.trim();
+        let value = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+        matches!(value, "Enable" | "Disable").then(|| value.to_string())
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn read_pns_loopback_reference() -> Result<String> {
+    let out = tokio::process::Command::new("amixer")
+        .args(["-c", "0", "sget", "Loopback Enable"])
+        .output()
+        .await
+        .context("failed to execute amixer for Loopback Enable")?;
+    if !out.status.success() {
+        bail!("amixer could not read Loopback Enable");
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_loopback_enable(&stdout).context("Loopback Enable control not available")
+}
+
+#[cfg(target_os = "linux")]
+async fn restore_pns_loopback_reference() -> Result<()> {
+    let save_path = Path::new(PNS_LOOPBACK_BEFORE_PATH);
+    if !save_path.exists() {
+        return Ok(());
+    }
+    let previous = std::fs::read_to_string(save_path)?.trim().to_string();
+    if previous != "Enable" && previous != "Disable" {
+        bail!("invalid saved Loopback Enable value: {previous}");
+    }
+    let status = tokio::process::Command::new("amixer")
+        .args(["-c", "0", "sset", "Loopback Enable", &previous])
+        .status()
+        .await
+        .context("failed to execute amixer to restore Loopback Enable")?;
+    if !status.success() || read_pns_loopback_reference().await? != previous {
+        bail!("failed to restore Loopback Enable={previous}");
+    }
+    std::fs::remove_file(save_path)?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -582,6 +633,11 @@ fn inject_pns_ld_preload(stock_init: &str, so_path: &str) -> Option<String> {
         if trimmed.starts_with("_start_mipns_xiaomi()") {
             in_xiaomi_fn = true;
         } else if in_xiaomi_fn && !injected && trimmed == "procd_open_instance" {
+            // Keep the hardware reference lane enabled whenever procd starts
+            // mipns-xiaomi (restarting PNS may reset codec routing on LX06).
+            out.push_str(
+                "    amixer -c 0 sset 'Loopback Enable' Enable >/dev/null 2>&1 || return 1\n",
+            );
             out.push_str(&format!("    procd_set_param env LD_PRELOAD={so_path}\n"));
             injected = true;
         } else if in_xiaomi_fn && trimmed == "}" {
@@ -598,6 +654,7 @@ fn inject_pns_ld_preload(stock_init: &str, so_path: &str) -> Option<String> {
 /// Read-only check whether the embedded mipns-xiaomi AEC hook can be installed
 /// on this firmware. Actual load/handshake is verified when an audio session
 /// starts; if that fails the server automatically falls back to half-duplex.
+#[cfg(target_os = "linux")]
 fn xiaomi_aec_full_duplex_supported() -> bool {
     #[cfg(all(target_os = "linux", has_embedded_pns_hook))]
     {
@@ -732,6 +789,7 @@ impl MediaControl for XiaomiMediaControl {
 
 pub struct XiaomiPlatform {
     default_input: &'static str,
+    aec_available: AtomicBool,
     hook_input: Arc<XiaomiAivsHookInput>,
     log_poll_input: Arc<XiaomiLogPollInput>,
     aec_uplink_input: Arc<XiaomiAecUplinkInput>,
@@ -753,6 +811,7 @@ impl XiaomiPlatform {
         };
         Self {
             default_input,
+            aec_available: AtomicBool::new(false),
             hook_input: Arc::new(XiaomiAivsHookInput::new(config.watcher.enable_aivs_hook)),
             log_poll_input: Arc::new(XiaomiLogPollInput::new(config, executor.clone())),
             aec_uplink_input: Arc::new(XiaomiAecUplinkInput::new()),
@@ -781,6 +840,14 @@ impl SpeakerPlatform for XiaomiPlatform {
     async fn device_info(&self, id_override: Option<&str>) -> DeviceInfo {
         let mut info = self.executor.read_device_info(id_override).await;
         info.vendor = self.vendor().to_string();
+        // Only LX06 has a verified seven-plane recorder layout.
+        #[cfg(target_os = "linux")]
+        self.aec_available.store(
+            info.model.eq_ignore_ascii_case("LX06")
+                && xiaomi_aec_full_duplex_supported()
+                && read_pns_loopback_reference().await.is_ok(),
+            Ordering::Relaxed,
+        );
         info.speaker_caps = SpeakerCapabilities {
             reopen_mic: true,
             capture_all: true,
@@ -835,10 +902,10 @@ impl SpeakerPlatform for XiaomiPlatform {
     }
 
     fn audio_session_capability(&self) -> xa_agent_protocol::AudioSessionCapability {
-        if xiaomi_aec_full_duplex_supported() {
+        if self.aec_available.load(Ordering::Relaxed) {
             xa_agent_protocol::AudioSessionCapability {
                 duplex: xa_agent_protocol::AudioDuplex::Full,
-                // AEC runs inside the speaker's native PNS pipeline; no separate
+                // AEC runs locally in xa-agent; no separate
                 // playback reference stream is exposed to the server.
                 echo_reference: false,
             }
@@ -975,10 +1042,29 @@ async fn run_ubus_quiet(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod pns_pcm_tests {
     use super::*;
+
+    #[test]
+    fn pns_init_patch_enables_loopback_before_preload() {
+        let stock = "_start_mipns_xiaomi() {\n\tprocd_open_instance\n\tprocd_set_param command /usr/bin/mipns-xiaomi\n}\n";
+        let patched = inject_pns_ld_preload(stock, "/tmp/xa-agent/xa-pns-hook.so").unwrap();
+        let amixer = patched.find("Loopback Enable' Enable").unwrap();
+        let preload = patched
+            .find("LD_PRELOAD=/tmp/xa-agent/xa-pns-hook.so")
+            .unwrap();
+        assert!(amixer < preload);
+    }
+
+    #[test]
+    fn parses_loopback_enable_control_value() {
+        let enabled = "Simple mixer control 'Loopback Enable',0\n  Capabilities: enum\n  Items: 'Disable' 'Enable'\n  Item0: 'Enable'\n";
+        let disabled = "Simple mixer control 'Loopback Enable',0\n  Capabilities: enum\n  Items: 'Disable' 'Enable'\n  Item0: 'Disable'\n";
+        assert_eq!(parse_loopback_enable(enabled).as_deref(), Some("Enable"));
+        assert_eq!(parse_loopback_enable(disabled).as_deref(), Some("Disable"));
+        assert_eq!(parse_loopback_enable("no control"), None);
+    }
 
     fn sample_frame(first: &[i16], second: &[i16]) -> Vec<u8> {
         first
@@ -989,72 +1075,46 @@ mod pns_pcm_tests {
     }
 
     #[test]
-    fn extracts_first_channel_from_planar_duplicate_frames() {
-        let first: Vec<i16> = (0..160).map(|i| ((i * 37) % 4000 - 2000) as i16).collect();
-        let second: Vec<i16> = first
-            .iter()
-            .map(|sample| (*sample as f32 * 2.2).round() as i16)
+    fn preserves_sample_count_across_packet_boundaries() {
+        let mut decoder = PnsAecDecoder::new().unwrap();
+        assert!(decoder.decode(&[0; 511]).is_err());
+        let frames: Vec<_> = (0..5)
+            .filter_map(|_| decoder.decode(&[0; 512]).unwrap())
             .collect();
-        let raw = sample_frame(&first, &second);
-        let mut decoder = PnsAecDecoder::new();
-        let decoded = decoder.decode(&raw);
-        assert_eq!(decoded.len(), 320);
-        assert_eq!(decoder.layout, PnsAecLayout::PlanarStereo);
-        assert_eq!(&decoded[..], &raw[..320]);
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| f.len() == 640));
     }
 
     #[test]
-    fn low_correlation_onset_frames_do_not_latch_mono_mode() {
-        let first: Vec<i16> = (0..160)
-            .map(|i| ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 12_000.0) as i16)
-            .collect();
-        let mut seed = 0x9e37_79b9u32;
-        let second: Vec<i16> = first
-            .iter()
-            .map(|sample| {
+    fn suppresses_delayed_echo_and_preserves_double_talk() {
+        let mut decoder = PnsAecDecoder::new().unwrap();
+        let mut seed = 123u32;
+        let mut delay = [0i16; 41];
+        let mut energy = [0f64; 4];
+        for n in 0..500 {
+            let reference = std::array::from_fn::<_, 128, _>(|_| {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                let noise = ((seed >> 16) % 6_000) as i32 - 3_000;
-                (*sample as i32 / 2 + noise).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-            })
-            .collect();
-        let raw = sample_frame(&first, &second);
-        let mut decoder = PnsAecDecoder::new();
-        for _ in 0..16 {
-            let decoded = decoder.decode(&raw);
-            assert_eq!(decoded.len(), 320);
+                (seed as i32 >> 19) as i16
+            });
+            let mut mic = [0i16; 128];
+            mic[..41].copy_from_slice(&delay);
+            mic[41..].copy_from_slice(&reference[..87]);
+            delay.copy_from_slice(&reference[87..]);
+            for sample in &mut mic {
+                *sample /= 4;
+            }
+            if n >= 375 {
+                for (i, v) in mic.iter_mut().enumerate() {
+                    *v += (500. * (0.17 * (128 * n + i) as f32).sin()) as i16;
+                }
+            }
+            if let Some(frame) = decoder.decode(&sample_frame(&mic, &reference)).unwrap() {
+                for b in frame.chunks_exact(2) {
+                    energy[n / 125] += (i16::from_le_bytes([b[0], b[1]]) as f64).powi(2);
+                }
+            }
         }
-        assert_eq!(decoder.layout, PnsAecLayout::PlanarStereo);
-    }
-
-    #[test]
-    fn keeps_silent_planar_frames_at_ten_milliseconds() {
-        let raw = vec![0u8; 640];
-        let mut decoder = PnsAecDecoder::new();
-        assert_eq!(decoder.decode(&raw).len(), 320);
-        assert_eq!(decoder.layout, PnsAecLayout::PlanarStereo);
-    }
-
-    #[test]
-    fn passes_through_mono_frames_from_other_firmware() {
-        let mut seed = 0x1234_5678u32;
-        let first: Vec<i16> = (0..160)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                ((seed >> 16) % 6000) as i16 - 3000
-            })
-            .collect();
-        let second: Vec<i16> = (0..160)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                ((seed >> 16) % 5000) as i16 - 2500
-            })
-            .collect();
-        let raw = sample_frame(&first, &second);
-        let mut decoder = PnsAecDecoder::new();
-        for _ in 0..MONO_SWITCH_FRAMES {
-            decoder.decode(&raw);
-        }
-        assert_eq!(decoder.layout, PnsAecLayout::Mono);
-        assert_eq!(decoder.decode(&raw), raw);
+        let rms = energy.map(|e| (e / 16000.).sqrt());
+        assert!(rms[2] < 100. && rms[3] > 1600., "{rms:?}");
     }
 }
