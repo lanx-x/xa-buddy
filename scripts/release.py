@@ -216,6 +216,31 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
                     path.chmod(0o755)
                     downloaded[agent_arch] = path
 
+                # The runner has no microphone or ALSA capture device. Provide
+                # a synthetic `arecord` that streams 20ms of 16kHz mono S16_LE
+                # silence (640 bytes) so agent activation succeeds during the
+                # server image smoke test.
+                smoke_bin = temp / "smoke-bin"
+                smoke_bin.mkdir()
+                fake_arecord = smoke_bin / "arecord"
+                fake_arecord.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import sys, time\n"
+                    "chunk = bytes(640)\n"
+                    "out = sys.stdout.buffer\n"
+                    "try:\n"
+                    "    while True:\n"
+                    "        out.write(chunk)\n"
+                    "        out.flush()\n"
+                    "        time.sleep(0.02)\n"
+                    "except (BrokenPipeError, KeyboardInterrupt):\n"
+                    "    pass\n",
+                    encoding="utf-8",
+                )
+                fake_arecord.chmod(0o755)
+                smoke_env = os.environ.copy()
+                smoke_env["PATH"] = f"{smoke_bin}:{smoke_env.get('PATH', '')}"
+
                 if arch == "amd64":
                     native_arches = ["x86_64"]
                     if runtime == "basic":
@@ -245,6 +270,7 @@ def verify_server_image(image, runtime, arch, candidate_tag, agent_assets):
                             [str(downloaded[native_arch]), "--config", str(config)],
                             stdout=log_file,
                             stderr=subprocess.STDOUT,
+                            env=smoke_env,
                         )
                     try:
                         connected = False
