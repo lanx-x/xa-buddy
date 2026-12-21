@@ -1,1 +1,1 @@
-{"version": "0.1.19", "release_url": "https://github.com/lanx-x/xa-buddy/releases/tag/v0.1.19", "published_at": "2026-12-20T01:23:45Z", "summary": []}
+{"version": "0.2.0", "release_url": "https://github.com/lanx-x/xa-buddy/releases/tag/v0.2.0", "published_at": "2026-12-21T12:59:34Z", "summary": ["feat: realtime full-duplex audio sessions", "fix(release): stub arecord for image smoke tests", "@lanx-x made their first contribution in https://github.com/lanx-x/xa-buddy/pull/1"]}
