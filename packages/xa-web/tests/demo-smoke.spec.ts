@@ -9,6 +9,32 @@ function collectRuntimeErrors(page: Page): string[] {
   return errors
 }
 
+for (const theme of ['light', 'dark']) {
+  test(`microphone states in ${theme} mode`, async ({ page }) => {
+    await page.addInitScript(t => localStorage.setItem('xa-theme', t), theme)
+    await page.goto('./')
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    const status = page.getByText('麦克风状态', { exact: true }).first().locator('..')
+    await expect(status).toContainText('待机')
+    await page.evaluate(() => {
+      const fetch = window.fetch.bind(window)
+      window.fetch = async (input, init) => {
+        const response = await fetch(input, init)
+        if (input !== '/api/v1/devices') return response
+        const devices = await response.json()
+        const state = document.body.dataset.mic
+        devices[0].mic_recording = state === 'recording' || state === 'muted'
+        devices[0].mic_muted = state === 'muted'
+        return Response.json(devices)
+      }
+    })
+    for (const [state, label] of [['recording', '录音中'], ['muted', '禁用'], ['idle', '待机']]) {
+      await page.evaluate(s => { document.body.dataset.mic = s }, state)
+      await expect(status).toContainText(label)
+    }
+  })
+}
+
 test('demo console loads every main tab without runtime errors', async ({ page }) => {
   const errors = collectRuntimeErrors(page)
 

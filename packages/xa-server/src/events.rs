@@ -79,12 +79,6 @@ pub enum SseEvent {
         name: String,
         detail: String,
     },
-    InputProviderStatus {
-        device_id: String,
-        requested: String,
-        active: String,
-        detail: String,
-    },
 }
 
 impl SseEvent {
@@ -101,7 +95,6 @@ impl SseEvent {
             SseEvent::UpdateFailed { .. } => "update_failed",
             SseEvent::SkillStatus { .. } => "skill_status",
             SseEvent::PreemptEvent { .. } => "preempt_event",
-            SseEvent::InputProviderStatus { .. } => "input_provider_status",
         }
     }
 }

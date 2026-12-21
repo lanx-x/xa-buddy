@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 use xa_agent_protocol::{
     InterruptMode, PlaybackAction, PlaybackEvent, PlaybackStatus, RoutingMeta,
 };
-use xa_backend::{PlayUrlCmd, SpeakerBackend};
+use xa_backend::{PlayUrlCmd, RealtimeAudioEndpoint, SpeakerBackend};
 use xa_skill_protocol::{
     priority, ActiveMediaSummary, FocusLossReason, MediaEventKind, MediaEventRequest,
 };
@@ -116,6 +116,9 @@ enum ForegroundState {
     },
     PcmStream {
         stream_id: u32,
+    },
+    Realtime {
+        session_id: String,
     },
 }
 
@@ -289,6 +292,21 @@ pub struct PlaybackCoordinator {
     resume_after_interrupt: AtomicBool,
 }
 
+#[derive(Clone)]
+enum PlaybackBackend {
+    Device(Arc<dyn SpeakerBackend>),
+    Realtime(Arc<dyn RealtimeAudioEndpoint>),
+}
+
+impl PlaybackBackend {
+    async fn playback_ctrl(&self, action: PlaybackAction) -> xa_backend::BackendResult<()> {
+        match self {
+            Self::Device(backend) => backend.playback_ctrl(action).await,
+            Self::Realtime(endpoint) => endpoint.playback_ctrl(action).await,
+        }
+    }
+}
+
 impl PlaybackCoordinator {
     pub fn new(sink: Arc<dyn MediaEventSink>) -> Arc<Self> {
         Self::with_grace(sink, DEFAULT_CONTINUOUS_GRACE)
@@ -354,6 +372,7 @@ impl PlaybackCoordinator {
                     ..
                 } | ForegroundState::Announcement { .. }
                     | ForegroundState::PcmStream { .. }
+                    | ForegroundState::Realtime { .. }
             )
         })
     }
@@ -761,6 +780,93 @@ impl PlaybackCoordinator {
         }
     }
 
+    /// Enters a realtime audio session foreground ownership and suspends background media.
+    pub async fn begin_realtime_session(
+        &self,
+        device_id: &str,
+        session_id: String,
+        backend: Option<Arc<dyn RealtimeAudioEndpoint>>,
+    ) {
+        let should_pause_backend = {
+            let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let dev = map.get_or_insert_with(DevicePlaybackState::new);
+            dev.abort_grace();
+            dev.abort_cloud_resume();
+            dev.next_gen();
+            let mut pause_drv = false;
+            if dev.media_state == MediaState::Playing {
+                dev.freeze_progress();
+                dev.media_state = MediaState::Suspended(SuspendReason::Dialog);
+                pause_drv = true;
+            }
+            dev.clip_lease = None;
+            dev.foreground = ForegroundState::Realtime { session_id };
+            pause_drv
+        };
+        if should_pause_backend {
+            if let Some(drv) = backend {
+                if let Err(err) = drv.playback_ctrl(PlaybackAction::Pause).await {
+                    debug!(%device_id, error = %err, "pause before realtime session failed");
+                }
+            }
+        }
+    }
+
+    /// Releases realtime session ownership and resumes suspended background media
+    /// after the continuous grace window.
+    pub fn end_realtime_session(
+        self: &Arc<Self>,
+        device_id: &str,
+        session_id: &str,
+        backend: Option<Arc<dyn RealtimeAudioEndpoint>>,
+    ) {
+        let schedule_grace_gen = {
+            let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dev) = map.as_mut() else {
+                return;
+            };
+            if !matches!(
+                &dev.foreground,
+                ForegroundState::Realtime { session_id: current } if current == session_id
+            ) {
+                return;
+            }
+            dev.foreground = ForegroundState::None;
+            dev.dialog_idle_notify.notify_waiters();
+            if dev.pending_announcements > 0
+                || !matches!(dev.media_state, MediaState::Suspended(_))
+            {
+                None
+            } else {
+                dev.abort_grace();
+                Some(dev.next_gen())
+            }
+        };
+
+        let Some(gen) = schedule_grace_gen else {
+            return;
+        };
+        let coord = self.clone();
+        let dev_id = device_id.to_string();
+        let grace = self.continuous_grace;
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            coord
+                .on_grace_expired(&dev_id, gen, backend.map(PlaybackBackend::Realtime))
+                .await;
+        });
+        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dev) = map.as_mut() {
+            if dev.timer_gen == gen {
+                dev.grace_task = Some(handle);
+            } else {
+                handle.abort();
+            }
+        } else {
+            handle.abort();
+        }
+    }
+
     /// Register before sending PlayUrl so even EOF arriving before the ACK is retained.
     pub fn watch_dialog_audio(
         &self,
@@ -932,7 +1038,9 @@ impl PlaybackCoordinator {
                     }
                 }
                 tokio::time::sleep_until(grace_deadline).await;
-                coord.on_grace_expired(&dev_id, gen, backend).await;
+                coord
+                        .on_grace_expired(&dev_id, gen, backend.map(PlaybackBackend::Device))
+                        .await;
             });
 
             let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,7 +1087,7 @@ impl PlaybackCoordinator {
         &self,
         device_id: &str,
         expected_gen: u64,
-        backend: Option<Arc<dyn SpeakerBackend>>,
+        backend: Option<PlaybackBackend>,
     ) {
         let should_resume = {
             let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1142,7 +1250,7 @@ impl PlaybackCoordinator {
                     ForegroundState::Dialog {
                         stage: DialogStage::Active | DialogStage::TtsTail,
                         ..
-                    }
+                    } | ForegroundState::Realtime { .. }
                 ) {
                     dev.pending_announcements += 1;
                     Some(dev.dialog_idle_notify.clone().notified_owned())
@@ -1241,7 +1349,9 @@ impl PlaybackCoordinator {
                         .unwrap_or(false)
                 };
                 if still_valid {
-                    coord.dispatch_resume(&dev_id, backend).await;
+                    coord
+                        .dispatch_resume(&dev_id, backend.map(PlaybackBackend::Device))
+                        .await;
                 }
             });
 
@@ -1256,7 +1366,7 @@ impl PlaybackCoordinator {
                 handle.abort();
             }
         } else {
-            self.dispatch_resume(device_id, backend).await;
+            self.dispatch_resume(device_id, backend.map(PlaybackBackend::Device)).await;
         }
     }
 
@@ -1311,7 +1421,7 @@ impl PlaybackCoordinator {
         };
 
         if should_resume {
-            self.dispatch_resume(device_id, backend).await;
+            self.dispatch_resume(device_id, backend.map(PlaybackBackend::Device)).await;
         }
     }
 
@@ -1477,7 +1587,7 @@ impl PlaybackCoordinator {
         match action {
             Action::None => {}
             Action::ResumeBackground => {
-                self.dispatch_resume(device_id, backend).await;
+                self.dispatch_resume(device_id, backend.map(PlaybackBackend::Device)).await;
             }
             Action::EmitTrackFinished(skill_id, req) => {
                 info!(event_name="media.finished",%device_id, %skill_id, media_session_id = %req.session_id, "媒体自然播放结束，通知技能");
@@ -1488,7 +1598,9 @@ impl PlaybackCoordinator {
                 let dev_id = device_id.to_string();
                 let handle = tokio::spawn(async move {
                     tokio::time::sleep(PREMATURE_EOF_FALLBACK).await;
-                    coord.on_grace_expired(&dev_id, gen, backend).await;
+                    coord
+                        .on_grace_expired(&dev_id, gen, backend.map(PlaybackBackend::Device))
+                        .await;
                 });
                 let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(dev) = map.as_mut() {
@@ -1672,7 +1784,7 @@ impl PlaybackCoordinator {
         }
     }
 
-    async fn dispatch_resume(&self, device_id: &str, backend: Option<Arc<dyn SpeakerBackend>>) {
+    async fn dispatch_resume(&self, device_id: &str, backend: Option<PlaybackBackend>) {
         if !self.resume_after_interrupt() {
             debug!(%device_id, "skipping media resume because resume_after_interrupt is disabled");
             return;
@@ -1761,7 +1873,10 @@ pub struct CoreMediaPlayOutcome {
 mod tests {
     use super::*;
     use xa_agent_protocol::DeviceInfo;
-    use xa_backend::{BackendResult, PcmStreamHandle, PcmStreamParams, SpeakCmd};
+    use xa_backend::{
+        BackendResult, ConnectionId, PcmStreamHandle, PcmStreamParams, RealtimeAudioEndpoint,
+        SpeakCmd,
+    };
     use xa_skill_protocol::BackendKind;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1857,6 +1972,55 @@ mod tests {
             Err(xa_backend::BackendError::Unsupported("mock".into()))
         }
         fn shutdown(&self) {}
+    }
+
+    #[async_trait]
+    impl RealtimeAudioEndpoint for MockBackend {
+        fn connection_id(&self) -> ConnectionId {
+            ConnectionId::NONE
+        }
+        fn device_id(&self) -> &str {
+            &self.device_id
+        }
+        fn capabilities(&self) -> xa_agent_protocol::AudioSessionCapability {
+            Default::default()
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn closed(&self) -> tokio::sync::watch::Receiver<bool> {
+            tokio::sync::watch::channel(false).1
+        }
+        async fn audio_capture_start(
+            &self,
+            session_id: &str,
+            duplex: Option<xa_agent_protocol::AudioDuplex>,
+        ) -> BackendResult<xa_agent_protocol::AudioCaptureStarted> {
+            Ok(xa_agent_protocol::AudioCaptureStarted {
+                session_id: session_id.to_string(),
+                stream_id: 1,
+                effective_duplex: duplex.unwrap_or(xa_agent_protocol::AudioDuplex::Half),
+                echo_reference: false,
+            })
+        }
+        async fn audio_capture_stop(&self, _session_id: &str) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn open_pcm_stream(
+            &self,
+            params: PcmStreamParams,
+        ) -> BackendResult<PcmStreamHandle> {
+            <Self as SpeakerBackend>::open_pcm_stream(self, params).await
+        }
+        async fn set_indicator(
+            &self,
+            _state: xa_agent_protocol::IndicatorState,
+        ) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
+            <Self as SpeakerBackend>::playback_ctrl(self, action).await
+        }
     }
 
     #[derive(Default)]
@@ -2903,5 +3067,37 @@ mod tests {
         assert!((&mut cancel_after_stop).await.is_err());
         // The earlier receiver was cancelled when the registration was cleared.
         assert!((&mut cancel).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realtime_session_owns_foreground_and_resumes_media_after_grace() {
+        let sink = Arc::new(MockMediaSink::default());
+        let coord = PlaybackCoordinator::new(sink.clone());
+        let drv = MockBackend::new("dev-1", BackendKind::Agent);
+        coord
+            .play_media(
+                "music",
+                drv.clone(),
+                media_req("dev-1", "http://a/1.mp3", Some(200), None),
+            )
+            .await
+            .unwrap();
+        coord
+            .begin_realtime_session("dev-1", "rt-1".into(), Some(drv.clone()))
+            .await;
+        assert!(coord.foreground_active("dev-1"));
+        assert!(coord.busy("dev-1"));
+        assert!(drv.calls().contains(&BackendCall::Pause));
+
+        coord.end_realtime_session("dev-1", "rt-1", Some(drv.clone()));
+        assert!(!coord.foreground_active("dev-1"));
+        advance_and_settle(DEFAULT_CONTINUOUS_GRACE + Duration::from_millis(100)).await;
+        let events = sink.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "music");
+        assert!(matches!(
+            events[0].1.kind,
+            MediaEventKind::ResumeRequested { .. }
+        ));
     }
 }

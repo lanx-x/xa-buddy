@@ -221,6 +221,7 @@ html[data-theme="dark"] .text-sky-700 {
   color: #8dbfff !important;
 }
 
+html[data-theme="dark"] .text-emerald-600,
 html[data-theme="dark"] .text-emerald-700 {
   color: #6ee7b7 !important;
 }

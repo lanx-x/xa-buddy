@@ -1,20 +1,30 @@
-export type InputKind = 'audio_stream' | 'transcript'
 export type OutputCapability = 'pcm_stream' | 'media_url' | 'native_tts'
+export type VoiceInputMode = 'local' | 'audio_stream'
 
-export interface InputProviderDesc {
+export interface NativeTtsVoice {
   id: string
   label: string
-  description: string
-  kind: InputKind
-  diagram_svg?: string
+}
+
+export interface NativeTtsCapability {
+  per_request_voice: boolean
+  voices: NativeTtsVoice[]
+}
+
+export type AudioDuplex = 'half' | 'full'
+
+export interface AudioSessionCapability {
+  duplex: AudioDuplex
+  echo_reference: boolean
 }
 
 export interface SpeakerCapabilities {
-  inputs: InputProviderDesc[]
   outputs: OutputCapability[]
   reopen_mic: boolean
   capture_all: boolean
   send_udp: boolean
+  native_tts?: NativeTtsCapability | null
+  audio_session?: AudioSessionCapability | null
 }
 
 export interface ActiveMediaSummary {
@@ -41,13 +51,13 @@ export interface DeviceSummary {
   agent_version?: string | null
   firmware_version?: string | null
   mic_muted?: boolean | null
+  mic_recording?: boolean
   sn?: string | null
   mac?: string | null
   vendor?: string
   speaker_caps?: SpeakerCapabilities
-  input_provider_id?: string | null
-  input_provider_active?: string | null
-  input_provider_detail?: string | null
+  voice_input_mode?: VoiceInputMode | null
+  tts_voice?: string | null
   has_agent?: boolean
   has_cloud?: boolean
   hidden?: boolean

@@ -1,23 +1,21 @@
 import { devicePlayback } from './devicePlayback'
 import { voiceEngineApplicability } from './voiceEngineApplicability'
-import { useUpdates, UpdateSettings, UpdateDialog } from './Updates'
+import { useUpdates, UpdateSettings, UpdateDialog, formatAgentVersion, sameAgentBase } from './Updates'
 import Notice from './Notice'
 import { RuntimeLogs } from './RuntimeLogs'
 import { createPortal } from 'react-dom'
 import Modal from './Modal'
-import SkillPermissions, { PermissionButton, PermissionStatus, missingPermissions } from './SkillPermissions'
+import SkillPermissions, { PermissionButton, PermissionStatus, PermissionWarning, missingPermissions } from './SkillPermissions'
 import NavIcon from './PanelIcon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SkillFrame from './SkillFrame'
 import SchemaForm, { type JsonSchemaProperty } from './SchemaForm'
-import { SchemeDiagram } from './SchemeDiagram'
 import SpeakerArt, { getSpeakerProductName } from './SpeakerArt'
 import type {
   ActivityEntry,
   DeviceSummary,
   DndPolicy,
   HttpApiConfig,
-  InputProviderDesc,
   QrStartResponse,
   QueueSnapshot,
   RemoteCatalogSkill,
@@ -73,6 +71,7 @@ const activityLabels: Record<string, string> = {
 }
 const capNames: Record<string, string> = {
   native_tts: '文字播报', media_url: '网络音频', pcm_stream: '实时音频', send_udp: '局域网发包', reopen_mic: '免唤醒连续对话',
+  duplex_half: '双向音频（半双工）', duplex_full: '双向音频（全双工）',
 }
 
 const THEMES: { id: ThemeMode; label: string; icon: string }[] = [
@@ -116,11 +115,6 @@ const EVENT_STYLES: Record<string, { border: string; badge: string; label: strin
     border: 'border-l-rose-500',
     badge: 'bg-rose-100 text-rose-700',
     label: '语音拦截',
-  },
-  input_provider_status: {
-    border: 'border-l-accent-500',
-    badge: 'bg-accent-100 text-accent-700',
-    label: '语音输入方式',
   },
 
 }
@@ -333,7 +327,6 @@ export default function App() {
   // Add speaker modal (cloud multi-account + local auto-scan & deploy)
   const [showAddModal, setShowAddModal] = useState(false)
   const [addModalTab, setAddModalTab] = useState<'cloud' | 'local'>('cloud')
-  const [switchingVoiceDeviceId, setSwitchingVoiceDeviceId] = useState<string | null>(null)
   const [switchingModeDeviceId, setSwitchingModeDeviceId] = useState<string | null>(null)
   const [showHiddenDevices, setShowHiddenDevices] = useState(false)
   const [xiaomiCloud, setXiaomiCloud] = useState<XiaomiCloudStatus | null>(null)
@@ -345,6 +338,7 @@ export default function App() {
   const [ttsInputs, setTtsInputs] = useState<Record<string, string>>({})
   const [volumeDrafts, setVolumeDrafts] = useState<Record<string, number>>({})
   const [volumeBusyId, setVolumeBusyId] = useState<string | null>(null)
+  const [ttsVoiceBusyId, setTtsVoiceBusyId] = useState<string | null>(null)
   const [playbackBusy, setPlaybackBusy] = useState<Record<string, boolean>>({})
   const devicesRequestRef = useRef(0)
 
@@ -659,16 +653,6 @@ export default function App() {
       push('preempt_event', `[${data.device_id}] ${label}${detail}`, data)
     })
 
-    es.addEventListener('input_provider_status', (e) => {
-      const data = JSON.parse((e as MessageEvent).data)
-      push(
-        'input_provider_status',
-        `[${data.device_id}] 语音输入方式生效：${data.active}${data.detail ? `（${data.detail}）` : ''}`,
-        data,
-      )
-      loadDevices()
-    })
-
     return () => es.close()
   }, [loadDevices, loadSkills, reloadUpdates, loadRemoteCatalog, showToast])
 
@@ -772,28 +756,30 @@ export default function App() {
     }
   }
 
-  const switchDeviceInputProvider = async (dev: DeviceSummary, opt: InputProviderDesc) => {
-    setSwitchingVoiceDeviceId(dev.device_id)
+  const commitDeviceTtsVoice = async (id: string, voice: string) => {
+    setTtsVoiceBusyId(id)
     try {
-      const res = await fetch(
-        `/api/v1/devices/${encodeURIComponent(dev.device_id)}/input-provider`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ provider_id: opt.id, params: {} }),
-        },
-      )
+      const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/tts-voice`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ voice: voice.trim() || null }),
+      })
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: res.statusText }))
-        showToast('error', `切换语音输入方式失败：${err.error ?? res.statusText}`)
+        showToast('error', `设置播报音色失败：${err.error ?? res.statusText}`)
         return
       }
-      showToast('success', `${dev.name} 已切换为「${opt.label}」`)
-      await loadDevices()
+      const updated = await res.json().catch(() => null)
+      if (updated && updated.device_id) {
+        setDevices((prev) => prev.map((d) => (d.device_id === id ? updated : d)))
+      } else {
+        await loadDevices()
+      }
+      showToast('success', voice.trim() ? '已设置播报音色' : '已切换为自动（使用音箱当前音色）')
     } catch {
-      showToast('error', '切换语音输入方式请求失败')
+      showToast('error', '设置播报音色请求失败')
     } finally {
-      setSwitchingVoiceDeviceId(null)
+      setTtsVoiceBusyId(null)
     }
   }
 
@@ -1739,7 +1725,12 @@ export default function App() {
                               const media = playback.visibleMedia
                               const playLabel = dev.online ? activityLabels[dev.activity ?? ''] ?? playback.label : playback.label
                               const caps = dev.speaker_caps
-                              const features = [...(caps?.outputs ?? []), ...(caps?.reopen_mic ? ['reopen_mic'] : []), ...(caps?.send_udp ? ['send_udp'] : [])]
+                              const features = [
+                                ...(caps?.outputs ?? []),
+                                ...(caps?.reopen_mic ? ['reopen_mic'] : []),
+                                ...(caps?.send_udp ? ['send_udp'] : []),
+                                ...(caps?.audio_session ? [caps.audio_session.duplex === 'full' ? 'duplex_full' : 'duplex_half'] : []),
+                              ]
                               const ttsVal = ttsInputs[dev.device_id] ?? ''
                               const agentApplicable = dev.mode === 'agent' && dev.has_agent !== false
                               const agentUpdate = agentApplicable
@@ -1749,6 +1740,9 @@ export default function App() {
                                 ? updates.data?.jobs.find((j) => j.kind === 'agent' && j.id === dev.device_id)
                                 : undefined
                               const agentUpdating = agentJob?.status === 'pending'
+                              const agentLocalBuild = agentUpdate
+                                ? sameAgentBase(agentUpdate.current, agentUpdate.version)
+                                : false
                               return (
                                 <div
                                   key={dev.device_id}
@@ -1757,7 +1751,7 @@ export default function App() {
                                   {(agentUpdate || agentUpdating) && (
                                     <Notice
                                       tone="warning"
-                                      title={agentUpdating ? '正在更新音箱助手' : '音箱助手版本过旧，建议更新'}
+                                      title={agentUpdating ? '正在更新音箱助手' : agentLocalBuild ? '检测到新的本地助手构建' : '音箱助手版本过旧，建议更新'}
                                       action={
                                         agentUpdate && !agentUpdating ? (
                                           <button
@@ -1768,6 +1762,7 @@ export default function App() {
                                                 agent: dev.device_id,
                                                 name: dev.name,
                                                 version: agentUpdate.version,
+                                                current: agentUpdate.current,
                                               })
                                             }
                                           >
@@ -1780,7 +1775,9 @@ export default function App() {
                                         ? `${agentJob?.message ?? '正在升级'}…`
                                         : agentUpdate && (
                                           <>
-                                            当前版本 v{agentUpdate.current}，最新版本 v{agentUpdate.version.split('+')[0]}。
+                                            {agentLocalBuild
+                                              ? `当前版本 ${formatAgentVersion(agentUpdate.current)}，本地最新版本 ${formatAgentVersion(agentUpdate.version)}。`
+                                              : `当前版本 v${agentUpdate.current.split('+')[0]}，最新版本 v${agentUpdate.version.split('+')[0]}。`}
                                             {agentJob?.status === 'failed' && ` 上次更新失败：${agentJob.message}`}
                                           </>
                                         )}
@@ -1934,74 +1931,47 @@ export default function App() {
                                     )
                                   })()}
 
-                                  {/* Command Recognition Scheme Switcher (1 per row, text left + animated diagram right) */}
-                                  {dev.speaker_caps && dev.speaker_caps.inputs.length > 0 && (
-                                    <div className="border-t border-slate-100 pt-4 space-y-2.5">
-                                      <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <div className="text-xs font-semibold text-slate-700 flex items-center gap-2">
-                                          <span>指令识别方案</span>
-                                          {dev.input_provider_active && (
-                                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-accent-100 text-accent-700">
-                                              当前生效：
-                                              {dev.speaker_caps.inputs.find(
-                                                (i) => i.id === dev.input_provider_active,
-                                              )?.label ?? dev.input_provider_active}
-                                            </span>
-                                          )}
-                                        </div>
-                                        {dev.input_provider_detail && (
-                                          <span
-                                            className="text-[11px] text-slate-500 truncate max-w-full sm:max-w-md"
-                                            title={dev.input_provider_detail}
-                                          >
-                                            {dev.input_provider_detail}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="grid grid-cols-1 gap-2">
-                                        {dev.speaker_caps.inputs.map((opt) => {
-                                          const currentId =
-                                            dev.input_provider_active ??
-                                            dev.input_provider_id ??
-                                            dev.speaker_caps?.inputs[0]?.id
-                                          const selected = currentId === opt.id
-                                          const busy = switchingVoiceDeviceId === dev.device_id
-                                          return (
-                                            <button
-                                              key={opt.id}
-                                              disabled={busy}
-                                              onClick={() => switchDeviceInputProvider(dev, opt)}
-                                              className={`w-full text-left px-3.5 py-3 rounded-md border transition cursor-pointer disabled:opacity-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${selected
-                                                ? 'bg-accent-600 text-white border-accent-600 shadow-sm'
-                                                : 'bg-slate-50/70 hover:bg-accent-50/60 text-slate-700 border-slate-200/80'
-                                                }`}
-                                            >
-                                              <div className="min-w-0 flex-1 space-y-1">
-                                                <div className="text-xs font-semibold flex items-center gap-2">
-                                                  <span>{opt.label}</span>
-                                                  <span
-                                                    className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${selected
-                                                      ? 'bg-accent-500/70 text-accent-100'
-                                                      : 'bg-slate-100 text-slate-500'
-                                                      }`}
-                                                  >
-                                                    {opt.kind === 'audio_stream' ? 'PCM' : 'ASR'}
-                                                  </span>
-                                                </div>
-                                                <div
-                                                  className={`text-[11px] leading-relaxed ${selected ? 'text-accent-100' : 'text-slate-500'
-                                                    }`}
-                                                >
-                                                  {opt.description}
-                                                </div>
-                                              </div>
-                                              <SchemeDiagram provider={opt} selected={selected} />
-                                            </button>
-                                          )
-                                        })}
-                                      </div>
+                                  {/* Device-wide default native TTS voice */}
+                                  <div className="border-t border-slate-100 pt-3 flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4">
+                                    <div className="shrink-0">
+                                      <label
+                                        htmlFor={`tts-voice-${dev.device_id}`}
+                                        className="block text-xs font-semibold text-slate-600"
+                                      >
+                                        默认播报音色
+                                      </label>
+                                      <span className="block text-[11px] text-slate-400 mt-0.5">
+                                        作用于技能回复、定时提醒、测试播报等全部文字播报
+                                      </span>
                                     </div>
-                                  )}
+                                    <select
+                                      id={`tts-voice-${dev.device_id}`}
+                                      value={dev.tts_voice ?? ''}
+                                      disabled={
+                                        !dev.online ||
+                                        ttsVoiceBusyId === dev.device_id ||
+                                        !caps?.native_tts?.per_request_voice
+                                      }
+                                      onChange={(e) => commitDeviceTtsVoice(dev.device_id, e.target.value)}
+                                      className="ml-auto w-full sm:w-auto sm:min-w-60"
+                                    >
+                                      <option value="">自动（使用音箱当前音色）</option>
+                                      {dev.tts_voice &&
+                                        !(caps?.native_tts?.voices ?? []).some((v) => v.id === dev.tts_voice) && (
+                                          <option value={dev.tts_voice}>{dev.tts_voice}</option>
+                                        )}
+                                      {(caps?.native_tts?.voices ?? []).map((v) => (
+                                        <option key={v.id} value={v.id}>
+                                          {v.label || v.id}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {!caps?.native_tts?.per_request_voice && (
+                                      <span className="text-[11px] text-slate-400">
+                                        当前音箱或助手不支持按次选择音色
+                                      </span>
+                                    )}
+                                  </div>
 
                                   {/* Rich Telemetry / Info Grid (borderless spec grid separated by hairline) */}
                                   <div className="border-t border-slate-100 pt-4 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
@@ -2060,16 +2030,25 @@ export default function App() {
                                       <div
                                         className={`text-sm font-semibold mt-0.5 ${dev.mic_muted === true
                                           ? 'text-amber-600'
-                                          : dev.mic_muted === false
-                                            ? 'text-emerald-600'
-                                            : 'text-slate-400'
+                                          : dev.mic_recording
+                                            ? 'text-rose-600 inline-flex items-center gap-1.5'
+                                            : dev.mic_muted === false
+                                              ? 'text-emerald-600'
+                                              : 'text-slate-400'
                                           }`}
                                       >
-                                        {dev.mic_muted === true
-                                          ? '已静音'
-                                          : dev.mic_muted === false
-                                            ? '拾音开启'
-                                            : '未上报'}
+                                        {dev.mic_muted === true ? (
+                                          '禁用'
+                                        ) : dev.mic_recording ? (
+                                          <>
+                                            <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                                            <span>录音中</span>
+                                          </>
+                                        ) : dev.mic_muted === false ? (
+                                          '待机'
+                                        ) : (
+                                          '未上报'
+                                        )}
                                       </div>
                                     </div>
                                     <div className="min-w-0">
@@ -2281,6 +2260,7 @@ export default function App() {
                                     <p className="text-xs text-slate-500 mt-3 leading-relaxed">
                                       {s.description}
                                     </p>
+                                    <PermissionWarning skill={s} onAuthorize={() => setPermissionSkill(s)} />
                                     {updates.action('skill', s.id, s.name)}
                                     <RuntimeHint message={s.runtime_error} />
 
@@ -2392,6 +2372,7 @@ export default function App() {
                                       <p className="text-xs text-slate-500 mt-3 leading-relaxed">
                                         {s.description}
                                       </p>
+                                      <PermissionWarning skill={s} onAuthorize={() => setPermissionSkill(s)} />
                                       {updates.action('skill', s.id, s.name)}
                                       <RuntimeHint message={s.runtime_error} />
 
@@ -2660,7 +2641,7 @@ export default function App() {
                             </button>
                           }
                         >
-                          请确认音箱在线，在设备页选择「音箱助手」与「独立语音识别」。仍可提前保存配置。
+                          请确认音箱在线并启用「音箱助手」；启用后会自动切换音频上行，异常时自动回退。仍可提前保存配置。
                         </Notice>
                       )}
 

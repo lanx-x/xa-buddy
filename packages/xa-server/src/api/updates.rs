@@ -235,29 +235,53 @@ struct Agent {
     version: String,
     arch: String,
 }
-fn agents(state: &AppState) -> Vec<Agent> {
-    state
-        .devices
-        .list_devices()
-        .into_iter()
-        .filter_map(|d| {
-            if d.mode != BackendKind::Agent || !d.online {
-                return None;
-            }
-            let backend = state.devices.get_agent(&d.device_id)?;
-            let info = backend.device_info()?;
-            let arch = Arch::parse(&info.agent_arch)?;
-            if !backend.is_online() || !newer(&info.agent_version, AGENT_VERSION) {
-                return None;
-            }
-            Some(Agent {
-                id: d.device_id,
-                current: info.agent_version,
-                version: AGENT_VERSION.into(),
-                arch: arch.name().into(),
-            })
-        })
-        .collect()
+fn agent_outdated(current: &str, target: &str, local_dev: bool) -> bool {
+    if newer(current, target) {
+        return true;
+    }
+    if !local_dev || current == target {
+        return false;
+    }
+    matches!(
+        (Version::parse(current), Version::parse(target)),
+        (Ok(current), Ok(target))
+            if target.pre.is_empty() && target.cmp_precedence(&current).is_eq()
+    )
+}
+
+async fn agents(state: &AppState) -> Vec<Agent> {
+    let mut agents = Vec::new();
+    for d in state.devices.list_devices() {
+        if d.mode != BackendKind::Agent || !d.online {
+            continue;
+        }
+        let Some(backend) = state.devices.get_agent(&d.device_id) else {
+            continue;
+        };
+        let Some(info) = backend.device_info() else {
+            continue;
+        };
+        let Some(arch) = Arch::parse(&info.agent_arch) else {
+            continue;
+        };
+        if !backend.is_online() {
+            continue;
+        }
+        let local_version = state.agent_dist.local_version(arch).await;
+        let target = local_version
+            .clone()
+            .unwrap_or_else(|| AGENT_VERSION.to_string());
+        if !agent_outdated(&info.agent_version, &target, local_version.is_some()) {
+            continue;
+        }
+        agents.push(Agent {
+            id: d.device_id,
+            current: info.agent_version,
+            version: target,
+            arch: arch.name().into(),
+        });
+    }
+    agents
 }
 #[derive(Serialize)]
 struct Overview {
@@ -304,7 +328,7 @@ async fn overview(state: &AppState) -> Overview {
             .is_some_and(|r| newer(CURRENT, &r.version)),
         latest: c.latest,
         skills,
-        agents: agents(state),
+        agents: agents(state).await,
         jobs: state.updates.jobs.lock().await.clone(),
     }
 }
@@ -417,6 +441,7 @@ async fn wait_for_reconnect(
                     source: BackendKind::Agent,
                     device_id,
                     info,
+                    ..
                 }) if device_id == target.id => {
                     if info.agent_version != target.version
                         || Arch::parse(&info.agent_arch).map(Arch::name)
@@ -440,7 +465,7 @@ async fn wait_for_reconnect(
 }
 
 pub(super) async fn agent(state: AppState, id: String, base: String) -> Response {
-    let Some(mut target) = agents(&state).into_iter().find(|a| a.id == id) else {
+    let Some(mut target) = agents(&state).await.into_iter().find(|a| a.id == id) else {
         return json_error(StatusCode::CONFLICT, "没有适用于此在线音箱的新版助手");
     };
     let job = Job::queued("agent", &id, &target.version);
@@ -457,6 +482,7 @@ pub(super) async fn agent(state: AppState, id: String, base: String) -> Response
             let sha256 = binary.sha256;
             drop(binary.bytes);
             if !agents(&state)
+                .await
                 .iter()
                 .any(|a| a.id == id && a.arch == target.arch && a.current == target.current)
             {
@@ -549,6 +575,17 @@ fn stable_upgrades_only() {
     }
 }
 
+#[test]
+fn local_dev_updates_when_build_stamp_changes() {
+    assert!(!agent_outdated("0.1.16+same", "0.1.16+same", true));
+    assert!(agent_outdated("0.1.16+old", "0.1.16+new", true));
+    assert!(agent_outdated("0.1.16", "0.1.16+new", true));
+    assert!(!agent_outdated("0.1.16+old", "0.1.16+new", false));
+    assert!(!agent_outdated("0.1.17+old", "0.1.16+new", true));
+    assert!(agent_outdated("0.1.16+old", "0.1.17", false));
+    assert!(!agent_outdated("0.1.17+old", "0.1.17", false));
+}
+
 #[tokio::test]
 async fn require_new_hello_from_the_target_speaker() {
     let (tx, rx) = broadcast::channel(8);
@@ -564,6 +601,7 @@ async fn require_new_hello_from_the_target_speaker() {
             source: BackendKind::Agent,
             device_id: id.into(),
             info,
+            connection_generation: xa_backend::ConnectionId(1),
         })
         .unwrap();
     };

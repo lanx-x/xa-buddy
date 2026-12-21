@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::bail;
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
@@ -162,6 +163,7 @@ enum HookDatagram {
 pub struct AivsHookBridge {
     enabled: bool,
     active: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     capture_all: Arc<AtomicBool>,
     cached_rules: Arc<Mutex<(Vec<String>, Vec<String>)>>,
     triggers_path: String,
@@ -173,6 +175,7 @@ impl AivsHookBridge {
         Self {
             enabled,
             active: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(false)),
             capture_all: Arc::new(AtomicBool::new(false)),
             cached_rules: Arc::new(Mutex::new((Vec::new(), Vec::new()))),
             triggers_path: HOOK_TRIGGERS_PATH.to_string(),
@@ -184,6 +187,7 @@ impl AivsHookBridge {
     /// immediately fails open without needing to restart `mico_aivs_lab`.
     pub fn pause_fail_open(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.ready.store(false, Ordering::Relaxed);
         self.capture_all.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_file(&self.triggers_path);
         let _ = std::fs::remove_file(&self.sock_path);
@@ -226,10 +230,51 @@ impl AivsHookBridge {
         }
     }
 
+    /// Waits for the hook constructor handshake (`hook_ready` datagram) after activation.
+    pub async fn wait_ready(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if self.ready.load(Ordering::Relaxed) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    /// Periodic health check: verifies hook process still has the `.so` mapped,
+    /// listener socket exists and trigger rules are present. Any failure makes
+    /// `InputRouter` roll back to instruction.log polling.
+    pub fn health_check(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            bail!("aivs hook disabled");
+        }
+        if !self.active.load(Ordering::Relaxed) {
+            bail!("aivs hook not active");
+        }
+        if !Path::new(&self.triggers_path).exists() {
+            bail!("aivs hook triggers.conf missing");
+        }
+        if !Path::new(&self.sock_path).exists() {
+            bail!("aivs hook events.sock missing");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if find_mico_aivs_pid_with_hook().is_none() {
+                bail!("mico_aivs_lab no longer has xa-aivs-hook.so loaded");
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("aivs hook is only supported on Linux speakers");
+        }
+    }
+
     /// Extracts embedded `xa-aivs-hook.so` into RAM `/tmp/xa-agent/` and activates
     /// it in `/usr/bin/mico_aivs_lab` via a reversible `/tmp` bind mount.
     /// Automatically rolls back and returns `false` on any error or unsupported platform.
-    pub async fn activate(&self, event_tx: &broadcast::Sender<AgentMessage>) -> bool {
+    pub async fn activate(&self, _event_tx: &broadcast::Sender<AgentMessage>) -> bool {
         if !self.enabled {
             info!("embedded aivs hook disabled by configuration");
             return false;
@@ -241,12 +286,13 @@ impl AivsHookBridge {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (so_bytes, event_tx);
+            let _ = (so_bytes, _event_tx);
             return false;
         }
 
         #[cfg(target_os = "linux")]
         {
+            self.ready.store(false, Ordering::Relaxed);
             match activate_linux_hook(so_bytes, &self.triggers_path).await {
                 Ok(pid) => {
                     self.active.store(true, Ordering::Relaxed);
@@ -255,14 +301,6 @@ impl AivsHookBridge {
                         so_bytes = so_bytes.len(),
                         "embedded xa-aivs-hook.so active in mico_aivs_lab"
                     );
-                    let _ = event_tx.send(AgentMessage::PreemptEvent {
-                        stage: "hook_ready".to_string(),
-                        counts: None,
-                        dialog_id: String::new(),
-                        namespace: "Hook".to_string(),
-                        name: "Activated".to_string(),
-                        detail: format!("pid={pid}"),
-                    });
                     true
                 }
                 Err(err) => {
@@ -276,61 +314,59 @@ impl AivsHookBridge {
 
     /// Fully deactivates `xa-aivs-hook.so`: removes triggers/socket, unmounts
     /// the bind-mounted init script, and restarts clean stock `mico_aivs_lab`.
-    pub async fn deactivate_and_unmount(&self) {
+    pub async fn deactivate_and_unmount(&self) -> anyhow::Result<()> {
         self.pause_fail_open();
         let _ = std::fs::remove_file(&self.sock_path);
         #[cfg(target_os = "linux")]
         {
             let has_hook = find_mico_aivs_pid_with_hook().is_some();
             let has_init = Path::new(HOOK_INIT_PATH).exists();
-            if has_hook || has_init {
+            let mounted = is_bind_mounted(STOCK_INIT_PATH)?;
+            if has_hook || has_init || mounted {
                 info!("unmounting xa-aivs-hook.so and restoring stock mico_aivs_lab");
-                rollback_bind_mount().await;
-                let _ = std::fs::remove_file(HOOK_INIT_PATH);
+                restore_stock_service(STOCK_INIT_PATH, HOOK_INIT_PATH, "mico_aivs_lab").await?;
             }
         }
+        Ok(())
     }
 
     /// Spawns the non-blocking Unix datagram socket listener receiving real-time
     /// `VoiceCommand` and `PreemptEvent` messages from `xa-aivs-hook.so`.
-    pub fn spawn_event_listener(
+    /// The socket is bound before returning so a hook restart handshake cannot race it.
+    pub async fn spawn_event_listener(
         &self,
         event_tx: broadcast::Sender<AgentMessage>,
         dedup: SharedDialogDedup,
         mut shutdown: watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         let sock_path = self.sock_path.clone();
         let active = Arc::clone(&self.active);
-        let enabled = self.enabled;
-        tokio::spawn(async move {
-            if !enabled {
-                return;
+        let ready = Arc::clone(&self.ready);
+        if !self.enabled {
+            return Ok(tokio::spawn(async move {
+                let _ = shutdown.changed().await;
+            }));
+        }
+        #[cfg(unix)]
+        let socket = {
+            if let Some(parent) = Path::new(&sock_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
+            let _ = std::fs::remove_file(&sock_path);
+            let socket = tokio::net::UnixDatagram::bind(&sock_path)?;
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&sock_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o666);
+                let _ = std::fs::set_permissions(&sock_path, perms);
+            }
+            info!(path = %sock_path, "aivs hook Unix datagram listener ready");
+            socket
+        };
+        let handle = tokio::spawn(async move {
             #[cfg(unix)]
             {
-                if let Some(parent) = Path::new(&sock_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::remove_file(&sock_path);
-                let socket = match tokio::net::UnixDatagram::bind(&sock_path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        warn!(error = %err, path = %sock_path, "failed to bind aivs hook Unix socket");
-                        return;
-                    }
-                };
-                // Allow mico_aivs_lab to send datagrams cleanly
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = std::fs::metadata(&sock_path) {
-                        let mut perms = meta.permissions();
-                        perms.set_mode(0o666);
-                        let _ = std::fs::set_permissions(&sock_path, perms);
-                    }
-                }
-                info!(path = %sock_path, "aivs hook Unix datagram listener ready");
-
+                let socket = socket;
                 let mut preempt = PreemptTracker::default();
                 let mut buf = vec![0u8; 8192];
                 loop {
@@ -377,6 +413,9 @@ impl AivsHookBridge {
                                             detail,
                                         }) => {
                                             active.store(true, Ordering::Relaxed);
+                                            if stage == "hook_ready" {
+                                                ready.store(true, Ordering::Relaxed);
+                                            }
                                             let counts = match preempt.observe(&stage, &dialog_id, &namespace, &name) {
                                                 None => continue,
                                                 Some(PreemptReport::Forward) => None,
@@ -435,7 +474,8 @@ impl AivsHookBridge {
                     }
                 }
             }
-        })
+        });
+        Ok(handle)
     }
 }
 
@@ -603,7 +643,7 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
     }
 
     // 5. Unmount any prior bind mount first so we read the clean stock init script
-    let _ = Command::new("umount").arg(STOCK_INIT_PATH).status().await;
+    unmount_if_mounted(STOCK_INIT_PATH).await?;
 
     let stock_init = std::fs::read_to_string(STOCK_INIT_PATH)
         .with_context(|| format!("failed to read {STOCK_INIT_PATH}"))?;
@@ -627,7 +667,12 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
 
     let restart_status = Command::new(STOCK_INIT_PATH).arg("restart").status().await;
     if !matches!(restart_status, Ok(s) if s.success()) {
-        rollback_bind_mount().await;
+        if let Err(err) =
+            restore_stock_service(STOCK_INIT_PATH, HOOK_INIT_PATH, "mico_aivs_lab").await
+        {
+            warn!(error = %err, "rollback after failed mico_aivs_lab restart also failed");
+            bail!("mico_aivs_lab restart failed and rollback failed: {err}");
+        }
         bail!("mico_aivs_lab restart failed; rolled back bind mount");
     }
 
@@ -639,15 +684,68 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
         }
     }
 
-    rollback_bind_mount().await;
+    if let Err(err) = restore_stock_service(STOCK_INIT_PATH, HOOK_INIT_PATH, "mico_aivs_lab").await
+    {
+        warn!(error = %err, "rollback after hook load timeout also failed");
+        bail!("mico_aivs_lab did not load xa-aivs-hook.so within 4s and rollback failed: {err}");
+    }
     bail!("mico_aivs_lab did not load xa-aivs-hook.so within 4s; rolled back to stock");
 }
 
 #[cfg(target_os = "linux")]
-async fn rollback_bind_mount() {
+fn mounts_contain_target(content: &str, target: &str) -> bool {
+    content
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(target))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_bind_mounted(target: &str) -> anyhow::Result<bool> {
+    let content = std::fs::read_to_string("/proc/mounts")
+        .map_err(|err| anyhow::anyhow!("failed to read /proc/mounts: {err}"))?;
+    Ok(mounts_contain_target(&content, target))
+}
+
+/// Ensures `target` is not bind-mounted, treating an already-clean state as
+/// success. Used before reading the stock init script during activation.
+#[cfg(target_os = "linux")]
+pub(crate) async fn unmount_if_mounted(target: &str) -> anyhow::Result<()> {
     use tokio::process::Command;
-    let _ = Command::new("umount").arg(STOCK_INIT_PATH).status().await;
-    let _ = Command::new(STOCK_INIT_PATH).arg("restart").status().await;
+    if !is_bind_mounted(target)? {
+        return Ok(());
+    }
+    let status = Command::new("umount").arg(target).status().await;
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        other => {
+            if !is_bind_mounted(target)? {
+                info!(target, ?other, "target is no longer mounted after umount attempt");
+                Ok(())
+            } else {
+                bail!("failed to unmount {target}: {other:?}")
+            }
+        }
+    }
+}
+
+/// Restores a stock speaker service after a temporary hook bind mount.
+/// Idempotent: an already-unmounted target is not an error, while a failed
+/// stock service restart is reported and keeps the hook init marker for retry.
+#[cfg(target_os = "linux")]
+pub(crate) async fn restore_stock_service(
+    stock_init: &str,
+    hook_init: &str,
+    label: &str,
+) -> anyhow::Result<()> {
+    use tokio::process::Command;
+    unmount_if_mounted(stock_init).await?;
+    let restart = Command::new(stock_init).arg("restart").status().await;
+    match restart {
+        Ok(status) if status.success() => {}
+        other => bail!("failed to restart stock {label}: {other:?}"),
+    }
+    let _ = std::fs::remove_file(hook_init);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -758,6 +856,15 @@ mod tests {
         let stock = "start_service() {\n    procd_open_instance\n    procd_set_param command /usr/bin/mico_aivs_lab\n    procd_close_instance\n}\n";
         let patched = inject_ld_preload_init(stock, "/tmp/xa-agent/xa-aivs-hook.so").unwrap();
         assert!(patched.contains("procd_set_param env LD_PRELOAD=/tmp/xa-agent/xa-aivs-hook.so"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_bind_mount_entries() {
+        let mounts = "rootfs / rootfs rw 0 0\n/dev/root /etc/init.d mount rw 0 0\n";
+        assert!(mounts_contain_target(mounts, "/etc/init.d"));
+        assert!(!mounts_contain_target(mounts, "/etc/init.d/pns"));
+        assert!(!mounts_contain_target("garbage", "/etc/init.d"));
     }
 
     #[test]

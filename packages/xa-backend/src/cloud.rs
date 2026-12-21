@@ -9,44 +9,19 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use xa_agent_protocol::{
-    DeviceInfo, InputKind, InputProviderDesc, InterruptMode, OutputCapability, PlaybackAction,
-    PlaybackEvent, PlaybackStatus, SpeakerCapabilities,
+    DeviceInfo, InterruptMode, OutputCapability, PlaybackAction, PlaybackEvent, PlaybackStatus,
+    SpeakerCapabilities,
 };
 use xa_speaker_types::BackendKind;
 
 use crate::{
-    BackendError, BackendEvent, BackendResult, PcmStreamHandle, PcmStreamParams, PlayUrlCmd,
-    SpeakCmd, SpeakerBackend,
+    BackendCapabilities, BackendError, BackendEvent, BackendResult, PcmStreamHandle,
+    PcmStreamParams, PlayUrlCmd, SpeakCmd, SpeakerBackend,
 };
 
 const USER_AGENT: &str = "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103 MICO/iOSApp/appStore/6.0.103";
 const SID_MICOAPI: &str = "micoapi";
 
-const XIAOMI_CLOUD_POLL_SVG: &str = r##"<svg viewBox="0 0 284 74" width="100%" height="100%" aria-hidden="true">
-  <rect x="4" y="18" width="60" height="38" rx="9" fill="var(--sd-box-fill)" stroke="var(--sd-box-stroke)"/>
-  <text x="34" y="34" text-anchor="middle" font-size="9" font-weight="700" fill="var(--sd-text)">原厂拾音</text>
-  <text x="34" y="46" text-anchor="middle" font-size="7.5" fill="var(--sd-sub)">+ 原厂识别</text>
-  <!-- Top path: 原厂识别直接触发官方响应 -->
-  <path d="M64 26 L94 18 L192 18" fill="none" stroke="var(--sd-amber)" stroke-width="1.6"/>
-  <circle r="2.8" fill="var(--sd-amber)">
-    <animate attributeName="cx" values="66;94;190" keyTimes="0;0.24;1" dur="1.4s" repeatCount="indefinite"/>
-    <animate attributeName="cy" values="26;18;18" keyTimes="0;0.24;1" dur="1.4s" repeatCount="indefinite"/>
-  </circle>
-  <text x="142" y="13" text-anchor="middle" font-size="7.5" fill="var(--sd-amber)">直接播报</text>
-  <!-- Bottom path: 云端对话记录 -> 轮询接口 -> 本地技能 -->
-  <path d="M64 48 L90 52" fill="none" stroke="var(--sd-muted)" stroke-width="1.5" stroke-dasharray="3 2"/>
-  <rect x="90" y="34" width="68" height="34" rx="11" fill="var(--sd-box-fill)" stroke="var(--sd-stroke)" stroke-width="1.4"/>
-  <text x="124" y="49" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--sd-text)">小米云端</text>
-  <text x="124" y="61" text-anchor="middle" font-size="7.2" fill="var(--sd-accent)">轮询接口</text>
-  <line x1="158" y1="52" x2="192" y2="52" stroke="var(--sd-accent)" stroke-width="1.5" stroke-dasharray="3 2"/>
-  <circle r="2.8" cy="52" fill="var(--sd-accent)"><animate attributeName="cx" values="161;189" dur="1.5s" repeatCount="indefinite"/></circle>
-  <!-- Right side: 官方响应 vs 本地响应 抢答 -->
-  <rect x="192" y="6" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-amber)" stroke-width="1.3"/>
-  <text x="236" y="21" text-anchor="middle" font-size="8.5" font-weight="600" fill="var(--sd-amber)">官方响应</text>
-  <rect x="192" y="40" width="88" height="24" rx="7" fill="var(--sd-box-fill)" stroke="var(--sd-accent)" stroke-width="1.3"/>
-  <text x="236" y="55" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--sd-text)">本地技能响应</text>
-  <text x="236" y="37.5" text-anchor="middle" font-size="7.2" font-weight="700" fill="var(--sd-warn)">⇅ 两者抢答</text>
-</svg>"##;
 const POLL_INTERVAL: Duration = Duration::from_millis(1800);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -647,12 +622,7 @@ impl XiaomiCloudBackend {
             source: BackendKind::Cloud,
             device_id: device_id.clone(),
             info,
-        });
-        let _ = event_tx.send(BackendEvent::InputProviderStatus {
-            device_id: device_id.clone(),
-            requested: "xiaomi_cloud_poll".to_string(),
-            active: "xiaomi_cloud_poll".to_string(),
-            detail: "Xiaomi MiNA cloud conversation poller".to_string(),
+            connection_generation: crate::ConnectionId::NONE,
         });
 
         // Background playback status monitor (active only while Playing so playlists auto-advance)
@@ -835,14 +805,9 @@ impl XiaomiCloudBackend {
                 reopen_mic: false,
                 capture_all: false,
                 send_udp: false,
-                inputs: vec![InputProviderDesc {
-                    id: "xiaomi_cloud_poll".to_string(),
-                    label: "小米云端识别".to_string(),
-                    description: "从小米云端获取语音指令，小爱可能先于技能回答。".to_string(),
-                    kind: InputKind::Transcript,
-                    diagram_svg: Some(XIAOMI_CLOUD_POLL_SVG.to_string()),
-                }],
                 outputs: vec![OutputCapability::NativeTts, OutputCapability::MediaUrl],
+                native_tts: None,
+                audio_session: None,
             },
             sn: if self.cloud_dev.serial_number.is_empty() {
                 None
@@ -851,6 +816,7 @@ impl XiaomiCloudBackend {
             },
             firmware_version: self.cloud_dev.rom_version.clone(),
             mic_muted: None,
+            echo_probe: None,
         }
     }
 
@@ -926,6 +892,10 @@ impl SpeakerBackend for XiaomiCloudBackend {
 
     fn mode(&self) -> BackendKind {
         BackendKind::Cloud
+    }
+
+    fn backend_capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::cloud()
     }
 
     fn is_online(&self) -> bool {

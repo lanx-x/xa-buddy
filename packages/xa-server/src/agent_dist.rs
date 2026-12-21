@@ -96,6 +96,36 @@ impl Distribution {
         Ok(bytes)
     }
 
+    /// Version embedded in the locally served development agent binary, if configured.
+    pub async fn local_version(&self, arch: Arch) -> Option<String> {
+        let dev = self.dev_dir.as_ref()?;
+        let local = dev.join(arch.filename());
+        let bytes = match fs::read(&local).await {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                tracing::warn!(
+                    event_name = "agent.local_version",
+                    path = %local.display(),
+                    error = %err,
+                    "读取本地开发助手失败"
+                );
+                return None;
+            }
+        };
+        match extract_embedded_agent_version(&bytes) {
+            Some(version) => Some(version),
+            None => {
+                tracing::warn!(
+                    event_name = "agent.local_version",
+                    path = %local.display(),
+                    "本地开发助手缺少版本标识"
+                );
+                None
+            }
+        }
+    }
+
     // Each request verifies the exact bytes returned, including offline cache hits.
     pub async fn get(&self, arch: Arch) -> Result<Binary> {
         let _guard = self.locks[arch as usize].lock().await;
@@ -511,6 +541,27 @@ mod distribution_tests {
         offline.base = dist.base;
         offline.client = dist.client;
         assert_eq!(offline.get(arch).await?.version, format!("{AGENT_VERSION}+test"));
+        fs::remove_dir_all(dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reads_local_dev_agent_version() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("xa-dist-dev-{}", Uuid::new_v4()));
+        let mut dist = Distribution::new(&dir)?;
+        dist.dev_dir = Some(dir.join("agents"));
+        let arch = Arch::Aarch64;
+        assert_eq!(dist.local_version(arch).await, None);
+        fs::create_dir_all(dist.dev_dir.as_ref().unwrap()).await?;
+        fs::write(
+            dist.dev_dir.as_ref().unwrap().join(arch.filename()),
+            fixture(AGENT_VERSION),
+        )
+        .await?;
+        assert_eq!(
+            dist.local_version(arch).await,
+            Some(format!("{AGENT_VERSION}+test"))
+        );
         fs::remove_dir_all(dir).await?;
         Ok(())
     }

@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "linux", test))]
+mod audio_probe;
+mod audio_profile;
 mod config;
 mod executor;
 mod hook_bridge;
@@ -46,16 +49,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config = Arc::new(AgentConfig::load_from_file(&cli.config)?);
     let platform = platforms::detect_platform(&config);
-    let device_info = platform.device_info(config.device_id.as_deref()).await;
-    info!(
-        device_id = %device_info.device_id,
-        vendor = %device_info.vendor,
-        model = %device_info.model,
-        hostname = %device_info.hostname,
-
-        inputs = device_info.speaker_caps.inputs.len(),
-        "starting xa-agent"
-    );
+    platform.initialize(config.device_id.as_deref()).await?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (event_tx, _) = broadcast::channel::<AgentMessage>(128);
@@ -73,9 +67,21 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_millis(config.playback.status_poll_interval_ms.max(250)),
     );
 
-    // Ensure no stale bind mounts or hook files remain from a previous crash on boot;
-    // xa-agent starts in zero-footprint standby and waits for Activate.
-    standby.enter_standby("initial startup standby").await;
+    // Ensure no stale bind mounts, hook files, or loopback overrides remain
+    // from a previous crash on boot; xa-agent starts in zero-footprint standby
+    // and runs audio capability probing only when Activate arrives.
+    if let Err(err) = standby.enter_standby("initial startup standby").await {
+        tracing::warn!(error = %err, "initial standby cleanup failed");
+    }
+
+    let device_info = platform.device_info(config.device_id.as_deref()).await;
+    info!(
+        device_id = %device_info.device_id,
+        vendor = %device_info.vendor,
+        model = %device_info.model,
+        hostname = %device_info.hostname,
+        "starting xa-agent"
+    );
 
     let runtime = AgentRuntime {
         config: Arc::clone(&config),
@@ -94,7 +100,9 @@ async fn main() -> anyhow::Result<()> {
     info!("received shutdown signal, disconnecting and cleaning up");
 
     let _ = shutdown_tx.send(true);
-    standby.enter_standby("agent shutdown").await;
+    if let Err(err) = standby.enter_standby("agent shutdown").await {
+        tracing::warn!(error = %err, "agent shutdown cleanup failed");
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     info!("xa-agent exited cleanly");
