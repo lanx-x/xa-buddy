@@ -37,3 +37,4 @@ zip.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+xa-backend = { path = "../xa-backend", features = ["test-support"] }

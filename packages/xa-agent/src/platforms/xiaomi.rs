@@ -103,7 +103,9 @@ impl VoiceInput for XiaomiLogPollInput {
         let prev = self.task.lock().await.take();
         if let Some(t) = prev {
             let _ = t.stop_tx.send(true);
-            let _ = t.handle.await;
+            t.handle
+                .await
+                .map_err(|err| anyhow::anyhow!("instruction watcher stopped abnormally: {err}"))?;
         }
         self.suppressor.release_all().await;
         Ok(())
@@ -193,9 +195,11 @@ impl VoiceInput for XiaomiAivsHookInput {
         let prev = self.task.lock().await.take();
         if let Some(t) = prev {
             let _ = t.stop_tx.send(true);
-            let _ = t.handle.await;
+            t.handle
+                .await
+                .map_err(|err| anyhow::anyhow!("hook listener stopped abnormally: {err}"))?;
         }
-        self.bridge.deactivate_and_unmount().await;
+        self.bridge.deactivate_and_unmount().await?;
         Ok(())
     }
 
@@ -428,30 +432,44 @@ impl VoiceInput for XiaomiAecUplinkInput {
     }
 
     async fn stop(&self) -> Result<()> {
+        let mut errors = Vec::new();
         let prev = self.task.lock().await.take();
         if let Some(t) = prev {
             let _ = t.stop_tx.send(true);
-            let _ = t.handle.await;
+            if let Err(err) = t.handle.await {
+                errors.push(format!("xiaomi AEC task stopped abnormally: {err}"));
+            }
         }
         #[cfg(target_os = "linux")]
         {
             let _ = std::fs::remove_file(PNS_AEC_SOCK_PATH);
             let has_hook = find_mipns_pid_with_hook().is_some();
             let has_init = Path::new(PNS_HOOK_INIT_PATH).exists();
-            if has_hook || has_init {
+            let mounted = match crate::hook_bridge::is_bind_mounted(PNS_STOCK_INIT_PATH) {
+                Ok(mounted) => mounted,
+                Err(err) => {
+                    errors.push(err.to_string());
+                    false
+                }
+            };
+            if has_hook || has_init || mounted {
                 info!("unmounting xa-pns-hook.so and restoring stock pns");
-                let _ = tokio::process::Command::new("umount")
-                    .arg(PNS_STOCK_INIT_PATH)
-                    .status()
-                    .await;
-                let _ = tokio::process::Command::new(PNS_STOCK_INIT_PATH)
-                    .arg("restart")
-                    .status()
-                    .await;
-                let _ = std::fs::remove_file(PNS_HOOK_INIT_PATH);
+                if let Err(err) = crate::hook_bridge::restore_stock_service(
+                    PNS_STOCK_INIT_PATH,
+                    PNS_HOOK_INIT_PATH,
+                    "pns",
+                )
+                .await
+                {
+                    errors.push(err.to_string());
+                }
             }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("无法恢复原厂 pns，麦克风采集可能仍被占用: {}", errors.join("; "))
+        }
     }
 }
 
@@ -484,10 +502,7 @@ async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
         }
     }
 
-    let _ = tokio::process::Command::new("umount")
-        .arg(PNS_STOCK_INIT_PATH)
-        .status()
-        .await;
+    crate::hook_bridge::unmount_if_mounted(PNS_STOCK_INIT_PATH).await?;
 
     let stock_init = std::fs::read_to_string(PNS_STOCK_INIT_PATH)
         .with_context(|| format!("failed to read {PNS_STOCK_INIT_PATH}"))?;
@@ -513,10 +528,12 @@ async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
         .status()
         .await;
     if !matches!(restart_status, Ok(s) if s.success()) {
-        let _ = tokio::process::Command::new("umount")
-            .arg(PNS_STOCK_INIT_PATH)
-            .status()
-            .await;
+        crate::hook_bridge::restore_stock_service(
+            PNS_STOCK_INIT_PATH,
+            PNS_HOOK_INIT_PATH,
+            "pns",
+        )
+        .await?;
         bail!("/etc/init.d/pns restart failed; rolled back bind mount");
     }
 
@@ -527,14 +544,8 @@ async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
         }
     }
 
-    let _ = tokio::process::Command::new("umount")
-        .arg(PNS_STOCK_INIT_PATH)
-        .status()
-        .await;
-    let _ = tokio::process::Command::new(PNS_STOCK_INIT_PATH)
-        .arg("restart")
-        .status()
-        .await;
+    crate::hook_bridge::restore_stock_service(PNS_STOCK_INIT_PATH, PNS_HOOK_INIT_PATH, "pns")
+        .await?;
     bail!("mipns-xiaomi did not load xa-pns-hook.so within 5s; rolled back to stock");
 }
 

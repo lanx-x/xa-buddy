@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -27,7 +27,8 @@ static NEXT_UPLINK_STREAM_ID: AtomicU32 = AtomicU32::new(1000);
 struct UplinkTask {
     stream_id: u32,
     stop_tx: watch::Sender<bool>,
-    handle: JoinHandle<()>,
+    handle: Option<JoinHandle<Result<()>>>,
+    failure: Option<String>,
     sink: InputSink,
 }
 
@@ -138,7 +139,7 @@ impl VoiceInput for AlsaUplinkInput {
             let ch_str = channels.to_string();
             loop {
                 if *stop_rx.borrow() {
-                    break;
+                    return Ok(());
                 }
                 let mut cmd = Command::new("arecord");
                 cmd.args([
@@ -160,7 +161,7 @@ impl VoiceInput for AlsaUplinkInput {
                         );
                         tokio::select! {
                             _ = stop_rx.changed() => {
-                                if *stop_rx.borrow() { break; }
+                                if *stop_rx.borrow() { return Ok(()); }
                             }
                             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                         }
@@ -169,8 +170,11 @@ impl VoiceInput for AlsaUplinkInput {
                 };
 
                 let Some(mut stdout) = child.stdout.take() else {
-                    let _ = child.kill().await;
-                    break;
+                    child
+                        .kill()
+                        .await
+                        .map_err(|err| anyhow::anyhow!("failed to kill arecord without stdout: {err}"))?;
+                    return Ok(());
                 };
 
                 info!(
@@ -190,8 +194,11 @@ impl VoiceInput for AlsaUplinkInput {
                         biased;
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() {
-                                let _ = child.kill().await;
-                                return;
+                                child
+                                    .kill()
+                                    .await
+                                    .map_err(|err| anyhow::anyhow!("failed to stop arecord: {err}"))?;
+                                return Ok(());
                             }
                         }
                         read_res = stdout.read(&mut buf[filled..]) => {
@@ -217,10 +224,13 @@ impl VoiceInput for AlsaUplinkInput {
                     }
                 }
 
-                let _ = child.kill().await;
+                child
+                    .kill()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("failed to stop arecord after EOF: {err}"))?;
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() { break; }
+                        if *stop_rx.borrow() { return Ok(()); }
                     }
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
@@ -230,7 +240,8 @@ impl VoiceInput for AlsaUplinkInput {
         *self.task.lock().await = Some(UplinkTask {
             stream_id,
             stop_tx,
-            handle,
+            handle: Some(handle),
+            failure: None,
             sink,
         });
 
@@ -240,16 +251,43 @@ impl VoiceInput for AlsaUplinkInput {
     }
 
     async fn stop(&self) -> Result<()> {
-        let prev = self.task.lock().await.take();
-        if let Some(t) = prev {
-            let _ = t.stop_tx.send(true);
-            let _ = t.handle.await;
-            let _ = t.sink.event_tx.send(AgentMessage::AudioUplinkStop {
-                stream_id: t.stream_id,
-            });
-            info!(stream_id = t.stream_id, "arecord PCM uplink stopped");
+        let mut task = self.task.lock().await;
+        let Some(current) = task.as_mut() else {
+            return Ok(());
+        };
+        if let Some(err) = current.failure.clone() {
+            bail!("arecord stream previously failed to stop: {err}");
         }
-        Ok(())
+        let Some(handle) = current.handle.take() else {
+            bail!("arecord stream has no running task handle");
+        };
+        let _ = current.stop_tx.send(true);
+        let result = handle.await;
+        let outcome = match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(format!("arecord stream stop failed: {err:#}")),
+            Err(err) => Err(format!("arecord task stopped abnormally: {err}")),
+        };
+        match outcome {
+            Ok(()) => {
+                let finished = task
+                    .take()
+                    .expect("task entry checked above and still present");
+                let _ = finished.sink.event_tx.send(AgentMessage::AudioUplinkStop {
+                    stream_id: finished.stream_id,
+                });
+                info!(stream_id = finished.stream_id, "arecord PCM uplink stopped");
+                Ok(())
+            }
+            Err(message) => {
+                // Retain the resource record in a failed state: a later retry
+                // must not report success while the capture child may survive.
+                if let Some(current) = task.as_mut() {
+                    current.failure = Some(message.clone());
+                }
+                bail!(message)
+            }
+        }
     }
 }
 

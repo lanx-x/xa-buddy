@@ -441,6 +441,7 @@ async fn wait_for_reconnect(
                     source: BackendKind::Agent,
                     device_id,
                     info,
+                    ..
                 }) if device_id == target.id => {
                     if info.agent_version != target.version
                         || Arch::parse(&info.agent_arch).map(Arch::name)
@@ -600,6 +601,7 @@ async fn require_new_hello_from_the_target_speaker() {
             source: BackendKind::Agent,
             device_id: id.into(),
             info,
+            connection_generation: xa_backend::ConnectionId(1),
         })
         .unwrap();
     };

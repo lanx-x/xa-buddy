@@ -199,20 +199,52 @@ struct RouterState {
     active_id: String,
     detail: String,
     active: Option<Arc<dyn VoiceInput>>,
+    /// Set when a failed provider could not be rolled back. While present the
+    /// provider must never be reused as if it were healthy; a later stop/shutdown
+    /// or switch attempt retries the release and clears this only on success.
+    recovery_required: Option<String>,
     cached_keywords: Vec<String>,
     cached_regex: Vec<String>,
     generation: u64,
     monitor_stop: Option<watch::Sender<bool>>,
 }
 
+#[derive(Clone)]
+enum CaptureOwnership {
+    /// The active continuous audio-stream provider is reused by this session;
+    /// releasing the capture lease must not stop that provider.
+    Reused,
+    Dedicated(Arc<dyn VoiceInput>),
+}
+
+#[derive(Clone)]
+struct CaptureLease {
+    session_id: String,
+    duplex: xa_agent_protocol::AudioDuplex,
+    ownership: CaptureOwnership,
+}
+
+/// Single source of truth for microphone ownership on the agent. Hardware is
+/// released only through this state machine; every failure path preserves the
+/// lease in `RecoveryRequired` until the provider confirms release.
+enum CaptureState {
+    Idle,
+    Starting(CaptureLease),
+    Running(CaptureLease),
+    RecoveryRequired { lease: CaptureLease, reason: String },
+}
+
 /// Lightweight hot-switch router managing the currently active `VoiceInput`
-/// selected from `SpeakerPlatform::voice_inputs()`.
+/// selected from `SpeakerPlatform::voice_inputs()`. It also owns any
+/// bidirectional audio-session capture lease so mode switches and session
+/// capture cannot race over the same microphone provider.
 #[derive(Clone)]
 pub struct InputRouter {
     platform: Arc<dyn SpeakerPlatform>,
     sink: InputSink,
     state: Arc<Mutex<RouterState>>,
     switch_lock: Arc<Mutex<()>>,
+    capture: Arc<Mutex<CaptureState>>,
 }
 
 impl InputRouter {
@@ -222,6 +254,7 @@ impl InputRouter {
             sink,
             state: Arc::new(Mutex::new(RouterState::default())),
             switch_lock: Arc::new(Mutex::new(())),
+            capture: Arc::new(Mutex::new(CaptureState::Idle)),
         }
     }
 
@@ -272,6 +305,199 @@ impl InputRouter {
             .await
     }
 
+    /// Acquires the microphone for a bidirectional audio session. Reuses an
+    /// already-active audio-stream input when compatible, otherwise starts a
+    /// dedicated capture provider. Hardware is registered with the lease before
+    /// startup so a failed rollback can never lose track of residual resources.
+    pub async fn start_audio_capture(
+        &self,
+        session_id: &str,
+        requested_duplex: Option<xa_agent_protocol::AudioDuplex>,
+    ) -> Result<()> {
+        use xa_agent_protocol::AudioDuplex;
+
+        let _guard = self.switch_lock.lock().await;
+        let mut capture = self.capture.lock().await;
+        let desired = requested_duplex
+            .unwrap_or_else(|| self.platform.audio_session_capability().duplex);
+        // A Starting lease observed while we hold switch_lock belongs to a
+        // cancelled/aborted start future (active starts serialize on the same
+        // lock), so compensate its hardware before deciding anything else.
+        if matches!(&*capture, CaptureState::Starting(_)) {
+            self.stop_capture_locked(&mut capture, None).await?;
+        }
+        match &*capture {
+            CaptureState::Idle => {}
+            CaptureState::Starting(lease) => bail!("麦克风采集正在启动（会话 {}）", lease.session_id),
+            CaptureState::RecoveryRequired { lease, reason } => {
+                bail!(
+                    "麦克风资源尚未恢复（会话 {}）：{reason}",
+                    lease.session_id
+                )
+            }
+            CaptureState::Running(lease) => {
+                if lease.session_id == session_id {
+                    if lease.duplex == desired {
+                        return Ok(());
+                    }
+                    bail!(
+                        "会话 {session_id} 已使用 {:?} 模式占用麦克风，不能切换为 {:?}",
+                        lease.duplex,
+                        desired
+                    );
+                }
+                bail!("另一个双向音频会话正在使用麦克风");
+            }
+        }
+
+        let preferred = self.platform.audio_capture_ids(desired);
+        let (active_id, normal_recovery) = {
+            let st = self.state.lock().await;
+            (st.active_id.clone(), st.recovery_required.clone())
+        };
+        if let Some(reason) = normal_recovery {
+            bail!("语音输入资源尚未恢复，不能复用于实时音频会话：{reason}");
+        }
+        if !active_id.is_empty() {
+            if let Some(active) = self.find_provider(&active_id) {
+                if active.descriptor().kind == InputKind::AudioStream {
+                    let can_reuse = match desired {
+                        AudioDuplex::Half => true,
+                        AudioDuplex::Full => preferred
+                            .first()
+                            .is_some_and(|preferred_id| *preferred_id == active_id),
+                    };
+                    if can_reuse {
+                        *capture = CaptureState::Running(CaptureLease {
+                            session_id: session_id.to_string(),
+                            duplex: desired,
+                            ownership: CaptureOwnership::Reused,
+                        });
+                        info!(
+                            session_id,
+                            provider = %active_id,
+                            duplex = ?desired,
+                            "audio session reusing active audio-stream uplink"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let mut last_error = None;
+        for provider_id in preferred {
+            let Some(provider) = self.find_provider(provider_id) else {
+                continue;
+            };
+            let lease = CaptureLease {
+                session_id: session_id.to_string(),
+                duplex: desired,
+                ownership: CaptureOwnership::Dedicated(provider.clone()),
+            };
+            // Register ownership before touching hardware so startup failure
+            // still has a lease that can be retried/reported as unresolved.
+            *capture = CaptureState::Starting(lease.clone());
+            match provider
+                .start(self.sink.clone(), serde_json::Value::Null)
+                .await
+            {
+                Ok(detail) => {
+                    *capture = CaptureState::Running(lease);
+                    info!(
+                        session_id,
+                        provider = %provider_id,
+                        duplex = ?desired,
+                        %detail,
+                        "audio session dedicated capture started"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!(
+                        session_id,
+                        provider = %provider_id,
+                        duplex = ?desired,
+                        error = %err,
+                        "audio session capture provider failed"
+                    );
+                    match provider.stop().await {
+                        Ok(()) => {
+                            *capture = CaptureState::Idle;
+                            last_error = Some(format!("{provider_id}: {err}"));
+                        }
+                        Err(stop_err) => {
+                            let reason = format!(
+                                "采集启动失败且回滚失败（{provider_id}: {err}; 停止失败: {stop_err}）"
+                            );
+                            warn!(session_id, %reason, "audio capture rollback failed; keeping recovery lease");
+                            *capture = CaptureState::RecoveryRequired {
+                                lease,
+                                reason: reason.clone(),
+                            };
+                            bail!(reason);
+                        }
+                    }
+                }
+            }
+        }
+        *capture = CaptureState::Idle;
+        let suffix = last_error
+            .map(|err| format!(" ({err})"))
+            .unwrap_or_default();
+        bail!("当前音箱不支持双向音频采集{suffix}")
+    }
+
+    async fn stop_capture_locked(
+        &self,
+        capture: &mut CaptureState,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        // Starting is also releasable here: callers hold switch_lock, so an
+        // observed Starting lease means the original start future was dropped
+        // (for example on disconnect) without finishing its rollback.
+        let lease = match capture {
+            CaptureState::Idle => return Ok(()),
+            CaptureState::Starting(lease) => lease.clone(),
+            CaptureState::Running(lease) => lease.clone(),
+            CaptureState::RecoveryRequired { lease, .. } => lease.clone(),
+        };
+        if !session_id.is_none_or(|id| lease.session_id == id) {
+            return Ok(());
+        }
+        if let CaptureOwnership::Dedicated(provider) = &lease.ownership {
+            if let Err(err) = provider.stop().await {
+                let reason = format!("停止音频采集失败: {err}");
+                warn!(
+                    session_id = %lease.session_id,
+                    error = %err,
+                    "failed to stop audio session capture"
+                );
+                // Keep the capture lease in place: the hardware may still be
+                // holding the microphone, so the caller must see a failure and
+                // retry/recover instead of assuming resources were released.
+                *capture = CaptureState::RecoveryRequired {
+                    lease,
+                    reason: reason.clone(),
+                };
+                bail!(reason);
+            }
+        }
+        *capture = CaptureState::Idle;
+        info!(session_id = %lease.session_id, "audio session capture stopped");
+        Ok(())
+    }
+
+    pub async fn stop_audio_capture(&self, session_id: Option<&str>) -> Result<()> {
+        let _guard = self.switch_lock.lock().await;
+        let mut capture = self.capture.lock().await;
+        self.stop_capture_locked(&mut capture, session_id).await
+    }
+
+    async fn capture_in_use(&self) -> bool {
+        !matches!(*self.capture.lock().await, CaptureState::Idle)
+    }
+
     async fn activate_candidates(
         &self,
         requested_id: String,
@@ -279,12 +505,16 @@ impl InputRouter {
         params: serde_json::Value,
         previous_error: Option<String>,
     ) -> Result<(String, String)> {
+        if self.capture_in_use().await {
+            bail!("microphone is in use by an active audio session");
+        }
         let (prev, cached_kw, cached_re, old_monitor, generation) = {
             let mut st = self.state.lock().await;
             st.requested_id = requested_id.clone();
             st.generation = st.generation.wrapping_add(1);
+            let prev = st.active.clone();
             (
-                st.active.take(),
+                prev,
                 st.cached_keywords.clone(),
                 st.cached_regex.clone(),
                 st.monitor_stop.take(),
@@ -295,12 +525,44 @@ impl InputRouter {
             let _ = stop.send(true);
         }
         if let Some(old) = prev {
+            let old_id = old.descriptor().id;
+            {
+                let mut st = self.state.lock().await;
+                // Keep ownership registered across the stop await so a
+                // cancelled switch future still leaves a recoverable active
+                // provider instead of losing the hardware handle.
+                st.active = Some(old.clone());
+                st.active_id = old_id.clone();
+                st.recovery_required = Some(format!("正在停止语音输入 `{old_id}`"));
+            }
             if let Err(err) = old.stop().await {
                 warn!(
-                    prev = %old.descriptor().id,
+                    prev = %old_id,
                     error = %err,
                     "error stopping previous voice input provider"
                 );
+                let mut st = self.state.lock().await;
+                st.monitor_stop = Some(self.spawn_health_monitor(
+                    generation,
+                    old.clone(),
+                    old_id.clone(),
+                ));
+                st.active = Some(old);
+                st.active_id = old_id;
+                st.recovery_required = Some(format!("停止当前语音输入失败: {err}"));
+                bail!("停止当前语音输入失败: {err}");
+            }
+            let mut st = self.state.lock().await;
+            st.active = None;
+            st.active_id.clear();
+            st.detail.clear();
+            st.recovery_required = None;
+        } else {
+            let mut st = self.state.lock().await;
+            // A retry with no registered provider still clears a stale
+            // recovery marker left by an already-released provider.
+            if st.recovery_required.is_some() && st.active.is_none() {
+                st.recovery_required = None;
             }
         }
 
@@ -317,6 +579,15 @@ impl InputRouter {
             } else {
                 serde_json::Value::Null
             };
+            {
+                let mut st = self.state.lock().await;
+                // Register the candidate before awaiting start so cancellation
+                // cannot leak a partially started provider.
+                st.active = Some(target.clone());
+                st.active_id = id.clone();
+                st.detail = format!("starting voice input `{id}`");
+                st.recovery_required = Some(format!("语音输入 `{id}` 启动尚未完成"));
+            }
             match target.start(self.sink.clone(), start_params).await {
                 Ok(detail) => {
                     let final_detail = if index == 0 && previous_error.is_none() {
@@ -332,6 +603,11 @@ impl InputRouter {
                             format!("fallback from `{primary_id}` ({reason}); {detail}")
                         }
                     };
+                    {
+                        let mut st = self.state.lock().await;
+                        st.detail = final_detail.clone();
+                        st.recovery_required = None;
+                    }
                     chosen = Some((target, id.clone(), final_detail));
                     break;
                 }
@@ -342,6 +618,31 @@ impl InputRouter {
                         error = %err,
                         "voice input provider failed; trying fallback"
                     );
+                    if let Err(stop_err) = target.stop().await {
+                        let message = format!(
+                            "provider `{id}` failed to start ({err}) and failed to roll back ({stop_err})"
+                        );
+                        warn!(requested = %requested_id, %message, "voice input rollback failed");
+                        let mut st = self.state.lock().await;
+                        st.active_id = id.clone();
+                        st.detail = format!("recovery required: {message}");
+                        st.active = Some(target);
+                        st.recovery_required = Some(message.clone());
+                        bail!("{message}");
+                    }
+                    {
+                        let mut st = self.state.lock().await;
+                        if st
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &target))
+                        {
+                            st.active = None;
+                        }
+                        st.active_id.clear();
+                        st.detail.clear();
+                        st.recovery_required = None;
+                    }
                     errors.push(format!("`{id}`: {err}"));
                 }
             }
@@ -350,9 +651,11 @@ impl InputRouter {
         let Some((active_input, active_id, detail)) = chosen else {
             {
                 let mut st = self.state.lock().await;
-                st.active = None;
-                st.active_id.clear();
-                st.detail.clear();
+                if st.active.is_none() {
+                    st.active_id.clear();
+                    st.detail.clear();
+                    st.recovery_required = None;
+                }
             }
             let message = if errors.is_empty() {
                 "no voice input providers available".to_string()
@@ -380,6 +683,7 @@ impl InputRouter {
             st.active = Some(active_input);
             st.active_id = active_id.clone();
             st.detail = detail.clone();
+            st.recovery_required = None;
             st.monitor_stop = Some(stop_tx);
         }
 
@@ -498,15 +802,6 @@ impl InputRouter {
         }
     }
 
-    pub async fn current_status(&self) -> (String, String, String) {
-        let st = self.state.lock().await;
-        (
-            st.requested_id.clone(),
-            st.active_id.clone(),
-            st.detail.clone(),
-        )
-    }
-
     pub async fn current_mode_status(&self) -> (VoiceInputMode, String) {
         let (active_id, detail) = {
             let st = self.state.lock().await;
@@ -525,33 +820,58 @@ impl InputRouter {
         (mode, detail)
     }
 
-    /// Whether the currently active voice input is already an audio-stream provider.
-    pub async fn active_is_audio_stream(&self) -> bool {
-        let active_id = {
-            let st = self.state.lock().await;
-            st.active_id.clone()
-        };
-        if active_id.is_empty() {
-            return false;
-        }
-        self.platform.voice_inputs().iter().any(|input| {
-            let desc = input.descriptor();
-            desc.id == active_id && desc.kind == InputKind::AudioStream
-        })
-    }
-
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<()> {
         let _guard = self.switch_lock.lock().await;
-        let (prev, monitor) = {
+        let mut errors = Vec::new();
+        {
+            let mut capture = self.capture.lock().await;
+            if let Err(err) = self.stop_capture_locked(&mut capture, None).await {
+                errors.push(format!("capture: {err}"));
+            }
+        }
+        let (prev, prev_id, monitor) = {
             let mut st = self.state.lock().await;
             st.generation = st.generation.wrapping_add(1);
-            (st.active.take(), st.monitor_stop.take())
+            let prev = st.active.clone();
+            let prev_id = st.active_id.clone();
+            if prev.is_some() {
+                // Keep the provider registered across the stop await so a
+                // cancelled shutdown/standby call can still retry release.
+                st.recovery_required = Some(format!("正在停止语音输入 `{prev_id}`"));
+            }
+            (prev, prev_id, st.monitor_stop.take())
         };
         if let Some(stop) = monitor {
             let _ = stop.send(true);
         }
         if let Some(input) = prev {
-            let _ = input.stop().await;
+            match input.stop().await {
+                Err(err) => {
+                    let message = format!("input `{}`: {err}", input.descriptor().id);
+                    errors.push(message.clone());
+                    let mut st = self.state.lock().await;
+                    st.active = Some(input);
+                    st.active_id = prev_id;
+                    st.recovery_required = Some(message);
+                }
+                Ok(()) => {
+                    let mut st = self.state.lock().await;
+                    st.active = None;
+                    st.active_id.clear();
+                    st.detail.clear();
+                    st.recovery_required = None;
+                }
+            }
+        } else {
+            let mut st = self.state.lock().await;
+            st.active_id.clear();
+            st.detail.clear();
+            st.recovery_required = None;
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("释放语音输入资源失败: {}", errors.join("; "))
         }
     }
 }
@@ -594,6 +914,13 @@ mod tests {
     struct MockInput {
         desc: InputProviderDesc,
         fail_start: AtomicBool,
+        fail_stop: AtomicBool,
+        block_start: AtomicBool,
+        start_entered: tokio::sync::Notify,
+        start_release: tokio::sync::Notify,
+        block_stop: AtomicBool,
+        stop_entered: tokio::sync::Notify,
+        stop_release: tokio::sync::Notify,
         unhealthy: AtomicBool,
         starts: AtomicUsize,
         stops: AtomicUsize,
@@ -601,12 +928,27 @@ mod tests {
 
     impl MockInput {
         fn new(id: &str, fail_start: bool) -> Arc<Self> {
+            Self::with_kind(id, InputKind::Transcript, fail_start)
+        }
+
+        fn new_stream(id: &str, fail_start: bool) -> Arc<Self> {
+            Self::with_kind(id, InputKind::AudioStream, fail_start)
+        }
+
+        fn with_kind(id: &str, kind: InputKind, fail_start: bool) -> Arc<Self> {
             Arc::new(Self {
                 desc: InputProviderDesc {
                     id: id.to_string(),
-                    kind: InputKind::Transcript,
+                    kind,
                 },
                 fail_start: AtomicBool::new(fail_start),
+                fail_stop: AtomicBool::new(false),
+                block_start: AtomicBool::new(false),
+                start_entered: tokio::sync::Notify::new(),
+                start_release: tokio::sync::Notify::new(),
+                block_stop: AtomicBool::new(false),
+                stop_entered: tokio::sync::Notify::new(),
+                stop_release: tokio::sync::Notify::new(),
                 unhealthy: AtomicBool::new(false),
                 starts: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
@@ -621,6 +963,10 @@ mod tests {
         }
         async fn start(&self, _sink: InputSink, _params: serde_json::Value) -> Result<String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.block_start.load(Ordering::SeqCst) {
+                self.start_entered.notify_one();
+                self.start_release.notified().await;
+            }
             if self.fail_start.load(Ordering::SeqCst) {
                 bail!("mock start failed");
             }
@@ -628,6 +974,13 @@ mod tests {
         }
         async fn stop(&self) -> Result<()> {
             self.stops.fetch_add(1, Ordering::SeqCst);
+            if self.block_stop.load(Ordering::SeqCst) {
+                self.stop_entered.notify_one();
+                self.stop_release.notified().await;
+            }
+            if self.fail_stop.load(Ordering::SeqCst) {
+                bail!("mock stop failed");
+            }
             Ok(())
         }
         async fn health_check(&self) -> Result<()> {
@@ -722,7 +1075,7 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
-        router.shutdown().await;
+        router.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -758,6 +1111,460 @@ mod tests {
         assert_eq!(active, "log");
         assert!(detail.contains("crashed"));
         assert!(hook.stops.load(Ordering::SeqCst) >= 1);
-        router.shutdown().await;
+        router.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn audio_capture_reuses_active_stream_and_blocks_mode_switch() {
+        let pcm = MockInput::new_stream("pcm_uplink", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        assert_eq!(
+            router
+                .switch_mode(VoiceInputMode::AudioStream)
+                .await
+                .unwrap()
+                .0,
+            "pcm_uplink"
+        );
+        router
+            .start_audio_capture("session-1", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap();
+        // Reusing the active stream must not start the provider a second time.
+        assert_eq!(pcm.starts.load(Ordering::SeqCst), 1);
+        let err = router
+            .switch_mode(VoiceInputMode::Local)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("audio session"));
+        router.stop_audio_capture(Some("session-1")).await.unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 0);
+        router.stop_audio_capture(None).await.unwrap();
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dedicated_audio_capture_is_stopped_by_session() {
+        let pcm = MockInput::new_stream("pcm_uplink", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        router
+            .start_audio_capture("session-2", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap();
+        assert_eq!(pcm.starts.load(Ordering::SeqCst), 1);
+        let err = router
+            .switch_mode(VoiceInputMode::AudioStream)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("audio session"));
+        router.stop_audio_capture(Some("session-2")).await.unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 1);
+        router.stop_audio_capture(Some("session-2")).await.unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_capture_stop_keeps_lease_and_returns_error() {
+        let pcm = MockInput::new_stream("pcm_uplink", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        router
+            .start_audio_capture("session-fail", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap();
+        pcm.fail_stop.store(true, Ordering::SeqCst);
+
+        let err = router
+            .stop_audio_capture(Some("session-fail"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mock stop failed"));
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 1);
+        // The failed stop must not drop the lease: mode switches stay blocked
+        // and a later retry can still release the same provider.
+        let mode_err = router
+            .switch_mode(VoiceInputMode::Local)
+            .await
+            .unwrap_err();
+        assert!(mode_err.to_string().contains("audio session"));
+
+        pcm.fail_stop.store(false, Ordering::SeqCst);
+        router
+            .stop_audio_capture(Some("session-fail"))
+            .await
+            .unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 2);
+        router.stop_audio_capture(Some("session-fail")).await.unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn failed_capture_start_rollback_failure_keeps_recovery_lease() {
+        let pcm = MockInput::new_stream("pcm_uplink", true);
+        pcm.fail_stop.store(true, Ordering::SeqCst);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        let err = router
+            .start_audio_capture("session-rollback", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("回滚失败"), "{err}");
+        assert_eq!(pcm.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 1);
+        // The residual hardware lease blocks mode switches and cannot be
+        // forgotten by a no-op stop.
+        assert!(router
+            .switch_mode(VoiceInputMode::Local)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("audio session"));
+        pcm.fail_stop.store(false, Ordering::SeqCst);
+        router.stop_audio_capture(None).await.unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 2);
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_failed_capture_and_reports_error() {
+        let pcm = MockInput::new_stream("pcm_uplink", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        router
+            .start_audio_capture("session-shutdown", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap();
+        pcm.fail_stop.store(true, Ordering::SeqCst);
+        let err = router.shutdown().await.unwrap_err();
+        assert!(err.to_string().contains("mock stop failed"), "{err}");
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 1);
+        // Retry can still release the retained lease.
+        pcm.fail_stop.store(false, Ordering::SeqCst);
+        router.stop_audio_capture(None).await.unwrap();
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 2);
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_session_duplex_change_is_rejected() {
+        let pcm = MockInput::new_stream("pcm_uplink", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        router
+            .start_audio_capture("session-duplex", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap();
+        let err = router
+            .start_audio_capture("session-duplex", Some(xa_agent_protocol::AudioDuplex::Full))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("不能切换"), "{err}");
+        assert_eq!(pcm.starts.load(Ordering::SeqCst), 1);
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_capture_start_is_released_by_shutdown() {
+        let pcm = MockInput::new_stream("pcm_uplink", false);
+        pcm.block_start.store(true, Ordering::SeqCst);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![pcm.clone()],
+            auto: vec!["pcm_uplink"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        let entered = pcm.start_entered.notified();
+        tokio::pin!(entered);
+        let start_router = router.clone();
+        let task = tokio::spawn(async move {
+            start_router
+                .start_audio_capture("session-cancel", Some(xa_agent_protocol::AudioDuplex::Half))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), entered)
+            .await
+            .unwrap();
+        // Simulate disconnect aborting the command worker while start is awaiting.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        router.shutdown().await.unwrap();
+        assert_eq!(pcm.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(pcm.stops.load(Ordering::SeqCst), 1);
+        // The lease was released; a fresh start can proceed.
+        pcm.block_start.store(false, Ordering::SeqCst);
+        router
+            .start_audio_capture("session-retry", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap();
+        assert_eq!(pcm.starts.load(Ordering::SeqCst), 2);
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn normal_provider_rollback_failure_is_not_reused_as_capture() {
+        let hook = MockInput::new("hook", true);
+        hook.fail_stop.store(true, Ordering::SeqCst);
+        let log = MockInput::new("log", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![hook.clone(), log.clone()],
+            auto: vec!["hook", "log"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        let err = router.switch_mode(VoiceInputMode::Local).await.unwrap_err();
+        assert!(err.to_string().contains("failed to roll back"), "{err}");
+        let err = router
+            .start_audio_capture("session-recover", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("尚未恢复"), "{err}");
+        // Retrying shutdown releases the failed provider and restores normal use.
+        hook.fail_stop.store(false, Ordering::SeqCst);
+        router.shutdown().await.unwrap();
+        assert_eq!(hook.stops.load(Ordering::SeqCst), 2);
+        hook.fail_start.store(false, Ordering::SeqCst);
+        assert_eq!(
+            router.switch_mode(VoiceInputMode::Local).await.unwrap().0,
+            "hook"
+        );
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_provider_switch_keeps_provider_owned_for_shutdown() {
+        let hook = MockInput::new("hook", false);
+        let log = MockInput::new("log", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![hook.clone(), log.clone()],
+            auto: vec!["hook", "log"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform,
+            InputSink {
+                event_tx,
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        assert_eq!(
+            router.switch_mode(VoiceInputMode::Local).await.unwrap().0,
+            "hook"
+        );
+        hook.block_stop.store(true, Ordering::SeqCst);
+        let entered = hook.stop_entered.notified();
+        tokio::pin!(entered);
+        let switch_router = router.clone();
+        let task = tokio::spawn(async move { switch_router.switch_mode(VoiceInputMode::Local).await });
+        tokio::time::timeout(Duration::from_secs(1), entered)
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Ownership of the previous provider must survive cancellation and
+        // keep realtime capture blocked until a confirmed release.
+        let err = router
+            .start_audio_capture("session-after-cancel", Some(xa_agent_protocol::AudioDuplex::Half))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("尚未恢复"), "{err}");
+        hook.block_stop.store(false, Ordering::SeqCst);
+        router.shutdown().await.unwrap();
+        assert!(hook.stops.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            router.switch_mode(VoiceInputMode::Local).await.unwrap().0,
+            "hook"
+        );
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn standby_serializes_with_activate_and_blocks_on_failed_cleanup() {
+        use crate::transport::StandbyController;
+        let hook = MockInput::new("hook", false);
+        let platform = Arc::new(MockPlatform {
+            inputs: vec![hook.clone()],
+            auto: vec!["hook"],
+            fallbacks: vec![],
+            output: Arc::new(StubOutput(PcmStreamManager::new(None))),
+            media: Arc::new(StubMedia),
+        });
+        let (event_tx, _) = broadcast::channel(16);
+        let (audio_uplink_tx, _) = broadcast::channel(4);
+        let router = InputRouter::new(
+            platform.clone(),
+            InputSink {
+                event_tx: event_tx.clone(),
+                audio_uplink_tx,
+                dedup: SharedDialogDedup::new(),
+            },
+        );
+        let standby = StandbyController::new(
+            platform.clone(),
+            router,
+            event_tx,
+            Duration::from_millis(50),
+        );
+        standby.activate().await.unwrap();
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
+
+        // Hold hardware cleanup; Activate must wait instead of racing.
+        hook.block_stop.store(true, Ordering::SeqCst);
+        let entered = hook.stop_entered.notified();
+        tokio::pin!(entered);
+        let stdby_task = standby.clone();
+        let enter_task =
+            tokio::spawn(async move { stdby_task.enter_standby("test").await });
+        tokio::time::timeout(Duration::from_secs(1), entered)
+            .await
+            .unwrap();
+        let activate_standby = standby.clone();
+        let mut activate_task = tokio::spawn(async move { activate_standby.activate().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut activate_task)
+                .await
+                .is_err(),
+            "activate must wait for standby hardware cleanup"
+        );
+        assert_eq!(
+            hook.starts.load(Ordering::SeqCst),
+            1,
+            "activate must not restart input while old provider cleanup is in flight"
+        );
+        hook.block_stop.store(false, Ordering::SeqCst);
+        hook.stop_release.notify_one();
+        enter_task.await.unwrap().unwrap();
+        activate_task.await.unwrap().unwrap();
+        assert_eq!(hook.starts.load(Ordering::SeqCst), 2);
+
+        // Failed cleanup retains recovery state and blocks activation until a
+        // later standby succeeds.
+        hook.fail_stop.store(true, Ordering::SeqCst);
+        let err = standby.enter_standby("test-fail").await.unwrap_err();
+        assert!(err.to_string().contains("mock stop failed"), "{err}");
+        let err = standby.activate().await.unwrap_err();
+        assert!(err.to_string().contains("尚未恢复"), "{err}");
+        hook.fail_stop.store(false, Ordering::SeqCst);
+        standby.enter_standby("test-retry").await.unwrap();
+        standby.activate().await.unwrap();
+        standby.enter_standby("test-done").await.unwrap();
+    }
+
 }

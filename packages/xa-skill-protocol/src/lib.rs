@@ -399,6 +399,68 @@ pub struct EventInvokeRequest {
     pub status: PlaybackStatus,
 }
 
+/// Canonical audio format description exchanged on the realtime audio WebSocket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioStreamFormat {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub format: String,
+}
+
+/// Control messages sent by the core to a skill's `/invoke/audio` WebSocket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AudioSessionServerMessage {
+    #[serde(rename = "session.start")]
+    SessionStart {
+        session_id: String,
+        device_id: String,
+        #[serde(default)]
+        dialog_id: Option<String>,
+        duplex: AudioDuplex,
+        input: AudioStreamFormat,
+        output: AudioStreamFormat,
+    },
+}
+
+fn default_audio_output_sample_rate() -> u32 {
+    24_000
+}
+
+fn default_audio_output_channels() -> u8 {
+    1
+}
+
+fn default_audio_output_format() -> String {
+    "S16_LE".to_string()
+}
+
+/// Control messages sent by a skill over `/invoke/audio`. Binary frames carry PCM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AudioSessionClientMessage {
+    #[serde(rename = "audio.output.config")]
+    OutputConfig {
+        #[serde(default = "default_audio_output_sample_rate")]
+        sample_rate: u32,
+        #[serde(default = "default_audio_output_channels")]
+        channels: u8,
+        #[serde(default = "default_audio_output_format")]
+        format: String,
+    },
+    #[serde(rename = "audio.output.done", alias = "playback.done")]
+    OutputDone,
+    #[serde(rename = "audio.output.cancel", alias = "playback.cancel")]
+    OutputCancel,
+    #[serde(rename = "session.end", alias = "session.stop")]
+    SessionEnd,
+    #[serde(rename = "error")]
+    Error {
+        #[serde(default)]
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CronInvokeRequest {
     pub cron_id: String,
@@ -891,6 +953,87 @@ mod tests {
             r#"{"device_id":"d","actions":[{"type":"pause"}],"force":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn audio_session_control_messages_roundtrip() {
+        use serde_json::json;
+        let start = AudioSessionServerMessage::SessionStart {
+            session_id: "as-1".into(),
+            device_id: "dev-1".into(),
+            dialog_id: Some("dlg-1".into()),
+            duplex: AudioDuplex::Half,
+            input: AudioStreamFormat {
+                sample_rate: 16_000,
+                channels: 1,
+                format: "S16_LE".into(),
+            },
+            output: AudioStreamFormat {
+                sample_rate: 24_000,
+                channels: 1,
+                format: "S16_LE".into(),
+            },
+        };
+        let value = serde_json::to_value(&start).unwrap();
+        assert_eq!(value["type"], "session.start");
+        assert_eq!(value["duplex"], "half");
+        assert_eq!(value["input"]["sample_rate"], 16_000);
+        assert_eq!(
+            serde_json::from_value::<AudioSessionServerMessage>(value).unwrap(),
+            start
+        );
+
+        let config: AudioSessionClientMessage = serde_json::from_value(json!({
+            "type": "audio.output.config",
+            "sample_rate": 24000,
+            "channels": 1,
+            "format": "S16_LE"
+        }))
+        .unwrap();
+        assert_eq!(
+            config,
+            AudioSessionClientMessage::OutputConfig {
+                sample_rate: 24_000,
+                channels: 1,
+                format: "S16_LE".into(),
+            }
+        );
+        for raw in [
+            json!({"type": "audio.output.done"}),
+            json!({"type": "playback.done"}),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<AudioSessionClientMessage>(raw).unwrap(),
+                AudioSessionClientMessage::OutputDone
+            );
+        }
+        for raw in [
+            json!({"type": "audio.output.cancel"}),
+            json!({"type": "playback.cancel"}),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<AudioSessionClientMessage>(raw).unwrap(),
+                AudioSessionClientMessage::OutputCancel
+            );
+        }
+        for raw in [
+            json!({"type": "session.end"}),
+            json!({"type": "session.stop"}),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<AudioSessionClientMessage>(raw).unwrap(),
+                AudioSessionClientMessage::SessionEnd
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<AudioSessionClientMessage>(
+                json!({"type": "error", "message": "boom"})
+            )
+            .unwrap(),
+            AudioSessionClientMessage::Error {
+                message: "boom".into(),
+            }
+        );
     }
 }
 

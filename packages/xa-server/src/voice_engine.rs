@@ -22,6 +22,8 @@ const OUTBOUND_CAP: usize = 128;
 #[derive(Debug, Clone, Serialize)]
 pub struct UplinkStreamInfo {
     pub device_id: String,
+    pub connection_generation: u64,
+    pub stream_generation: u64,
     pub stream_id: u32,
     pub sample_rate: u32,
     pub channels: u8,
@@ -181,7 +183,7 @@ impl VoiceEngineBridge {
         backend: &dyn xa_backend::SpeakerBackend,
         reset_when_disabled: bool,
     ) {
-        if backend.mode() != xa_skill_protocol::BackendKind::Agent || !backend.is_online() {
+        if !backend.backend_capabilities().input_mode_control || !backend.is_online() {
             return;
         }
         let enabled = self
@@ -214,9 +216,21 @@ impl VoiceEngineBridge {
     }
 
     pub async fn sync_input_modes(&self) {
-        let backends = self.devices.online_backends();
-        for backend in backends {
-            self.apply_input_mode(backend.as_ref(), true).await;
+        let device_ids: Vec<String> = self
+            .devices
+            .list_devices()
+            .into_iter()
+            .map(|device| device.device_id)
+            .collect();
+        for device_id in device_ids {
+            let lock = self.devices.binding_lock(&device_id);
+            let _guard = lock.lock().await;
+            let Some(backend) = self.devices.get_backend(&device_id) else {
+                continue;
+            };
+            if backend.is_online() {
+                self.apply_input_mode(backend.as_ref(), true).await;
+            }
         }
     }
 
@@ -264,14 +278,17 @@ impl VoiceEngineBridge {
     pub fn on_uplink_start(
         &self,
         device_id: String,
-        stream_id: u32,
+        stream: crate::audio_bus::AudioStreamKey,
         sample_rate: u32,
         channels: u8,
         format: String,
         s32_shift: u8,
     ) {
+        let stream_id = stream.stream_id;
         let info = UplinkStreamInfo {
             device_id: device_id.clone(),
+            connection_generation: stream.connection_generation.get(),
+            stream_generation: stream.stream_generation,
             stream_id,
             sample_rate,
             channels,
@@ -287,6 +304,8 @@ impl VoiceEngineBridge {
             "type": "uplink_start",
             "device_id": device_id,
             "stream_id": stream_id,
+            "connection_generation": stream.connection_generation.get(),
+            "stream_generation": stream.stream_generation,
             "sample_rate": sample_rate,
             "channels": channels,
             "format": format,
@@ -295,14 +314,25 @@ impl VoiceEngineBridge {
         self.try_send_text(msg.to_string());
     }
 
-    pub fn on_uplink_frame(&self, device_id: &str, stream_id: u32, payload: &[u8]) {
+    pub fn on_uplink_frame(
+        &self,
+        device_id: &str,
+        stream: crate::audio_bus::AudioStreamKey,
+        payload: &[u8],
+    ) {
+        let stream_id = stream.stream_id;
         {
             let mut map = self.uplinks.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = map.get_mut(device_id) {
-                if entry.stream_id == stream_id {
-                    entry.frames_forwarded = entry.frames_forwarded.saturating_add(1);
-                }
+            let Some(entry) = map.get_mut(device_id) else {
+                return;
+            };
+            if entry.connection_generation != stream.connection_generation.get()
+                || entry.stream_generation != stream.stream_generation
+                || entry.stream_id != stream_id
+            {
+                return;
             }
+            entry.frames_forwarded = entry.frames_forwarded.saturating_add(1);
         }
         if !self.connected.load(Ordering::Relaxed) {
             return;
@@ -318,12 +348,26 @@ impl VoiceEngineBridge {
         }
     }
 
-    pub fn on_uplink_stop(&self, device_id: &str, stream_id: u32) {
-        {
+    pub fn on_uplink_stop(
+        &self,
+        device_id: &str,
+        stream: crate::audio_bus::AudioStreamKey,
+    ) {
+        let stream_id = stream.stream_id;
+        let removed = {
             let mut map = self.uplinks.write().unwrap_or_else(|e| e.into_inner());
-            if map.get(device_id).map(|u| u.stream_id) == Some(stream_id) {
-                map.remove(device_id);
+            if map.get(device_id).is_some_and(|u| {
+                u.connection_generation == stream.connection_generation.get()
+                    && u.stream_generation == stream.stream_generation
+                    && u.stream_id == stream_id
+            }) {
+                map.remove(device_id).is_some()
+            } else {
+                false
             }
+        };
+        if !removed {
+            return;
         }
         let msg = serde_json::json!({
             "type": "uplink_stop",
@@ -333,10 +377,16 @@ impl VoiceEngineBridge {
         self.try_send_text(msg.to_string());
     }
 
-    pub fn on_device_disconnected(&self, device_id: &str) {
+    pub fn on_device_disconnected(&self, device_id: &str, connection: xa_backend::ConnectionId) {
         let removed = {
             let mut map = self.uplinks.write().unwrap_or_else(|e| e.into_inner());
-            map.remove(device_id)
+            if map.get(device_id).is_some_and(|info| {
+                info.connection_generation == connection.get()
+            }) {
+                map.remove(device_id)
+            } else {
+                None
+            }
         };
         if let Some(info) = removed {
             let msg = serde_json::json!({
@@ -637,6 +687,42 @@ impl VoiceEngineBridge {
     }
 }
 
+impl crate::audio_bus::AudioConsumer for VoiceEngineBridge {
+    fn name(&self) -> &'static str {
+        "voice_engine"
+    }
+
+    fn on_uplink_start(&self, device_id: &str, stream: crate::audio_bus::AudioStreamKey) {
+        VoiceEngineBridge::on_uplink_start(
+            self,
+            device_id.to_string(),
+            stream,
+            16_000,
+            1,
+            "S16_LE".to_string(),
+            0,
+        );
+    }
+
+    fn on_uplink_frame(
+        &self,
+        device_id: &str,
+        stream: crate::audio_bus::AudioStreamKey,
+        _sequence: u64,
+        pcm: &[u8],
+    ) {
+        VoiceEngineBridge::on_uplink_frame(self, device_id, stream, pcm);
+    }
+
+    fn on_uplink_stop(&self, device_id: &str, stream: crate::audio_bus::AudioStreamKey) {
+        VoiceEngineBridge::on_uplink_stop(self, device_id, stream);
+    }
+
+    fn on_device_disconnected(&self, device_id: &str, connection: xa_backend::ConnectionId) {
+        VoiceEngineBridge::on_device_disconnected(self, device_id, connection);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,7 +786,7 @@ async fn play_chime_pcm(backend: Arc<dyn xa_backend::SpeakerBackend>, pcm: Vec<u
         interrupt_first: false,
     };
     match backend.open_pcm_stream(params).await {
-        Ok(stream) => {
+        Ok(mut stream) => {
             if let Err(err) = stream.write_chunk(pcm).await {
                 debug!(error = %err, "failed to write chime PCM");
             }

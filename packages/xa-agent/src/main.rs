@@ -63,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
         audio_uplink_tx: audio_uplink_tx.clone(),
         dedup: SharedDialogDedup::new(),
     };
-    let inputs = InputRouter::new(Arc::clone(&platform), sink.clone());
+    let inputs = InputRouter::new(Arc::clone(&platform), sink);
     let standby = StandbyController::new(
         Arc::clone(&platform),
         inputs.clone(),
@@ -73,7 +73,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Ensure no stale bind mounts or hook files remain from a previous crash on boot;
     // xa-agent starts in zero-footprint standby and waits for Activate.
-    standby.enter_standby("initial startup standby").await;
+    if let Err(err) = standby.enter_standby("initial startup standby").await {
+        tracing::warn!(error = %err, "initial standby cleanup failed");
+    }
 
     let runtime = AgentRuntime {
         config: Arc::clone(&config),
@@ -83,8 +85,6 @@ async fn main() -> anyhow::Result<()> {
         standby: Arc::clone(&standby),
         event_tx: event_tx.clone(),
         audio_uplink_tx,
-        input_sink: sink,
-        audio_capture: Arc::new(tokio::sync::Mutex::new(None)),
         shutdown_tx: shutdown_tx.clone(),
         shutdown: shutdown_rx.clone(),
     };
@@ -94,7 +94,9 @@ async fn main() -> anyhow::Result<()> {
     info!("received shutdown signal, disconnecting and cleaning up");
 
     let _ = shutdown_tx.send(true);
-    standby.enter_standby("agent shutdown").await;
+    if let Err(err) = standby.enter_standby("agent shutdown").await {
+        tracing::warn!(error = %err, "agent shutdown cleanup failed");
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     info!("xa-agent exited cleanly");

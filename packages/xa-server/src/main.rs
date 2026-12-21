@@ -13,6 +13,7 @@ mod skills;
 mod speaker;
 mod store;
 mod voice_engine;
+mod voice_plan;
 mod web;
 mod xiaomi_cloud;
 
@@ -31,7 +32,7 @@ use tracing_subscriber::EnvFilter;
 use xa_agent_protocol::{DialogPhase, PlaybackStatus};
 use xa_backend::BackendEvent;
 use xa_skill_protocol::{
-    BackendKind, EventInvokeRequest, VoiceAction, VoiceInvokeRequest, VoiceInvokeResponse,
+    BackendKind, EventInvokeRequest, VoiceInvokeRequest, VoiceInvokeResponse,
 };
 
 use crate::api::{build_router, AppState};
@@ -81,9 +82,6 @@ async fn main() -> Result<()> {
         sse_tx.clone(),
     )?;
     let audio_bus = Arc::new(crate::audio_bus::AudioBus::new());
-    let audio_sessions = Arc::new(crate::audio_session::AudioSessionManager::new(
-        audio_bus.clone(),
-    ));
     let xiaomi_cloud =
         crate::xiaomi_cloud::XiaomiCloudManager::new(store.clone(), devices.clone())?;
 
@@ -104,10 +102,13 @@ async fn main() -> Result<()> {
         sse_tx.clone(),
     )?;
     let playback = PlaybackCoordinator::new(skills.clone());
-    let speaker_runtime = Arc::new(SpeakerRuntime::with_playback(
-        store.clone(),
-        Some(playback.clone()),
-    )?);
+    let audio_sessions = Arc::new(crate::audio_session::AudioSessionRouter::new());
+    audio_bus.register_consumer(audio_sessions.clone());
+    audio_bus.register_consumer(voice_engine.clone());
+    let speaker_runtime = Arc::new(
+        SpeakerRuntime::with_playback(store.clone(), Some(playback.clone()))?
+            .with_realtime_audio(audio_bus.clone(), audio_sessions.clone()),
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -126,7 +127,6 @@ async fn main() -> Result<()> {
         skills: skills.clone(),
 
         voice_engine: voice_engine.clone(),
-        audio_sessions: audio_sessions.clone(),
         audio_bus: audio_bus.clone(),
         xiaomi_cloud: xiaomi_cloud.clone(),
         log_hub: log_hub.clone(),
@@ -184,11 +184,210 @@ async fn main() -> Result<()> {
     if let Err(error) = cron_worker.await {
         warn!(%error, "skill cron worker failed");
     }
-    state.audio_sessions.stop_all();
+    state.speaker_runtime.stop_all_realtime().await;
     skills.shutdown_all().await;
     devices.shutdown_all();
     info!("xa-server stopped cleanly");
     Ok(())
+}
+
+impl AppState {
+    /// Reconciles the server-side connection binding with the currently active
+    /// backend. This is the single path used by Connected/Disconnected events,
+    /// mode switches and broadcast-lag recovery, so transport identity cannot
+    /// diverge between AudioBus, SpeakerRuntime and the device actor. Agent
+    /// activation and input/trigger configuration run under the same per-device
+    /// binding lock, so an old background activation can never cross a mode
+    /// switch and re-enable hardware after the device moved to Cloud.
+    pub(crate) async fn reconcile_device_binding(&self, device_id: &str) {
+        let lock = self.devices.binding_lock(device_id);
+        let _guard = lock.lock().await;
+        self.reconcile_device_binding_locked(device_id).await;
+    }
+
+    async fn reconcile_device_binding_locked(&self, device_id: &str) {
+        let backend = self.devices.get_backend(device_id);
+        let snapshot = backend.as_ref().map(|b| b.binding_snapshot());
+        sync_backend_binding_locked(
+            &self.audio_bus,
+            &self.speaker_runtime,
+            device_id,
+            backend.as_ref(),
+            snapshot.as_ref(),
+        )
+        .await;
+        let Some(backend) = backend else {
+            return;
+        };
+        let caps = backend.backend_capabilities();
+        if !snapshot
+            .as_ref()
+            .is_some_and(|s| s.online && s.connection.is_some())
+        {
+            return;
+        }
+        if caps.managed_activation {
+            if let Err(err) = backend.activate().await {
+                tracing::warn!(
+                    category = "connection",
+                    backend = backend.mode().as_str(),
+                    event_name = "agent.failed",
+                    %device_id,
+                    %err,
+                    "音箱助手激活失败"
+                );
+                return;
+            }
+        }
+        // The backend already chose its automatic local-transcript chain on
+        // activation; only override when xa-voice audio forwarding is on.
+        if caps.input_mode_control {
+            self.voice_engine
+                .apply_input_mode(backend.as_ref(), false)
+                .await;
+        }
+        if caps.voice_triggers {
+            let (keywords, regex) = self.skills.collect_specific_preempt_triggers().await;
+            if let Err(err) = backend.sync_voice_triggers(keywords, regex).await {
+                tracing::debug!(
+                    %device_id,
+                    error = %err,
+                    "failed to sync voice triggers on connect"
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn reconcile_all_device_bindings(&self) {
+        for device in self.devices.list_devices() {
+            self.reconcile_device_binding(&device.device_id).await;
+        }
+    }
+
+    /// Runs a full device mode switch as one serialized transaction. The task
+    /// owns BeginModeSwitch/EndModeSwitch so dropping the HTTP request cannot
+    /// leave the speaker actor switching forever; cleanup failures abort the
+    /// switch and remain visible through the actor's recovery state.
+    pub(crate) async fn switch_device_mode_transaction(
+        &self,
+        device_id: &str,
+        target_mode: BackendKind,
+    ) -> Result<xa_skill_protocol::CoreDeviceSummary> {
+        let state = self.clone();
+        let device_id = device_id.to_string();
+        match tokio::spawn(async move {
+            state
+                .switch_device_mode_inner(&device_id, target_mode)
+                .await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => Err(anyhow::anyhow!("设备模式切换任务异常退出: {err}")),
+        }
+    }
+
+    async fn switch_device_mode_inner(
+        &self,
+        device_id: &str,
+        target_mode: BackendKind,
+    ) -> Result<xa_skill_protocol::CoreDeviceSummary> {
+        let lock = self.devices.binding_lock(device_id);
+        let _guard = lock.lock().await;
+        if let Some(current) = self
+            .devices
+            .get_summary(device_id)
+            .filter(|d| d.mode == target_mode)
+        {
+            return Ok(current);
+        }
+        self.devices
+            .validate_mode_switch(device_id, target_mode.clone())?;
+        let begin = self.speaker_runtime.begin_device_switch(device_id).await;
+        let result = match begin {
+            Ok(()) => match self
+                .devices
+                .switch_device_mode(device_id, target_mode)
+                .await
+            {
+                Ok(summary) => {
+                    self.reconcile_device_binding_locked(device_id).await;
+                    Ok(summary)
+                }
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        self.speaker_runtime.end_device_switch(device_id).await;
+        result
+    }
+
+    async fn on_connected_lifecycle(
+        &self,
+        device_id: &str,
+        source: BackendKind,
+        connection_generation: xa_backend::ConnectionId,
+    ) {
+        let lock = self.devices.binding_lock(device_id);
+        let _guard = lock.lock().await;
+        let Some(backend) = self.devices.get_backend(device_id) else {
+            return;
+        };
+        if backend.mode() != source || !backend.backend_capabilities().persistent_session {
+            return;
+        }
+        let snapshot = backend.binding_snapshot();
+        if !snapshot.online
+            || !snapshot.connection.is_some()
+            || snapshot.connection != connection_generation
+        {
+            return;
+        }
+        self.reconcile_device_binding_locked(device_id).await;
+    }
+}
+
+#[cfg(test)]
+async fn sync_backend_binding(
+    audio_bus: &crate::audio_bus::AudioBus,
+    speaker_runtime: &SpeakerRuntime,
+    device_id: &str,
+    backend: Option<Arc<dyn xa_backend::SpeakerBackend>>,
+) -> Option<xa_backend::ConnectionId> {
+    let snapshot = backend.as_ref().map(|b| b.binding_snapshot());
+    sync_backend_binding_locked(
+        audio_bus,
+        speaker_runtime,
+        device_id,
+        backend.as_ref(),
+        snapshot.as_ref(),
+    )
+    .await
+}
+
+async fn sync_backend_binding_locked(
+    audio_bus: &crate::audio_bus::AudioBus,
+    speaker_runtime: &SpeakerRuntime,
+    device_id: &str,
+    backend: Option<&Arc<dyn xa_backend::SpeakerBackend>>,
+    snapshot: Option<&xa_backend::BackendBindingSnapshot>,
+) -> Option<xa_backend::ConnectionId> {
+    if backend.is_none() {
+        audio_bus.on_device_disconnected(device_id, None);
+        speaker_runtime.disconnect_device(device_id).await;
+        return None;
+    }
+    if let Some(snapshot) = snapshot.filter(|s| s.online && s.connection.is_some()) {
+        audio_bus.on_device_connected(device_id, snapshot.connection);
+        audio_bus.reconcile_uplink(device_id, snapshot.connection, snapshot.uplink.as_ref());
+        speaker_runtime
+            .connection_established(device_id, snapshot.connection)
+            .await;
+        return Some(snapshot.connection);
+    }
+    audio_bus.on_device_disconnected(device_id, None);
+    speaker_runtime.disconnect_device(device_id).await;
+    None
 }
 
 async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<BackendEvent>) {
@@ -198,6 +397,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 device_id,
                 info,
                 source,
+                connection_generation,
             }) => {
                 let Some(backend) = state.devices.get_backend(&device_id) else {
                     continue;
@@ -211,8 +411,13 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     });
                     continue;
                 }
-                if source == BackendKind::Agent {
-                    state.speaker_runtime.remove(&device_id).await;
+                let caps = backend.backend_capabilities();
+                if backend.connection_id() != connection_generation
+                    || (caps.persistent_session && !backend.is_online())
+                {
+                    // A newer connection already replaced this event, or the
+                    // session has not completed Hello yet.
+                    continue;
                 }
                 info!(category="connection",event_name="speaker.connected",backend=source.as_str(),%device_id, model = %info.model, "音箱已连接");
                 let backend = state.devices.get_backend(&device_id);
@@ -229,43 +434,40 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                         .is_some_and(|d| d.is_online()),
                     playback_status: status,
                 });
-                if let Some(drv) = backend {
-                    let skills = state.skills.clone();
-                    let voice_engine = state.voice_engine.clone();
-                    tokio::spawn(async move {
-                        if drv.mode() == BackendKind::Agent {
-                            if let Err(err) = drv.activate().await {
-                                tracing::warn!(category="connection",backend="agent",event_name="agent.failed",%device_id,%err,"音箱助手激活失败");
-                                return;
-                            }
-                            // Agent already chose its automatic local-transcript chain on
-                            // activation; only override when xa-voice audio forwarding is on.
-                            voice_engine.apply_input_mode(drv.as_ref(), false).await;
-                        }
-                        let (keywords, regex) = skills.collect_specific_preempt_triggers().await;
-                        if let Err(err) = drv.sync_voice_triggers(keywords, regex).await {
-                            tracing::debug!(
-                                %device_id,
-                                error = %err,
-                                "failed to sync voice triggers on connect"
-                            );
-                        }
-                    });
-                }
+                let lifecycle_state = state.clone();
+                let lifecycle_device = device_id.clone();
+                tokio::spawn(async move {
+                    lifecycle_state
+                        .on_connected_lifecycle(&lifecycle_device, source, connection_generation)
+                        .await;
+                });
             }
-            Ok(BackendEvent::Disconnected { device_id }) => {
-                if state
-                    .devices
-                    .get_backend(&device_id)
-                    .is_some_and(|d| d.mode() != BackendKind::Agent || d.is_online())
-                {
-                    continue;
+            Ok(BackendEvent::Disconnected {
+                source,
+                device_id,
+                connection_generation,
+            }) => {
+                let backend = state.devices.get_backend(&device_id);
+                if let Some(current) = backend.as_ref() {
+                    let caps = current.backend_capabilities();
+                    if current.mode() != source || !caps.persistent_session {
+                        continue;
+                    }
+                    let current_generation = current.connection_id();
+                    if current_generation.is_some() && current_generation != connection_generation {
+                        // A newer connection already replaced this one; its
+                        // Connected event owns lifecycle reset.
+                        continue;
+                    }
                 }
-                info!(category="connection",event_name="speaker.offline",backend="agent",%device_id, "音箱已离线");
-                state.speaker_runtime.remove(&device_id).await;
-                state.audio_bus.on_device_disconnected(&device_id);
-                state.audio_sessions.stop(&device_id);
-                state.voice_engine.on_device_disconnected(&device_id);
+                info!(category="connection",event_name="speaker.offline",backend=source.as_str(),%device_id, "音箱已离线");
+                let lifecycle_state = state.clone();
+                let lifecycle_device = device_id.clone();
+                tokio::spawn(async move {
+                    lifecycle_state
+                        .reconcile_device_binding(&lifecycle_device)
+                        .await;
+                });
                 let _ = state.sse_tx.send(SseEvent::DeviceStatus {
                     change: DeviceChange::Connection,
                     device_id,
@@ -451,6 +653,8 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
             }
             Ok(BackendEvent::AudioUplinkStart {
                 device_id,
+                connection_generation,
+                stream_generation,
                 stream_id,
                 sample_rate,
                 channels,
@@ -465,50 +669,45 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     %format,
                     "speaker audio uplink started"
                 );
-                state.audio_bus.on_uplink_start(
+                state.audio_bus.on_uplink_start_with_generation(
                     &device_id,
+                    connection_generation,
+                    stream_generation,
                     stream_id,
                     sample_rate,
                     channels,
                     format.clone(),
                     s32_shift,
                 );
-                state.audio_sessions.on_uplink_start(&device_id, stream_id);
-                state.voice_engine.on_uplink_start(
-                    device_id,
-                    stream_id,
-                    16_000,
-                    1,
-                    "S16_LE".to_string(),
-                    0,
-                );
             }
             Ok(BackendEvent::AudioUplinkFrame {
                 device_id,
+                connection_generation,
+                stream_generation,
                 stream_id,
                 payload,
             }) => {
-                if let Some(frame) = state
-                    .audio_bus
-                    .process_uplink_frame(&device_id, stream_id, &payload)
-                    .await
-                {
-                    state
-                        .audio_sessions
-                        .on_uplink_frame(&frame.device_id, frame.stream_id, &frame.pcm);
-                    state
-                        .voice_engine
-                        .on_uplink_frame(&frame.device_id, frame.stream_id, &frame.pcm);
-                }
+                state.audio_bus.submit_uplink_frame(
+                    &device_id,
+                    connection_generation,
+                    stream_generation,
+                    stream_id,
+                    payload,
+                );
             }
             Ok(BackendEvent::AudioUplinkStop {
                 device_id,
+                connection_generation,
+                stream_generation,
                 stream_id,
             }) => {
                 info!(category="conversation",%device_id, stream_id, "speaker audio uplink stopped");
-                state.audio_bus.on_uplink_stop(&device_id, stream_id);
-                state.audio_sessions.on_uplink_stop(&device_id, stream_id);
-                state.voice_engine.on_uplink_stop(&device_id, stream_id);
+                state.audio_bus.on_uplink_stop_with_generation(
+                    &device_id,
+                    connection_generation,
+                    stream_id,
+                    stream_generation,
+                );
             }
             Ok(BackendEvent::PreemptEvent {
                 counts,
@@ -554,7 +753,14 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 });
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!(dropped = n, "backend event loop lagged");
+                warn!(
+                    dropped = n,
+                    "backend event loop lagged; reconciling device connections from backend state"
+                );
+                let reconcile_state = state.clone();
+                tokio::spawn(async move {
+                    reconcile_state.reconcile_all_device_bindings().await;
+                });
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -675,10 +881,6 @@ async fn handle_voice_command(
         xa_log::set("session_id", session_id.clone());
     }
     notify_received(&session_id);
-    if state.audio_sessions.is_active(&device_id) {
-        info!(category="conversation", event_name="audio_session.interrupted", %device_id, "新语音指令结束当前双向音频会话");
-        state.audio_sessions.stop(&device_id);
-    }
     info!(category="conversation",event_name="dialog.started",in_session,%text,%voiceprint_name,"收到语音指令");
     let mut turn = TurnLog(Some(xa_log::current()));
     // Notify speaker early when a concrete skill trigger or active session matches (each platform
@@ -739,112 +941,30 @@ async fn handle_voice_command(
     let mut reply = None;
     let mut failed = false;
     let VoiceInvokeResponse { handled, actions } = response;
-    if handled && actions.len() == 1 && matches!(actions[0], VoiceAction::OpenAudioSession {}) {
-        let result = match access.as_ref() {
-            Some(caller) if caller.allows("realtime_audio") => match backend.as_ref() {
-                Some(backend) => {
-                    state
-                        .audio_sessions
-                        .start(
-                            device_id.clone(),
-                            Some(dialog_id.clone()),
-                            session_id.clone(),
-                            caller.id.clone(),
-                            caller.addr.clone(),
-                            caller.secret.clone(),
-                            backend.clone(),
-                        )
-                        .await
-                }
-                None => Err(anyhow::anyhow!("音箱不在线")),
-            },
-            Some(caller) => Err(anyhow::anyhow!(
-                "技能 `{}` 缺少 realtime_audio 权限，请在设备权限设置中授权",
-                caller.id
-            )),
-            None => Err(anyhow::anyhow!("缺少技能调用方身份")),
-        };
-        match result {
-            Ok(()) => {
-                sessions
-                    .end(&device_id, backend.clone(), "audio_session")
-                    .await;
-                if let Some(drv) = backend.as_ref() {
-                    let _ = drv.dialog_finished(dialog_id.clone(), true).await;
-                    let _ = drv
-                        .set_indicator(xa_agent_protocol::IndicatorState::Listening)
-                        .await;
-                }
-                info!(
-                    category = "conversation",
-                    event_name = "dialog.audio_session",
-                    %device_id,
-                    %session_id,
-                    %dialog_id,
-                    "技能已开启双向音频会话"
-                );
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let _ = state.sse_tx.send(SseEvent::VoiceActivity {
-                    failed: false,
-                    session_id,
-                    device_id,
-                    dialog_id,
-                    text,
-                    voiceprint_name,
-                    matched_skill,
-                    handled: true,
-                    reply: None,
-                    elapsed_ms,
-                });
-            }
-            Err(err) => {
-                warn!(
-                    category = "conversation",
-                    event_name = "dialog.error",
-                    %device_id,
-                    error = %err,
-                    "开启双向音频会话失败"
-                );
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let _ = state.sse_tx.send(SseEvent::VoiceActivity {
-                    failed: true,
-                    session_id,
-                    device_id,
-                    dialog_id,
-                    text,
-                    voiceprint_name,
-                    matched_skill,
-                    handled: true,
-                    reply: Some(format!("无法开启实时音频会话：{err}")),
-                    elapsed_ms,
-                });
-            }
-        }
-        return;
-    }
-    let mut steps = Vec::new();
-    if handled && !actions.is_empty() {
+    let plan = if handled && !actions.is_empty() {
         match access.as_ref() {
-            Some(caller) => {
-                match state
-                    .skills
-                    .expand_voice_actions(caller, actions, &req_for_expand)
-                    .await
-                {
-                    Ok(expanded) => steps = expanded,
-                    Err(err) => {
-                        failed = true;
-                        warn!(
-                            category = "conversation",
-                            event_name = "dialog.error",
-                            %device_id,
-                            %dialog_id,
-                            error = %format!("{err:#}"),
-                            "技能编排展开失败"
-                        );
-                    }
+            Some(caller) => match crate::voice_plan::VoicePlan::prepare(
+                &state.skills,
+                caller,
+                actions,
+                &req_for_expand,
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(err) => {
+                    failed = true;
+                    warn!(
+                        category = "conversation",
+                        event_name = "dialog.error",
+                        %device_id,
+                        %dialog_id,
+                        error = %format!("{err:#}"),
+                        "技能编排展开失败"
+                    );
+                    crate::voice_plan::VoicePlan::Actions(Vec::new())
                 }
-            }
+            },
             None => {
                 failed = true;
                 warn!(
@@ -854,9 +974,97 @@ async fn handle_voice_command(
                     %dialog_id,
                     "技能动作缺少调用方身份"
                 );
+                crate::voice_plan::VoicePlan::Actions(Vec::new())
             }
         }
-    }
+    } else {
+        crate::voice_plan::VoicePlan::Actions(Vec::new())
+    };
+    let steps = match plan {
+        crate::voice_plan::VoicePlan::Realtime { owner } => {
+            let result = match backend.as_ref() {
+                Some(backend) if owner.allows("realtime_audio") => {
+                    speaker
+                        .realtime_start(crate::audio_session::RealtimeSessionRequest {
+                            device_id: device_id.clone(),
+                            dialog_id: Some(dialog_id.clone()),
+                            session_id: session_id.clone(),
+                            skill: owner,
+                            backend: backend.clone(),
+                        })
+                        .await
+                }
+                Some(_) => Err(anyhow::anyhow!(
+                    "技能 `{}` 缺少 realtime_audio 权限，请在设备权限设置中授权",
+                    owner.id
+                )),
+                None => Err(anyhow::anyhow!("音箱不在线")),
+            };
+            match result {
+                Ok(()) => {
+                    sessions
+                        .end(&device_id, backend.clone(), "audio_session")
+                        .await;
+                    if let Some(drv) = backend.as_ref() {
+                        let _ = drv.dialog_finished(dialog_id.clone(), true).await;
+                    }
+                    info!(
+                        category = "conversation",
+                        event_name = "dialog.audio_session",
+                        %device_id,
+                        %session_id,
+                        %dialog_id,
+                        "技能已开启双向音频会话"
+                    );
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let _ = state.sse_tx.send(SseEvent::VoiceActivity {
+                        failed: false,
+                        session_id,
+                        device_id,
+                        dialog_id,
+                        text,
+                        voiceprint_name,
+                        matched_skill,
+                        handled: true,
+                        reply: None,
+                        elapsed_ms,
+                    });
+                }
+                Err(err) => {
+                    // Startup may fail after early claim paused background media.
+                    if let Some(drv) = backend.as_ref() {
+                        playback.end_foreground_dialog(
+                            &device_id,
+                            &dialog_id,
+                            Some(drv.clone()),
+                        );
+                    }
+                    warn!(
+                        category = "conversation",
+                        event_name = "dialog.error",
+                        %device_id,
+                        error = %err,
+                        "开启双向音频会话失败"
+                    );
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let _ = state.sse_tx.send(SseEvent::VoiceActivity {
+                        failed: true,
+                        session_id,
+                        device_id,
+                        dialog_id,
+                        text,
+                        voiceprint_name,
+                        matched_skill,
+                        handled: true,
+                        reply: Some(format!("无法开启实时音频会话：{err}")),
+                        elapsed_ms,
+                    });
+                }
+            }
+            return;
+        }
+        crate::voice_plan::VoicePlan::Actions(steps) => steps,
+    };
     let expect_reply = steps
         .last()
         .and_then(|step| step.action.reply_options())
@@ -1021,7 +1229,7 @@ async fn handle_voice_command(
             }
         } else {
             let _ = backend.dialog_finished(dialog_id.clone(), false).await;
-            if backend.mode() == BackendKind::Cloud {
+            if backend.backend_capabilities().factory_dialog_window {
                 if playback.foreground_active(&device_id) {
                     info!(category="conversation",event_name="playback.interrupted",%device_id,%dialog_id,reason="factory_dialog","原厂对话打断当前前台播放");
                     if let Err(err) = backend
@@ -1087,6 +1295,10 @@ async fn run_trigger_sync_loop(state: AppState, mut sse_rx: broadcast::Receiver<
                 if status != "running" {
                     state
                         .speaker_runtime
+                        .stop_realtime_for_skill(&skill_id)
+                        .await;
+                    state
+                        .speaker_runtime
                         .clear_for_skill(&skill_id, &state.devices)
                         .await;
                 }
@@ -1094,10 +1306,25 @@ async fn run_trigger_sync_loop(state: AppState, mut sse_rx: broadcast::Receiver<
                 let wake_routes = state.skills.collect_wake_word_routes().await;
                 state.voice_engine.update_skill_wake_words(wake_routes);
                 state.voice_engine.update_skill_hotwords(keywords.clone());
-                for drv in state.devices.online_backends() {
+                let device_ids: Vec<String> = state
+                    .devices
+                    .list_devices()
+                    .into_iter()
+                    .map(|device| device.device_id)
+                    .collect();
+                for device_id in device_ids {
+                    let sync_state = state.clone();
                     let kw = keywords.clone();
                     let re = regex.clone();
                     tokio::spawn(async move {
+                        let lock = sync_state.devices.binding_lock(&device_id);
+                        let _guard = lock.lock().await;
+                        let Some(drv) = sync_state.devices.get_backend(&device_id) else {
+                            return;
+                        };
+                        if !drv.backend_capabilities().voice_triggers || !drv.is_online() {
+                            return;
+                        }
                         let _ = drv.sync_voice_triggers(kw, re).await;
                     });
                 }
@@ -1139,5 +1366,165 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use async_trait::async_trait;
+    use xa_backend::{
+        BackendResult, ConnectionId, PcmStreamHandle, PcmStreamParams, PlayUrlCmd, SpeakCmd,
+        UplinkStreamState,
+    };
+    use xa_agent_protocol::{AudioDuplex, DeviceInfo, InterruptMode, PlaybackAction, PlaybackStatus};
+    use xa_skill_protocol::{BackendKind, VoiceInputMode};
+
+    struct BindingBackend {
+        agent_mode: AtomicBool,
+        online: AtomicBool,
+        connection: AtomicU64,
+        uplink: std::sync::Mutex<Option<UplinkStreamState>>,
+    }
+
+    impl BindingBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                agent_mode: AtomicBool::new(false),
+                online: AtomicBool::new(true),
+                connection: AtomicU64::new(0),
+                uplink: std::sync::Mutex::new(None),
+            })
+        }
+        fn switch_to_agent(&self, connection: ConnectionId) {
+            self.agent_mode.store(true, Ordering::SeqCst);
+            self.connection.store(connection.get(), Ordering::SeqCst);
+            *self.uplink.lock().unwrap() = Some(UplinkStreamState {
+                connection_generation: connection,
+                stream_generation: 1,
+                stream_id: 55,
+                sample_rate: 16_000,
+                channels: 1,
+                format: "S16_LE".into(),
+                s32_shift: 0,
+            });
+        }
+    }
+
+    #[async_trait]
+    impl xa_backend::SpeakerBackend for BindingBackend {
+        fn device_id(&self) -> &str {
+            "dev"
+        }
+        fn mode(&self) -> BackendKind {
+            if self.agent_mode.load(Ordering::SeqCst) {
+                BackendKind::Agent
+            } else {
+                BackendKind::Cloud
+            }
+        }
+        fn is_online(&self) -> bool {
+            self.online.load(Ordering::SeqCst)
+        }
+        fn connection_id(&self) -> ConnectionId {
+            ConnectionId(self.connection.load(Ordering::SeqCst))
+        }
+        fn current_uplink(&self) -> Option<UplinkStreamState> {
+            self.uplink.lock().unwrap().clone()
+        }
+        fn device_info(&self) -> Option<DeviceInfo> {
+            None
+        }
+        fn playback_status(&self) -> PlaybackStatus {
+            PlaybackStatus::Idle
+        }
+        async fn speak(&self, _cmd: SpeakCmd) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn play_url(&self, _cmd: PlayUrlCmd) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn interrupt(
+            &self,
+            _dialog_id: Option<String>,
+            _mode: InterruptMode,
+        ) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn playback_ctrl(&self, _action: PlaybackAction) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn open_pcm_stream(
+            &self,
+            _params: PcmStreamParams,
+        ) -> BackendResult<PcmStreamHandle> {
+            Err(xa_backend::BackendError::Unsupported("pcm".into()))
+        }
+        async fn audio_capture_start(
+            &self,
+            _session_id: &str,
+            _duplex: Option<AudioDuplex>,
+        ) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn set_input_mode(&self, _mode: VoiceInputMode) -> BackendResult<()> {
+            Ok(())
+        }
+        fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn cloud_to_agent_binding_switch_registers_connection_and_stream() {
+        let root = std::env::temp_dir().join(format!(
+            "xa-buddy-binding-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = PersistentStore::new(root).unwrap();
+        let playback = PlaybackCoordinator::new(Arc::new(NoopMediaEvents));
+        let bus = Arc::new(crate::audio_bus::AudioBus::new());
+        let runtime = SpeakerRuntime::with_playback(store, Some(playback))
+            .unwrap()
+            .with_realtime_audio(
+                bus.clone(),
+                Arc::new(crate::audio_session::AudioSessionRouter::new()),
+            );
+        let backend = BindingBackend::new();
+        let trait_backend: Arc<dyn xa_backend::SpeakerBackend> = backend.clone();
+
+        // Cloud mode clears any agent binding.
+        sync_backend_binding(&bus, &runtime, "dev", Some(trait_backend.clone())).await;
+        assert!(bus
+            .current_uplink_subscription("dev", ConnectionId(7))
+            .is_none());
+
+        // Switching the same backend object to Agent (as Cloud->Agent does
+        // without a new WebSocket Hello) must register its connection and
+        // rebuild the active uplink stream so PCM is accepted immediately.
+        backend.switch_to_agent(ConnectionId(7));
+        sync_backend_binding(&bus, &runtime, "dev", Some(trait_backend)).await;
+        assert_eq!(runtime.tracked_connection("dev"), Some(ConnectionId(7)));
+        let (stream, _) = bus
+            .current_uplink_subscription("dev", ConnectionId(7))
+            .expect("active uplink stream must be rebuilt");
+        assert_eq!(stream.stream_id, 55);
+        assert!(bus
+            .process_uplink_frame("dev", 55, &[1, 0, 2, 0])
+            .await
+            .is_some());
+    }
+
+    struct NoopMediaEvents;
+
+    #[async_trait]
+    impl crate::playback::MediaEventSink for NoopMediaEvents {
+        async fn send_media_event(
+            &self,
+            _skill_id: &str,
+            _event: xa_skill_protocol::MediaEventRequest,
+        ) {
+        }
     }
 }

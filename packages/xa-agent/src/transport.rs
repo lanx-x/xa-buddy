@@ -33,6 +33,9 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 struct StandbyState {
     active: bool,
     playback_monitor: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    /// Set when standby hardware cleanup failed. Activation stays blocked
+    /// until a later standby cleanup confirms that all resources were released.
+    recovery_required: Option<String>,
 }
 
 /// Manages active vs zero-footprint standby mode for `xa-agent`.
@@ -63,12 +66,16 @@ impl StandbyController {
             state: AsyncMutex::new(StandbyState {
                 active: false,
                 playback_monitor: None,
+                recovery_required: None,
             }),
         })
     }
 
     pub async fn activate(&self) -> anyhow::Result<()> {
         let mut st = self.state.lock().await;
+        if let Some(reason) = &st.recovery_required {
+            anyhow::bail!("音箱硬件资源尚未恢复，禁止激活：{reason}");
+        }
         if st.active {
             return Ok(());
         }
@@ -86,15 +93,16 @@ impl StandbyController {
         Ok(())
     }
 
-    pub async fn enter_standby(&self, reason: &str) {
-        let monitor = {
-            let mut st = self.state.lock().await;
-            if !st.active {
-                None
-            } else {
-                st.active = false;
-                st.playback_monitor.take()
-            }
+    pub async fn enter_standby(&self, reason: &str) -> anyhow::Result<()> {
+        // Serialize the whole cleanup transaction with `activate` and other
+        // standby requests. Releasing the state lock before stopping hardware
+        // would let Activate race with cleanup and observe stale `active`.
+        let mut st = self.state.lock().await;
+        let monitor = if !st.active {
+            None
+        } else {
+            st.active = false;
+            st.playback_monitor.take()
         };
 
         if let Some((stop_tx, handle)) = monitor {
@@ -103,17 +111,38 @@ impl StandbyController {
         }
 
         self.playback.send_replace(None);
-        self.inputs.shutdown().await;
-        for input in self.platform.voice_inputs() {
-            let _ = input.stop().await;
+        // InputRouter owns all voice input providers and capture leases. Any
+        // hardware release failure is retained there as a recovery lease and
+        // returned here so Server never receives a false standby ACK.
+        let mut errors = Vec::new();
+        if let Err(err) = self.inputs.shutdown().await {
+            errors.push(err.to_string());
+        } else {
+            // Clean up providers that may have been left behind by a previous
+            // crashed process (for example stale hook mounts at startup). This
+            // path is only reached when the router confirmed its owned lease
+            // was released, so it cannot mask a retained capture lease.
+            for input in self.platform.voice_inputs() {
+                if let Err(err) = input.stop().await {
+                    errors.push(format!("input `{}`: {err}", input.descriptor().id));
+                }
+            }
         }
         self.platform
             .audio_output()
             .pcm_streams()
             .cancel_all()
             .await;
+        if !errors.is_empty() {
+            let message = format!("释放语音输入资源失败: {}", errors.join("; "));
+            st.recovery_required = Some(message.clone());
+            anyhow::bail!(message);
+        }
+        st.recovery_required = None;
         info!(%reason, "xa-agent entered standby mode (hooks unmounted, pollers stopped, outbound connection ready)");
+        Ok(())
     }
+
 }
 
 #[derive(Clone)]
@@ -125,15 +154,8 @@ pub struct AgentRuntime {
     pub standby: Arc<StandbyController>,
     pub event_tx: broadcast::Sender<AgentMessage>,
     pub audio_uplink_tx: broadcast::Sender<Vec<u8>>,
-    pub input_sink: crate::platform::InputSink,
-    pub audio_capture: Arc<AsyncMutex<Option<AudioCaptureEntry>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown: watch::Receiver<bool>,
-}
-
-pub struct AudioCaptureEntry {
-    session_id: String,
-    dedicated: Option<Arc<dyn crate::platform::VoiceInput>>,
 }
 
 impl AgentRuntime {
@@ -152,103 +174,13 @@ impl AgentRuntime {
         session_id: &str,
         requested_duplex: Option<xa_agent_protocol::AudioDuplex>,
     ) -> anyhow::Result<()> {
-        use xa_agent_protocol::AudioDuplex;
-
-        let mut state = self.audio_capture.lock().await;
-        if let Some(entry) = state.as_ref() {
-            if entry.session_id == session_id {
-                return Ok(());
-            }
-            anyhow::bail!("另一个双向音频会话正在使用麦克风");
-        }
-        let desired = requested_duplex.unwrap_or_else(|| self.platform.audio_session_capability().duplex);
-        let preferred = self.platform.audio_capture_ids(desired);
-        if self.inputs.active_is_audio_stream().await {
-            let (_, active_id, _) = self.inputs.current_status().await;
-            let can_reuse = match desired {
-                AudioDuplex::Half => true,
-                AudioDuplex::Full => preferred
-                    .first()
-                    .is_some_and(|preferred_id| *preferred_id == active_id),
-            };
-            if can_reuse {
-                *state = Some(AudioCaptureEntry {
-                    session_id: session_id.to_string(),
-                    dedicated: None,
-                });
-                info!(
-                    session_id,
-                    provider = %active_id,
-                    duplex = ?desired,
-                    "audio session reusing active audio-stream uplink"
-                );
-                return Ok(());
-            }
-        }
-
-        let mut last_error = None;
-        for provider_id in preferred {
-            let Some(provider) = self
-                .platform
-                .voice_inputs()
-                .into_iter()
-                .find(|input| input.descriptor().id == provider_id)
-            else {
-                continue;
-            };
-            match provider
-                .start(self.input_sink.clone(), serde_json::Value::Null)
-                .await
-            {
-                Ok(detail) => {
-                    *state = Some(AudioCaptureEntry {
-                        session_id: session_id.to_string(),
-                        dedicated: Some(provider),
-                    });
-                    info!(
-                        session_id,
-                        provider = %provider_id,
-                        duplex = ?desired,
-                        %detail,
-                        "audio session dedicated capture started"
-                    );
-                    return Ok(());
-                }
-                Err(err) => {
-                    warn!(
-                        session_id,
-                        provider = %provider_id,
-                        duplex = ?desired,
-                        error = %err,
-                        "audio session capture provider failed"
-                    );
-                    let _ = provider.stop().await;
-                    last_error = Some(format!("{provider_id}: {err}"));
-                }
-            }
-        }
-        let suffix = last_error
-            .map(|err| format!(" ({err})"))
-            .unwrap_or_default();
-        anyhow::bail!("当前音箱不支持双向音频采集{suffix}")
+        self.inputs
+            .start_audio_capture(session_id, requested_duplex)
+            .await
     }
 
-    async fn stop_audio_capture(&self, session_id: Option<&str>) {
-        let mut state = self.audio_capture.lock().await;
-        let matches = state
-            .as_ref()
-            .is_some_and(|entry| session_id.is_none_or(|id| entry.session_id == id));
-        if !matches {
-            return;
-        }
-        if let Some(entry) = state.take() {
-            if let Some(provider) = entry.dedicated {
-                if let Err(err) = provider.stop().await {
-                    warn!(session_id = %entry.session_id, error = %err, "failed to stop audio session capture");
-                }
-            }
-            info!(session_id = %entry.session_id, "audio session capture stopped");
-        }
+    async fn stop_audio_capture(&self, session_id: Option<&str>) -> anyhow::Result<()> {
+        self.inputs.stop_audio_capture(session_id).await
     }
 
     async fn execute_queued_command(
@@ -714,12 +646,13 @@ where
         let _ = writer_handle.await;
     }
 
-    runtime.stop_audio_capture(None).await;
     runtime
         .inputs
         .notify(DialogSignal::VoiceCapture { active: false })
         .await;
-    runtime.standby.enter_standby("disconnected").await;
+    if let Err(err) = runtime.standby.enter_standby("disconnected").await {
+        warn!(error = %err, "disconnect standby cleanup failed; hardware recovery required");
+    }
 
     session_result
 }
@@ -854,8 +787,8 @@ async fn handle_incoming_text(
             send_ack(out_tx, reply_to, res)
         }
         ServerMessage::AudioCaptureStop { session_id } => {
-            runtime.stop_audio_capture(Some(&session_id)).await;
-            send_ack(out_tx, reply_to, Ok(()))
+            let res = runtime.stop_audio_capture(Some(&session_id)).await;
+            send_ack(out_tx, reply_to, res)
         }
         ServerMessage::SetIndicator { state } => {
             let res = runtime.platform.set_indicator(state).await;
@@ -863,9 +796,11 @@ async fn handle_incoming_text(
         }
         ServerMessage::Activate => send_ack(out_tx, reply_to, runtime.standby.activate().await),
         ServerMessage::EnterStandby => {
-            runtime.stop_audio_capture(None).await;
-            runtime.standby.enter_standby("requested by server").await;
-            send_ack(out_tx, reply_to, Ok(()))
+            let res = runtime
+                .standby
+                .enter_standby("requested by server")
+                .await;
+            send_ack(out_tx, reply_to, res)
         }
         ServerMessage::StreamEnd { stream_id } => {
             let pcm_streams = runtime.platform.audio_output().pcm_streams().clone();

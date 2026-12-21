@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use xa_skill_protocol::{
@@ -263,6 +264,55 @@ impl SkillAccess {
         }
         Ok(())
     }
+
+    /// Opens the authenticated realtime audio WebSocket for this skill instance.
+    /// Endpoint resolution and bearer credentials stay inside the skill boundary.
+    pub(crate) async fn connect_audio_socket(&self) -> Result<SkillAudioSocket> {
+        let base = self
+            .addr
+            .trim()
+            .trim_end_matches('/')
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let url = if base.starts_with("ws://") || base.starts_with("wss://") {
+            format!("{base}/invoke/audio")
+        } else {
+            format!("ws://{base}/invoke/audio")
+        };
+        let mut request = url
+            .into_client_request()
+            .context("技能实时音频地址无效")?;
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {}", self.secret).parse()?);
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(5), connect_async_socket(request))
+            .await
+            .context("连接技能实时音频接口超时")??;
+        Ok(ws)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_audio_test(id: &str, addr: &str, dir: PathBuf) -> Self {
+        let mut access = Self::for_test(id, dir);
+        access.addr = addr.to_string();
+        access.secret = "test-secret".to_string();
+        access
+    }
+}
+
+pub(crate) type SkillAudioSocket = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn connect_async_socket(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<(
+    SkillAudioSocket,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(Into::into)
 }
 pub struct SkillManager {
     pub app: std::sync::OnceLock<std::sync::Weak<crate::api::AppState>>,

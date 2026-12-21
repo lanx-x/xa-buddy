@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use xa_agent_protocol::{
-    DeviceInfo, DialogPhase, InterruptMode, PcmFrame, PlaybackAction, PlaybackEvent,
-    PlaybackStatus, RoutingMeta, ServerMessage,
+    AudioDuplex, AudioSessionCapability, DeviceInfo, DialogPhase, IndicatorState, InterruptMode,
+    PcmFrame, PlaybackAction, PlaybackEvent, PlaybackStatus, RoutingMeta, ServerMessage,
 };
 use xa_speaker_types::BackendKind;
 
@@ -36,15 +36,128 @@ pub enum BackendError {
 
 pub type BackendResult<T> = Result<T, BackendError>;
 
+/// Stable identity of one underlying transport connection. `NONE` is used by
+/// backends that do not maintain a persistent connection (for example cloud).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ConnectionId(pub u64);
+
+impl ConnectionId {
+    pub const NONE: Self = Self(0);
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub const fn is_some(self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl std::fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Reliable snapshot of the currently active audio uplink on a backend
+/// connection. Used to rebuild AudioBus state after a broadcast lag without
+/// relying on a potentially dropped `AudioUplinkStart` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UplinkStreamState {
+    pub connection_generation: ConnectionId,
+    pub stream_generation: u64,
+    pub stream_id: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub format: String,
+    pub s32_shift: u8,
+}
+
+/// Atomic snapshot of a backend's connectivity and currently active uplink.
+/// Backends that own a transport connection must produce all fields under one
+/// lock so callers cannot mix a connection generation with an uplink from a
+/// replacement connection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BackendBindingSnapshot {
+    pub connection: ConnectionId,
+    pub online: bool,
+    pub uplink: Option<UplinkStreamState>,
+}
+
+/// Static behavioral capabilities of a backend driver. This is separate from
+/// `SpeakerCapabilities` (which describes hardware capabilities reported by a
+/// connected speaker): these flags tell the server which lifecycle and
+/// orchestration semantics the transport protocol itself provides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Maintains a persistent transport connection with a non-NONE
+    /// `ConnectionId` and tracks online/offline transitions.
+    pub persistent_session: bool,
+    /// Requires an explicit server-driven `activate` call after connecting.
+    pub managed_activation: bool,
+    /// Accepts server-pushed voice preempt triggers (`sync_voice_triggers`).
+    pub voice_triggers: bool,
+    /// Supports switching microphone input mode (`set_input_mode`).
+    pub input_mode_control: bool,
+    /// `speak()` acknowledges before playback completes, so the server must
+    /// estimate TTS duration before sequencing or resuming background media.
+    pub async_speak_completion: bool,
+    /// Reply commands during an active dialog must set `interrupt_first`
+    /// because the backend does not stop prior playback automatically.
+    pub explicit_reply_interrupt: bool,
+    /// Unhandled factory dialogs are tracked with a timing window and
+    /// interrupt foreground playback instead of a local dialog lifecycle.
+    pub factory_dialog_window: bool,
+}
+
+impl BackendCapabilities {
+    pub const NONE: Self = Self {
+        persistent_session: false,
+        managed_activation: false,
+        voice_triggers: false,
+        input_mode_control: false,
+        async_speak_completion: false,
+        explicit_reply_interrupt: false,
+        factory_dialog_window: false,
+    };
+
+    pub const fn agent() -> Self {
+        Self {
+            persistent_session: true,
+            managed_activation: true,
+            voice_triggers: true,
+            input_mode_control: true,
+            async_speak_completion: false,
+            explicit_reply_interrupt: false,
+            factory_dialog_window: false,
+        }
+    }
+
+    pub const fn cloud() -> Self {
+        Self {
+            persistent_session: false,
+            managed_activation: false,
+            voice_triggers: false,
+            input_mode_control: false,
+            async_speak_completion: true,
+            explicit_reply_interrupt: true,
+            factory_dialog_window: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     Connected {
         source: BackendKind,
         device_id: String,
         info: DeviceInfo,
+        connection_generation: ConnectionId,
     },
     Disconnected {
+        source: BackendKind,
         device_id: String,
+        connection_generation: ConnectionId,
     },
     VoiceCommand {
         device_id: String,
@@ -89,6 +202,8 @@ pub enum BackendEvent {
     },
     AudioUplinkStart {
         device_id: String,
+        connection_generation: ConnectionId,
+        stream_generation: u64,
         stream_id: u32,
         sample_rate: u32,
         channels: u8,
@@ -97,11 +212,15 @@ pub enum BackendEvent {
     },
     AudioUplinkFrame {
         device_id: String,
+        connection_generation: ConnectionId,
+        stream_generation: u64,
         stream_id: u32,
         payload: Vec<u8>,
     },
     AudioUplinkStop {
         device_id: String,
+        connection_generation: ConnectionId,
+        stream_generation: u64,
         stream_id: u32,
     },
 }
@@ -139,6 +258,7 @@ pub(crate) enum OutboundFrame {
 }
 
 const PCM_STREAM_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
+const PCM_STREAM_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 type PendingAcks = Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>;
 
@@ -180,6 +300,20 @@ impl PcmStreamHandle {
         self.stream_id
     }
 
+    /// Creates a handle whose transport is already closed. Used by server-side
+    /// tests to simulate an unacknowledged stream release without a backend.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn detached_for_test(stream_id: u32) -> Self {
+        let (out_tx, out_rx) = mpsc::channel(1);
+        drop(out_rx);
+        Self::new(
+            stream_id,
+            out_tx,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
+
     pub async fn write_chunk(&self, pcm_bytes: Vec<u8>) -> BackendResult<()> {
         let encoded = PcmFrame::new(self.stream_id, pcm_bytes).encode();
         self.out_tx
@@ -188,17 +322,15 @@ impl PcmStreamHandle {
             .map_err(|_| BackendError::Transport("stream session closed".into()))
     }
 
-    /// Ends the stream and waits for the agent to confirm that playback drained.
-    pub async fn finish(mut self) -> BackendResult<()> {
-        let env = xa_agent_protocol::Envelope::new(
-            ServerMessage::StreamEnd {
-                stream_id: self.stream_id,
-            },
-            xa_agent_protocol::now_ms(),
-        );
+    async fn request_ack(
+        &self,
+        body: ServerMessage,
+        timeout: Duration,
+    ) -> BackendResult<()> {
+        let env = xa_agent_protocol::Envelope::new(body, xa_agent_protocol::now_ms());
         let msg_id = env.msg_id.clone();
         let json = serde_json::to_string(&env)
-            .map_err(|e| BackendError::Transport(format!("serialize StreamEnd: {e}")))?;
+            .map_err(|e| BackendError::Transport(format!("serialize stream command: {e}")))?;
         let (ack_tx, ack_rx) = oneshot::channel();
         self.pending_acks
             .lock()
@@ -212,72 +344,160 @@ impl PcmStreamHandle {
             .send(OutboundFrame::Text(json))
             .await
             .map_err(|_| BackendError::Transport("stream session closed".into()))?;
-        let result = match tokio::time::timeout(PCM_STREAM_FINISH_TIMEOUT, ack_rx).await {
+        match tokio::time::timeout(timeout, ack_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(BackendError::Transport(
-                "stream completion waiter dropped".into(),
+                "stream command waiter dropped".into(),
             )),
-            Err(_) => Err(BackendError::Timeout(
-                PCM_STREAM_FINISH_TIMEOUT.as_millis() as u64
-            )),
-        };
-        if result.is_ok() {
-            self.closed = true;
+            Err(_) => Err(BackendError::Timeout(timeout.as_millis() as u64)),
         }
-        result
     }
 
-    pub async fn cancel(mut self) -> BackendResult<()> {
-        let env = xa_agent_protocol::Envelope::new(
-            ServerMessage::StreamCancel {
-                stream_id: self.stream_id,
-            },
-            xa_agent_protocol::now_ms(),
-        );
-        let json = serde_json::to_string(&env)
-            .map_err(|e| BackendError::Transport(format!("serialize StreamCancel: {e}")))?;
-        self.out_tx
-            .send(OutboundFrame::Text(json))
-            .await
-            .map_err(|_| BackendError::Transport("stream session closed".into()))?;
+    /// Ends the stream and waits for the agent to confirm that playback drained.
+    /// A failed drain is followed by a confirmed cancel attempt; either way the
+    /// caller never observes a clean release unless the agent acknowledged it.
+    pub async fn finish(&mut self) -> BackendResult<()> {
+        let result = self
+            .request_ack(
+                ServerMessage::StreamEnd {
+                    stream_id: self.stream_id,
+                },
+                PCM_STREAM_FINISH_TIMEOUT,
+            )
+            .await;
+        if result.is_ok() {
+            self.closed = true;
+            return Ok(());
+        }
+        let cancel = self
+            .request_ack(
+                ServerMessage::StreamCancel {
+                    stream_id: self.stream_id,
+                },
+                PCM_STREAM_CANCEL_TIMEOUT,
+            )
+            .await;
         self.closed = true;
-        Ok(())
+        match cancel {
+            Ok(()) => result,
+            Err(cancel_err) => Err(BackendError::Transport(format!(
+                "stream finish failed ({}) and cancel failed: {cancel_err}",
+                result.err().map(|e| e.to_string()).unwrap_or_default()
+            ))),
+        }
+    }
+
+    pub async fn cancel(&mut self) -> BackendResult<()> {
+        let result = self
+            .request_ack(
+                ServerMessage::StreamCancel {
+                    stream_id: self.stream_id,
+                },
+                PCM_STREAM_CANCEL_TIMEOUT,
+            )
+            .await;
+        // The cancel command was sent (unless serialization failed); avoid a
+        // duplicate best-effort cancel from Drop after an attempted release.
+        self.closed = true;
+        result
     }
 }
 
 impl Drop for PcmStreamHandle {
     fn drop(&mut self) {
         if !self.closed {
-            let env = xa_agent_protocol::Envelope::new(
-                ServerMessage::StreamCancel {
-                    stream_id: self.stream_id,
-                },
-                xa_agent_protocol::now_ms(),
-            );
-            if let Ok(json) = serde_json::to_string(&env) {
-                if let Err(mpsc::error::TrySendError::Full(frame)) =
-                    self.out_tx.try_send(OutboundFrame::Text(json))
-                {
-                    let tx = self.out_tx.clone();
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let _ = tx.send(frame).await;
-                        });
-                    }
-                }
+            send_stream_cancel(&self.out_tx, self.stream_id);
+        }
+    }
+}
+
+/// Best-effort StreamCancel used by stream handles and pending stream-start
+/// guards when the start command was already sent to the agent.
+pub(crate) fn send_stream_cancel(out_tx: &mpsc::Sender<OutboundFrame>, stream_id: u32) {
+    let env = xa_agent_protocol::Envelope::new(
+        ServerMessage::StreamCancel { stream_id },
+        xa_agent_protocol::now_ms(),
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        if let Err(mpsc::error::TrySendError::Full(frame)) =
+            out_tx.try_send(OutboundFrame::Text(json))
+        {
+            let tx = out_tx.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tx.send(frame).await;
+                });
             }
         }
     }
+}
+
+/// Connection-bound realtime audio capability. A handle returned by
+/// [`SpeakerBackend::acquire_realtime_endpoint`] is permanently bound to one
+/// transport connection and one Hello-completed capability snapshot. Realtime
+/// session tasks only depend on this handle, never on the dynamic device
+/// backend object, so reconnect races cannot redirect session commands to a
+/// replacement connection.
+#[async_trait]
+pub trait RealtimeAudioEndpoint: Send + Sync {
+    fn connection_id(&self) -> ConnectionId;
+    fn device_id(&self) -> &str;
+    fn capabilities(&self) -> AudioSessionCapability;
+    fn is_connected(&self) -> bool;
+    /// Becomes `true` once the bound connection is closed or replaced.
+    fn closed(&self) -> tokio::sync::watch::Receiver<bool>;
+
+    async fn audio_capture_start(
+        &self,
+        session_id: &str,
+        duplex: Option<AudioDuplex>,
+    ) -> BackendResult<()>;
+    async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()>;
+    async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle>;
+    async fn set_indicator(&self, state: IndicatorState) -> BackendResult<()>;
+    async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()>;
 }
 
 #[async_trait]
 pub trait SpeakerBackend: Send + Sync {
     fn device_id(&self) -> &str;
     fn mode(&self) -> BackendKind;
+    /// Static behavioral capabilities of this backend implementation. Upper
+    /// layers must branch on these flags instead of matching `mode()`.
+    fn backend_capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::NONE
+    }
     async fn activate(&self) -> BackendResult<()> {
         Err(BackendError::Unsupported("activate".into()))
     }
     fn is_online(&self) -> bool;
+    /// Current underlying transport connection, or `ConnectionId::NONE` for
+    /// backends without persistent sessions.
+    fn connection_id(&self) -> ConnectionId {
+        ConnectionId::NONE
+    }
+    /// Atomsically acquires the connection-bound realtime audio capability.
+    /// Implementations must fail when the device is offline or the current
+    /// connection has not finished its Hello handshake. Returning `Ok(None)`
+    /// means the backend does not support realtime audio sessions.
+    fn acquire_realtime_endpoint(&self) -> BackendResult<Option<Arc<dyn RealtimeAudioEndpoint>>> {
+        Ok(None)
+    }
+    /// Authoritative snapshot of the currently active audio uplink stream for
+    /// this backend's current connection, if any.
+    fn current_uplink(&self) -> Option<UplinkStreamState> {
+        None
+    }
+    /// Atomically reads connection identity, online state and active uplink.
+    /// Transport-backed implementations override this; the default derives a
+    /// snapshot for simple backends without a persistent session.
+    fn binding_snapshot(&self) -> BackendBindingSnapshot {
+        BackendBindingSnapshot {
+            connection: self.connection_id(),
+            online: self.is_online(),
+            uplink: self.current_uplink(),
+        }
+    }
     fn device_info(&self) -> Option<DeviceInfo>;
     fn playback_status(&self) -> PlaybackStatus;
     fn volume(&self) -> Option<u8> {
@@ -351,12 +571,33 @@ pub trait SpeakerBackend: Send + Sync {
 mod tests {
     use super::*;
 
+    #[test]
+    fn backend_capability_presets_describe_driver_semantics() {
+        let agent = BackendCapabilities::agent();
+        assert!(agent.persistent_session);
+        assert!(agent.managed_activation);
+        assert!(agent.voice_triggers);
+        assert!(agent.input_mode_control);
+        assert!(!agent.async_speak_completion);
+        assert!(!agent.explicit_reply_interrupt);
+        assert!(!agent.factory_dialog_window);
+
+        let cloud = BackendCapabilities::cloud();
+        assert!(!cloud.persistent_session);
+        assert!(!cloud.managed_activation);
+        assert!(cloud.async_speak_completion);
+        assert!(cloud.explicit_reply_interrupt);
+        assert!(cloud.factory_dialog_window);
+
+        assert_eq!(BackendCapabilities::default(), BackendCapabilities::NONE);
+    }
+
     #[tokio::test]
     async fn pcm_stream_finish_waits_for_agent_ack() {
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let pending_acks: PendingAcks = Arc::new(Mutex::new(HashMap::new()));
-        let handle = PcmStreamHandle::new(7, out_tx, pending_acks.clone());
-        let finish = tokio::spawn(handle.finish());
+        let mut handle = PcmStreamHandle::new(7, out_tx, pending_acks.clone());
+        let finish = tokio::spawn(async move { handle.finish().await });
 
         let frame = out_rx.recv().await.expect("stream_end frame");
         let OutboundFrame::Text(json) = frame else {
@@ -377,6 +618,34 @@ mod tests {
             .expect("pending ack waiter");
         ack.send(Ok(())).unwrap();
         finish.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pcm_stream_cancel_waits_for_agent_ack() {
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let pending_acks: PendingAcks = Arc::new(Mutex::new(HashMap::new()));
+        let mut handle = PcmStreamHandle::new(11, out_tx, pending_acks.clone());
+        let cancel = tokio::spawn(async move { handle.cancel().await });
+
+        let frame = out_rx.recv().await.expect("stream_cancel frame");
+        let OutboundFrame::Text(json) = frame else {
+            panic!("expected text stream_cancel frame");
+        };
+        let env: xa_agent_protocol::Envelope<ServerMessage> = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            env.body,
+            ServerMessage::StreamCancel { stream_id: 11 }
+        ));
+        tokio::task::yield_now().await;
+        assert!(!cancel.is_finished(), "cancel returned before ack");
+
+        let ack = pending_acks
+            .lock()
+            .unwrap()
+            .remove(&env.msg_id)
+            .expect("pending ack waiter");
+        ack.send(Ok(())).unwrap();
+        cancel.await.unwrap().unwrap();
     }
 
     #[tokio::test]

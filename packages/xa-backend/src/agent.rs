@@ -9,14 +9,16 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, warn};
 use xa_agent_protocol::{
-    now_ms, AgentMessage, DeviceInfo, Envelope, InterruptMode, PlaybackAction, PlaybackStatus,
-    RoutingMeta, ServerMessage,
+    now_ms, AgentMessage, AudioDuplex, AudioSessionCapability, DeviceInfo, Envelope,
+    IndicatorState, InterruptMode, PlaybackAction, PlaybackStatus, RoutingMeta, ServerMessage,
 };
+use crate::{BackendBindingSnapshot, UplinkStreamState};
 use xa_speaker_types::BackendKind;
 
 use crate::{
-    BackendError, BackendEvent, BackendResult, OutboundFrame, PcmStreamHandle, PcmStreamParams,
-    PlayUrlCmd, SpeakCmd, SpeakerBackend,
+    send_stream_cancel, BackendCapabilities, BackendError, BackendEvent, BackendResult,
+    ConnectionId, OutboundFrame, PcmStreamHandle, PcmStreamParams, PlayUrlCmd,
+    RealtimeAudioEndpoint, SpeakCmd, SpeakerBackend,
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -28,6 +30,7 @@ const OUTBOUND_QUEUE_CAP: usize = 128;
 
 static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(1000);
 static NEXT_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_UPLINK_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct ActiveSession {
@@ -35,6 +38,8 @@ struct ActiveSession {
     out_tx: mpsc::Sender<OutboundFrame>,
     cancel_tx: watch::Sender<bool>,
     pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>,
+    device_info: Arc<RwLock<Option<DeviceInfo>>>,
+    uplink: Arc<RwLock<Option<UplinkStreamState>>>,
 }
 
 struct AgentShared {
@@ -58,6 +63,34 @@ impl AgentShared {
             .ok_or_else(|| BackendError::Offline(self.device_id.clone()))
     }
 
+    fn binding_snapshot(&self) -> BackendBindingSnapshot {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = guard.as_ref() else {
+            return BackendBindingSnapshot::default();
+        };
+        let connection = ConnectionId(session.gen);
+        let online = self.online.load(Ordering::Acquire);
+        let uplink = if online {
+            session
+                .uplink
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|state| state.connection_generation == connection)
+        } else {
+            None
+        };
+        BackendBindingSnapshot {
+            connection,
+            online,
+            uplink,
+        }
+    }
+
+    fn current_uplink(&self) -> Option<UplinkStreamState> {
+        self.binding_snapshot().uplink
+    }
+
     fn install_session(
         &self,
         gen: u64,
@@ -69,6 +102,8 @@ impl AgentShared {
             out_tx,
             cancel_tx,
             pending_acks: Arc::new(Mutex::new(HashMap::new())),
+            device_info: Arc::new(RwLock::new(None)),
+            uplink: Arc::new(RwLock::new(None)),
         };
         let prev = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -77,6 +112,7 @@ impl AgentShared {
             }
             let old = guard.replace(new_sess.clone());
             self.online.store(false, Ordering::Release);
+            *self.device_info.write().unwrap_or_else(|e| e.into_inner()) = None;
             old
         };
         if let Some(old) = prev {
@@ -85,6 +121,14 @@ impl AgentShared {
             for (_, tx) in pending.drain() {
                 let _ = tx.send(Err(BackendError::Offline(self.device_id.clone())));
             }
+            // The old socket is replaced before it can run its own offline
+            // cleanup. Notify the server so device lifecycle state is reset
+            // before the replacement connection becomes usable.
+            let _ = self.event_tx.send(BackendEvent::Disconnected {
+                source: BackendKind::Agent,
+                device_id: self.device_id.clone(),
+                connection_generation: ConnectionId(old.gen),
+            });
         }
         Some(new_sess)
     }
@@ -95,18 +139,22 @@ impl AgentShared {
             if guard.as_ref().map(|s| s.gen) == Some(gen) {
                 let removed = guard.take();
                 self.online.store(false, Ordering::Release);
+                *self.device_info.write().unwrap_or_else(|e| e.into_inner()) = None;
                 removed
             } else {
                 None
             }
         };
         if let Some(old) = cleared {
+            let _ = old.cancel_tx.send(true);
             let mut pending = old.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
             for (_, tx) in pending.drain() {
                 let _ = tx.send(Err(BackendError::Offline(self.device_id.clone())));
             }
             let _ = self.event_tx.send(BackendEvent::Disconnected {
+                source: BackendKind::Agent,
                 device_id: self.device_id.clone(),
+                connection_generation: ConnectionId(old.gen),
             });
         }
     }
@@ -160,14 +208,6 @@ impl AgentShared {
         }
     }
 
-    async fn send_command_wait_ack(
-        &self,
-        body: ServerMessage,
-        timeout: Duration,
-    ) -> BackendResult<()> {
-        let sess = self.current_session()?;
-        self.send_command_on_session(&sess, body, timeout).await
-    }
 }
 
 struct PendingAckGuard {
@@ -179,6 +219,34 @@ impl Drop for PendingAckGuard {
     fn drop(&mut self) {
         let mut pending = self.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(&self.msg_id);
+    }
+}
+
+struct PendingPcmStart {
+    stream_id: u32,
+    out_tx: mpsc::Sender<OutboundFrame>,
+    armed: bool,
+}
+
+impl PendingPcmStart {
+    fn new(stream_id: u32, out_tx: mpsc::Sender<OutboundFrame>) -> Self {
+        Self {
+            stream_id,
+            out_tx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingPcmStart {
+    fn drop(&mut self) {
+        if self.armed {
+            send_stream_cancel(&self.out_tx, self.stream_id);
+        }
     }
 }
 
@@ -210,7 +278,7 @@ impl AgentBackend {
     }
 
     pub async fn activate(&self) -> BackendResult<()> {
-        let session = self.shared.current_session()?;
+        let session = self.target_session()?;
         let result = self
             .shared
             .send_command_on_session(&session, ServerMessage::Activate, DEFAULT_ACK_TIMEOUT)
@@ -220,6 +288,19 @@ impl AgentBackend {
         }
         result
     }
+    fn target_session(&self) -> BackendResult<ActiveSession> {
+        self.shared.current_session()
+    }
+
+    async fn send_command_wait_ack(
+        &self,
+        body: ServerMessage,
+        timeout: Duration,
+    ) -> BackendResult<()> {
+        let sess = self.target_session()?;
+        self.shared.send_command_on_session(&sess, body, timeout).await
+    }
+
     /// Attaches an upgraded Axum WebSocket from a remote `xa-agent` reverse connection.
     pub async fn run_reverse_socket(&self, socket: AxumWebSocket) {
         let (ws_tx, ws_rx) = socket.split();
@@ -257,8 +338,56 @@ impl SpeakerBackend for AgentBackend {
         self.shared.mode.clone()
     }
 
+    fn backend_capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::agent()
+    }
+
     fn is_online(&self) -> bool {
         self.shared.online.load(Ordering::Acquire)
+    }
+
+    fn connection_id(&self) -> ConnectionId {
+        self.shared
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|session| ConnectionId(session.gen))
+            .unwrap_or(ConnectionId::NONE)
+    }
+
+    fn acquire_realtime_endpoint(&self) -> BackendResult<Option<Arc<dyn RealtimeAudioEndpoint>>> {
+        let guard = self.shared.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = guard.clone() else {
+            return Err(BackendError::Offline(self.shared.device_id.clone()));
+        };
+        if !self.shared.online.load(Ordering::Acquire) {
+            return Err(BackendError::Offline(self.shared.device_id.clone()));
+        }
+        let Some(caps) = session
+            .device_info
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|info| info.speaker_caps.audio_session.clone())
+        else {
+            return Err(BackendError::Unsupported(
+                "bidirectional audio session".into(),
+            ));
+        };
+        Ok(Some(Arc::new(AgentRealtimeEndpoint {
+            shared: self.shared.clone(),
+            session,
+            caps,
+        })))
+    }
+
+    fn current_uplink(&self) -> Option<UplinkStreamState> {
+        self.shared.current_uplink()
+    }
+
+    fn binding_snapshot(&self) -> BackendBindingSnapshot {
+        self.shared.binding_snapshot()
     }
 
     fn device_info(&self) -> Option<DeviceInfo> {
@@ -282,8 +411,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn speak(&self, cmd: SpeakCmd) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::Speak {
                     meta: cmd.meta,
                     text: cmd.text,
@@ -296,8 +424,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn play_url(&self, cmd: PlayUrlCmd) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::PlayUrl {
                     meta: cmd.meta,
                     url: cmd.url,
@@ -310,8 +437,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn interrupt(&self, dialog_id: Option<String>, mode: InterruptMode) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::Interrupt {
                     meta: RoutingMeta {
                         dialog_id,
@@ -326,8 +452,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(ServerMessage::PlaybackCtrl { action }, DEFAULT_ACK_TIMEOUT)
+        self.send_command_wait_ack(ServerMessage::PlaybackCtrl { action }, DEFAULT_ACK_TIMEOUT)
             .await?;
         if let PlaybackAction::SetVolume { volume } = action {
             *self
@@ -340,8 +465,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn send_udp(&self, packet: xa_speaker_types::UdpDatagram) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(ServerMessage::SendUdp(packet), DEFAULT_ACK_TIMEOUT)
+        self.send_command_wait_ack(ServerMessage::SendUdp(packet), DEFAULT_ACK_TIMEOUT)
             .await
     }
 
@@ -350,8 +474,7 @@ impl SpeakerBackend for AgentBackend {
         keywords: Vec<String>,
         regex: Vec<String>,
     ) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::SyncVoiceTriggers { keywords, regex },
                 DEFAULT_ACK_TIMEOUT,
             )
@@ -359,8 +482,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn dialog_claimed(&self, dialog_id: String) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::DialogClaimed { dialog_id },
                 DEFAULT_ACK_TIMEOUT,
             )
@@ -368,8 +490,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn dialog_finished(&self, dialog_id: String, handled: bool) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::DialogFinished { dialog_id, handled },
                 DEFAULT_ACK_TIMEOUT,
             )
@@ -377,8 +498,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn set_voice_capture(&self, active: bool) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::SetVoiceCapture { active },
                 DEFAULT_ACK_TIMEOUT,
             )
@@ -386,20 +506,17 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn reopen_mic(&self) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(ServerMessage::ReopenMic, DEFAULT_ACK_TIMEOUT)
+        self.send_command_wait_ack(ServerMessage::ReopenMic, DEFAULT_ACK_TIMEOUT)
             .await
     }
 
     async fn set_input_mode(&self, mode: xa_speaker_types::VoiceInputMode) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(ServerMessage::SetInputMode { mode }, Duration::from_secs(15))
+        self.send_command_wait_ack(ServerMessage::SetInputMode { mode }, Duration::from_secs(15))
             .await
     }
 
     async fn set_indicator(&self, state: xa_agent_protocol::IndicatorState) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(ServerMessage::SetIndicator { state }, DEFAULT_ACK_TIMEOUT)
+        self.send_command_wait_ack(ServerMessage::SetIndicator { state }, DEFAULT_ACK_TIMEOUT)
             .await
     }
 
@@ -409,8 +526,7 @@ impl SpeakerBackend for AgentBackend {
         sha256: Option<String>,
         version: Option<String>,
     ) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::SelfUpdate {
                     url,
                     sha256,
@@ -422,8 +538,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn enter_standby(&self) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(ServerMessage::EnterStandby, Duration::from_secs(5))
+        self.send_command_wait_ack(ServerMessage::EnterStandby, Duration::from_secs(5))
             .await
     }
 
@@ -432,8 +547,7 @@ impl SpeakerBackend for AgentBackend {
         session_id: &str,
         duplex: Option<xa_agent_protocol::AudioDuplex>,
     ) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::AudioCaptureStart {
                     session_id: session_id.to_string(),
                     duplex,
@@ -444,8 +558,7 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
-        self.shared
-            .send_command_wait_ack(
+        self.send_command_wait_ack(
                 ServerMessage::AudioCaptureStop {
                     session_id: session_id.to_string(),
                 },
@@ -455,8 +568,12 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle> {
-        let sess = self.shared.current_session()?;
+        let sess = self.target_session()?;
         let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        // StreamStart may already have created playback resources on the agent
+        // before its ACK arrives. If this future is cancelled or the ACK fails,
+        // send StreamCancel because no PcmStreamHandle exists yet to own Drop.
+        let mut pending = PendingPcmStart::new(stream_id, sess.out_tx.clone());
         self.shared
             .send_command_on_session(
                 &sess,
@@ -471,6 +588,7 @@ impl SpeakerBackend for AgentBackend {
                 DEFAULT_ACK_TIMEOUT,
             )
             .await?;
+        pending.disarm();
 
         Ok(PcmStreamHandle::new(
             stream_id,
@@ -500,6 +618,121 @@ impl SpeakerBackend for AgentBackend {
                 let _ = tx.send(Err(BackendError::Offline(self.shared.device_id.clone())));
             }
         }
+    }
+}
+
+struct AgentRealtimeEndpoint {
+    shared: Arc<AgentShared>,
+    session: ActiveSession,
+    caps: AudioSessionCapability,
+}
+
+impl AgentRealtimeEndpoint {
+    fn ensure_current(&self) -> BackendResult<()> {
+        let guard = self
+            .shared
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|s| s.gen == self.session.gen) {
+            Ok(())
+        } else {
+            Err(BackendError::Offline(format!(
+                "{} (stale connection)",
+                self.shared.device_id
+            )))
+        }
+    }
+
+    async fn send(&self, body: ServerMessage, timeout: Duration) -> BackendResult<()> {
+        self.ensure_current()?;
+        self.shared
+            .send_command_on_session(&self.session, body, timeout)
+            .await
+    }
+}
+
+#[async_trait]
+impl RealtimeAudioEndpoint for AgentRealtimeEndpoint {
+    fn connection_id(&self) -> ConnectionId {
+        ConnectionId(self.session.gen)
+    }
+
+    fn device_id(&self) -> &str {
+        &self.shared.device_id
+    }
+
+    fn capabilities(&self) -> AudioSessionCapability {
+        self.caps.clone()
+    }
+
+    fn is_connected(&self) -> bool {
+        self.ensure_current().is_ok() && self.shared.online.load(Ordering::Acquire)
+    }
+
+    fn closed(&self) -> watch::Receiver<bool> {
+        self.session.cancel_tx.subscribe()
+    }
+
+    async fn audio_capture_start(
+        &self,
+        session_id: &str,
+        duplex: Option<AudioDuplex>,
+    ) -> BackendResult<()> {
+        self.send(
+            ServerMessage::AudioCaptureStart {
+                session_id: session_id.to_string(),
+                duplex,
+            },
+            DEFAULT_ACK_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
+        self.send(
+            ServerMessage::AudioCaptureStop {
+                session_id: session_id.to_string(),
+            },
+            DEFAULT_ACK_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle> {
+        self.ensure_current()?;
+        let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let mut pending = PendingPcmStart::new(stream_id, self.session.out_tx.clone());
+        self.shared
+            .send_command_on_session(
+                &self.session,
+                ServerMessage::StreamStart {
+                    meta: params.meta,
+                    stream_id,
+                    sample_rate: params.sample_rate,
+                    channels: params.channels,
+                    format: params.format,
+                    interrupt_first: params.interrupt_first,
+                },
+                DEFAULT_ACK_TIMEOUT,
+            )
+            .await?;
+        pending.disarm();
+        Ok(PcmStreamHandle::new(
+            stream_id,
+            self.session.out_tx.clone(),
+            self.session.pending_acks.clone(),
+        ))
+    }
+
+    async fn set_indicator(&self, state: IndicatorState) -> BackendResult<()> {
+        self.send(ServerMessage::SetIndicator { state }, DEFAULT_ACK_TIMEOUT)
+            .await
+    }
+
+    async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
+        self.send(ServerMessage::PlaybackCtrl { action }, DEFAULT_ACK_TIMEOUT)
+            .await
     }
 }
 
@@ -587,11 +820,26 @@ async fn run_session<S, R, M, E, FEncode, FDecode>(
                             }
                             IncomingFrame::Binary(bytes) => {
                                 if let Ok(frame) = xa_agent_protocol::PcmFrame::decode(&bytes) {
-                                    let _ = shared.event_tx.send(BackendEvent::AudioUplinkFrame {
-                                        device_id: shared.device_id.clone(),
-                                        stream_id: frame.stream_id,
-                                        payload: frame.payload,
-                                    });
+                                    let connection_generation = ConnectionId(active_session.gen);
+                                    let stream_generation = active_session
+                                        .uplink
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_ref()
+                                        .filter(|state| {
+                                            state.connection_generation == connection_generation
+                                                && state.stream_id == frame.stream_id
+                                        })
+                                        .map(|state| state.stream_generation);
+                                    if let Some(stream_generation) = stream_generation {
+                                        let _ = shared.event_tx.send(BackendEvent::AudioUplinkFrame {
+                                            device_id: shared.device_id.clone(),
+                                            connection_generation,
+                                            stream_generation,
+                                            stream_id: frame.stream_id,
+                                            payload: frame.payload,
+                                        });
+                                    }
                                 }
                             }
                             IncomingFrame::KeepAlive => {}
@@ -639,21 +887,33 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
     }
     match env.body {
         AgentMessage::Hello(info) => {
-            if info.device_id != shared.device_id || shared.online.swap(true, Ordering::AcqRel) {
+            if info.device_id != shared.device_id {
                 let _ = sess.cancel_tx.send(true);
                 return;
             }
             {
-                let mut guard = shared
+                let guard = shared
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !guard.as_ref().is_some_and(|s| s.gen == sess.gen) {
+                    return;
+                }
+                *sess.device_info.write().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+                *shared
                     .device_info
                     .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard = Some(info.clone());
+                    .unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+                if shared.online.swap(true, Ordering::AcqRel) {
+                    let _ = sess.cancel_tx.send(true);
+                    return;
+                }
             }
             let _ = shared.event_tx.send(BackendEvent::Connected {
                 source: BackendKind::Agent,
                 device_id: shared.device_id.clone(),
                 info,
+                connection_generation: ConnectionId(sess.gen),
             });
         }
         AgentMessage::VoiceCommand {
@@ -747,8 +1007,22 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
             format,
             s32_shift,
         } => {
+            let connection_generation = ConnectionId(sess.gen);
+            let stream_generation = NEXT_UPLINK_STREAM_GENERATION.fetch_add(1, Ordering::Relaxed);
+            *sess.uplink.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(UplinkStreamState {
+                    connection_generation,
+                    stream_generation,
+                    stream_id,
+                    sample_rate,
+                    channels,
+                    format: format.clone(),
+                    s32_shift,
+                });
             let _ = shared.event_tx.send(BackendEvent::AudioUplinkStart {
                 device_id: shared.device_id.clone(),
+                connection_generation,
+                stream_generation,
                 stream_id,
                 sample_rate,
                 channels,
@@ -757,8 +1031,22 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
             });
         }
         AgentMessage::AudioUplinkStop { stream_id } => {
+            let connection_generation = ConnectionId(sess.gen);
+            let stream_generation = {
+                let mut uplink = sess.uplink.write().unwrap_or_else(|e| e.into_inner());
+                if uplink.as_ref().is_some_and(|state| {
+                    state.connection_generation == connection_generation
+                        && state.stream_id == stream_id
+                }) {
+                    uplink.take().map(|state| state.stream_generation).unwrap_or(0)
+                } else {
+                    0
+                }
+            };
             let _ = shared.event_tx.send(BackendEvent::AudioUplinkStop {
                 device_id: shared.device_id.clone(),
+                connection_generation,
+                stream_generation,
                 stream_id,
             });
         }
@@ -781,6 +1069,88 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dropping_pending_pcm_start_sends_stream_cancel() {
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let pending = PendingPcmStart::new(77, out_tx);
+        drop(pending);
+        let frame = out_rx.recv().await.expect("cancel frame");
+        let OutboundFrame::Text(json) = frame else {
+            panic!("expected text frame");
+        };
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["kind"], "stream_cancel");
+        assert_eq!(value["payload"]["stream_id"], 77);
+
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let mut pending = PendingPcmStart::new(78, out_tx);
+        pending.disarm();
+        drop(pending);
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    fn install_test_session(
+        backend: &AgentBackend,
+        gen: u64,
+    ) -> (ActiveSession, watch::Receiver<bool>) {
+        let (out_tx, _out_rx) = mpsc::channel(4);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let session = backend
+            .shared
+            .install_session(gen, out_tx, cancel_tx)
+            .unwrap();
+        let info: DeviceInfo = serde_json::from_value(serde_json::json!({
+            "device_id": "rev-1",
+            "model": "test",
+            "hostname": "test",
+            "agent_version": "0.0.1",
+            "speaker_caps": {
+                "audio_session": { "duplex": "half", "echo_reference": false }
+            }
+        }))
+        .unwrap();
+        *session.device_info.write().unwrap() = Some(info);
+        backend.shared.online.store(true, Ordering::Release);
+        (session, cancel_rx)
+    }
+
+    #[tokio::test]
+    async fn endpoint_refuses_to_target_replacement_session() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (_session1, _cancel_rx1) = install_test_session(&backend, 1);
+        let endpoint = backend.acquire_realtime_endpoint().unwrap().unwrap();
+        let mut closed = endpoint.closed();
+        assert_eq!(endpoint.connection_id(), ConnectionId(1));
+        assert!(endpoint.is_connected());
+        assert!(!*closed.borrow());
+
+        let (out_tx2, mut out_rx2) = mpsc::channel(4);
+        let (cancel_tx2, _cancel_rx2) = watch::channel(false);
+        backend
+            .shared
+            .install_session(2, out_tx2, cancel_tx2)
+            .unwrap();
+        backend.shared.online.store(true, Ordering::Release);
+
+        assert_eq!(endpoint.connection_id(), ConnectionId(1));
+        assert!(!endpoint.is_connected());
+        closed.changed().await.unwrap();
+        assert!(*closed.borrow());
+        assert!(endpoint
+            .set_indicator(IndicatorState::Idle)
+            .await
+            .is_err());
+        assert!(out_rx2.try_recv().is_err(), "must not target new connection");
+    }
+
+    #[test]
+    fn endpoint_acquisition_fails_when_device_is_offline() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        assert!(backend.acquire_realtime_endpoint().is_err());
+    }
+
     #[test]
     fn shutdown_prevents_subsequent_session_installation() {
         let (ev_tx, _) = broadcast::channel(8);
@@ -797,4 +1167,76 @@ mod tests {
             .is_none());
         assert!(!backend.is_online());
     }
+    #[test]
+    fn binding_snapshot_is_isolated_per_session_and_ignores_stale_uplink() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (session1, _) = install_test_session(&backend, 1);
+        *session1.uplink.write().unwrap() = Some(UplinkStreamState {
+            connection_generation: ConnectionId(1),
+            stream_generation: 5,
+            stream_id: 42,
+            sample_rate: 16_000,
+            channels: 1,
+            format: "S16_LE".into(),
+            s32_shift: 0,
+        });
+        let snapshot = backend.binding_snapshot();
+        assert_eq!(snapshot.connection, ConnectionId(1));
+        assert!(snapshot.online);
+        assert_eq!(snapshot.uplink.as_ref().unwrap().stream_generation, 5);
+
+        let (out_tx2, _out_rx2) = mpsc::channel(4);
+        let (cancel_tx2, _cancel_rx2) = watch::channel(false);
+        backend
+            .shared
+            .install_session(2, out_tx2, cancel_tx2)
+            .unwrap();
+        backend.shared.online.store(true, Ordering::Release);
+        let snapshot = backend.binding_snapshot();
+        assert_eq!(snapshot.connection, ConnectionId(2));
+        assert!(snapshot.online);
+        assert!(
+            snapshot.uplink.is_none(),
+            "uplink state from the previous connection must not leak into the replacement"
+        );
+    }
+
+    #[test]
+    fn endpoint_acquisition_requires_hello_completed_connection() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (out_tx, _out_rx) = mpsc::channel(4);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let session = backend
+            .shared
+            .install_session(1, out_tx, cancel_tx)
+            .unwrap();
+        let info: DeviceInfo = serde_json::from_value(serde_json::json!({
+            "device_id": "rev-1",
+            "model": "test",
+            "hostname": "test",
+            "agent_version": "0.0.1",
+            "speaker_caps": {
+                "audio_session": { "duplex": "half", "echo_reference": false }
+            }
+        }))
+        .unwrap();
+        *session.device_info.write().unwrap() = Some(info);
+        // Session installed but Hello has not completed yet.
+        assert!(backend.acquire_realtime_endpoint().is_err());
+        backend.shared.online.store(true, Ordering::Release);
+        assert!(backend.acquire_realtime_endpoint().unwrap().is_some());
+
+        // Installing a replacement session clears online/capability state
+        // until that connection completes its own Hello.
+        let (out_tx2, _out_rx2) = mpsc::channel(4);
+        let (cancel_tx2, _cancel_rx2) = watch::channel(false);
+        backend
+            .shared
+            .install_session(2, out_tx2, cancel_tx2)
+            .unwrap();
+        assert!(backend.acquire_realtime_endpoint().is_err());
+    }
+
 }

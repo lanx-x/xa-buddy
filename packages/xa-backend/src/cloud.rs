@@ -15,8 +15,8 @@ use xa_agent_protocol::{
 use xa_speaker_types::BackendKind;
 
 use crate::{
-    BackendError, BackendEvent, BackendResult, PcmStreamHandle, PcmStreamParams, PlayUrlCmd,
-    SpeakCmd, SpeakerBackend,
+    BackendCapabilities, BackendError, BackendEvent, BackendResult, PcmStreamHandle,
+    PcmStreamParams, PlayUrlCmd, SpeakCmd, SpeakerBackend,
 };
 
 const USER_AGENT: &str = "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) Alamofire/6.0.103 MICO/iOSApp/appStore/6.0.103";
@@ -622,6 +622,7 @@ impl XiaomiCloudBackend {
             source: BackendKind::Cloud,
             device_id: device_id.clone(),
             info,
+            connection_generation: crate::ConnectionId::NONE,
         });
 
         // Background playback status monitor (active only while Playing so playlists auto-advance)
@@ -890,6 +891,10 @@ impl SpeakerBackend for XiaomiCloudBackend {
 
     fn mode(&self) -> BackendKind {
         BackendKind::Cloud
+    }
+
+    fn backend_capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::cloud()
     }
 
     fn is_online(&self) -> bool {

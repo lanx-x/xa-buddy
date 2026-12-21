@@ -314,19 +314,20 @@ impl AivsHookBridge {
 
     /// Fully deactivates `xa-aivs-hook.so`: removes triggers/socket, unmounts
     /// the bind-mounted init script, and restarts clean stock `mico_aivs_lab`.
-    pub async fn deactivate_and_unmount(&self) {
+    pub async fn deactivate_and_unmount(&self) -> anyhow::Result<()> {
         self.pause_fail_open();
         let _ = std::fs::remove_file(&self.sock_path);
         #[cfg(target_os = "linux")]
         {
             let has_hook = find_mico_aivs_pid_with_hook().is_some();
             let has_init = Path::new(HOOK_INIT_PATH).exists();
-            if has_hook || has_init {
+            let mounted = is_bind_mounted(STOCK_INIT_PATH)?;
+            if has_hook || has_init || mounted {
                 info!("unmounting xa-aivs-hook.so and restoring stock mico_aivs_lab");
-                rollback_bind_mount().await;
-                let _ = std::fs::remove_file(HOOK_INIT_PATH);
+                restore_stock_service(STOCK_INIT_PATH, HOOK_INIT_PATH, "mico_aivs_lab").await?;
             }
         }
+        Ok(())
     }
 
     /// Spawns the non-blocking Unix datagram socket listener receiving real-time
@@ -642,7 +643,7 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
     }
 
     // 5. Unmount any prior bind mount first so we read the clean stock init script
-    let _ = Command::new("umount").arg(STOCK_INIT_PATH).status().await;
+    unmount_if_mounted(STOCK_INIT_PATH).await?;
 
     let stock_init = std::fs::read_to_string(STOCK_INIT_PATH)
         .with_context(|| format!("failed to read {STOCK_INIT_PATH}"))?;
@@ -666,7 +667,12 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
 
     let restart_status = Command::new(STOCK_INIT_PATH).arg("restart").status().await;
     if !matches!(restart_status, Ok(s) if s.success()) {
-        rollback_bind_mount().await;
+        if let Err(err) =
+            restore_stock_service(STOCK_INIT_PATH, HOOK_INIT_PATH, "mico_aivs_lab").await
+        {
+            warn!(error = %err, "rollback after failed mico_aivs_lab restart also failed");
+            bail!("mico_aivs_lab restart failed and rollback failed: {err}");
+        }
         bail!("mico_aivs_lab restart failed; rolled back bind mount");
     }
 
@@ -678,15 +684,68 @@ async fn activate_linux_hook(so_bytes: &[u8], triggers_path: &str) -> anyhow::Re
         }
     }
 
-    rollback_bind_mount().await;
+    if let Err(err) = restore_stock_service(STOCK_INIT_PATH, HOOK_INIT_PATH, "mico_aivs_lab").await
+    {
+        warn!(error = %err, "rollback after hook load timeout also failed");
+        bail!("mico_aivs_lab did not load xa-aivs-hook.so within 4s and rollback failed: {err}");
+    }
     bail!("mico_aivs_lab did not load xa-aivs-hook.so within 4s; rolled back to stock");
 }
 
 #[cfg(target_os = "linux")]
-async fn rollback_bind_mount() {
+fn mounts_contain_target(content: &str, target: &str) -> bool {
+    content
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(target))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_bind_mounted(target: &str) -> anyhow::Result<bool> {
+    let content = std::fs::read_to_string("/proc/mounts")
+        .map_err(|err| anyhow::anyhow!("failed to read /proc/mounts: {err}"))?;
+    Ok(mounts_contain_target(&content, target))
+}
+
+/// Ensures `target` is not bind-mounted, treating an already-clean state as
+/// success. Used before reading the stock init script during activation.
+#[cfg(target_os = "linux")]
+pub(crate) async fn unmount_if_mounted(target: &str) -> anyhow::Result<()> {
     use tokio::process::Command;
-    let _ = Command::new("umount").arg(STOCK_INIT_PATH).status().await;
-    let _ = Command::new(STOCK_INIT_PATH).arg("restart").status().await;
+    if !is_bind_mounted(target)? {
+        return Ok(());
+    }
+    let status = Command::new("umount").arg(target).status().await;
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        other => {
+            if !is_bind_mounted(target)? {
+                info!(target, ?other, "target is no longer mounted after umount attempt");
+                Ok(())
+            } else {
+                bail!("failed to unmount {target}: {other:?}")
+            }
+        }
+    }
+}
+
+/// Restores a stock speaker service after a temporary hook bind mount.
+/// Idempotent: an already-unmounted target is not an error, while a failed
+/// stock service restart is reported and keeps the hook init marker for retry.
+#[cfg(target_os = "linux")]
+pub(crate) async fn restore_stock_service(
+    stock_init: &str,
+    hook_init: &str,
+    label: &str,
+) -> anyhow::Result<()> {
+    use tokio::process::Command;
+    unmount_if_mounted(stock_init).await?;
+    let restart = Command::new(stock_init).arg("restart").status().await;
+    match restart {
+        Ok(status) if status.success() => {}
+        other => bail!("failed to restart stock {label}: {other:?}"),
+    }
+    let _ = std::fs::remove_file(hook_init);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -797,6 +856,15 @@ mod tests {
         let stock = "start_service() {\n    procd_open_instance\n    procd_set_param command /usr/bin/mico_aivs_lab\n    procd_close_instance\n}\n";
         let patched = inject_ld_preload_init(stock, "/tmp/xa-agent/xa-aivs-hook.so").unwrap();
         assert!(patched.contains("procd_set_param env LD_PRELOAD=/tmp/xa-agent/xa-aivs-hook.so"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_bind_mount_entries() {
+        let mounts = "rootfs / rootfs rw 0 0\n/dev/root /etc/init.d mount rw 0 0\n";
+        assert!(mounts_contain_target(mounts, "/etc/init.d"));
+        assert!(!mounts_contain_target(mounts, "/etc/init.d/pns"));
+        assert!(!mounts_contain_target("garbage", "/etc/init.d"));
     }
 
     #[test]

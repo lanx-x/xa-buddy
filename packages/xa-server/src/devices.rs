@@ -97,7 +97,7 @@ pub struct SpeakerRegistry {
     cloud_creds: RwLock<HashMap<String, Arc<RwLock<XiaomiCloudCredentials>>>>,
     devices: RwLock<HashMap<String, RegisteredSpeaker>>,
     mutate_lock: Mutex<()>,
-    switch_lock: tokio::sync::Mutex<()>,
+    binding_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SpeakerRegistry {
@@ -123,7 +123,7 @@ impl SpeakerRegistry {
             cloud_creds,
             devices: RwLock::new(HashMap::new()),
             mutate_lock: Mutex::new(()),
-            switch_lock: tokio::sync::Mutex::new(()),
+            binding_locks: Mutex::new(HashMap::new()),
         };
         let saved = mgr.store.load_devices()?;
         for record in saved {
@@ -134,6 +134,20 @@ impl SpeakerRegistry {
 
     pub fn cloud_client(&self) -> Arc<XiaomiCloudClient> {
         self.cloud_client.clone()
+    }
+
+    /// Per-device lifecycle mutex. Binding synchronization, Agent activation
+    /// and mode switches for the same device must be serialized with this
+    /// lock, while different devices remain independent.
+    pub fn binding_lock(&self, device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .binding_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(device_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn upsert_cloud_credentials(
@@ -244,15 +258,6 @@ impl SpeakerRegistry {
             .values()
             .find(|e| e.backend.as_ref().is_some_and(|d| d.is_online()))
             .map(|e| e.record.device_id.clone())
-    }
-
-    pub fn online_backends(&self) -> Vec<Arc<dyn SpeakerBackend>> {
-        let guard = self.devices.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .values()
-            .filter(|e| e.backend.as_ref().is_some_and(|d| d.is_online()))
-            .filter_map(|e| e.backend.clone())
-            .collect()
     }
 
     pub fn get_summary(&self, device_id: &str) -> Option<CoreDeviceSummary> {
@@ -538,12 +543,48 @@ impl SpeakerRegistry {
         Ok(self.list_devices())
     }
 
+    /// Validates mode-switch preconditions without mutating runtime state or
+    /// interrupting active speaker activity. API handlers use this before
+    /// draining realtime sessions on the speaker actor.
+    pub fn validate_mode_switch(&self, device_id: &str, target_mode: BackendKind) -> Result<()> {
+        let record = self
+            .devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .ok_or_else(|| anyhow::anyhow!("音箱不存在"))?
+            .record
+            .clone();
+        if record.mode == target_mode {
+            return Ok(());
+        }
+        let agent = self
+            .get_agent(device_id)
+            .ok_or_else(|| anyhow::anyhow!("音箱助手尚未关联"))?;
+        match target_mode {
+            BackendKind::Cloud => {
+                if record
+                    .cloud()
+                    .and_then(|(uid, _)| self.resolve_cloud_creds(Some(uid)))
+                    .is_none()
+                {
+                    bail!("请先绑定小米账号")
+                }
+            }
+            BackendKind::Agent => {
+                if !agent.is_online() {
+                    bail!("音箱助手暂未连接，请检查电源和网络连接")
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn switch_device_mode(
         &self,
         device_id: &str,
         target_mode: BackendKind,
     ) -> Result<CoreDeviceSummary> {
-        let _switch = self.switch_lock.lock().await;
         let mut updated_record = self
             .devices
             .read()
@@ -560,6 +601,7 @@ impl SpeakerRegistry {
         let agent = self
             .get_agent(device_id)
             .ok_or_else(|| anyhow::anyhow!("音箱助手尚未关联"))?;
+        let mut hardware_touched = false;
         match target_mode {
             BackendKind::Cloud => {
                 if updated_record
@@ -571,6 +613,7 @@ impl SpeakerRegistry {
                 }
                 if agent.is_online() {
                     agent.enter_standby().await?;
+                    hardware_touched = true;
                 }
             }
             BackendKind::Agent => {
@@ -578,19 +621,64 @@ impl SpeakerRegistry {
                     bail!("音箱助手暂未连接，请检查电源和网络连接")
                 }
                 agent.activate().await?;
+                hardware_touched = true;
             }
         }
-        let _guard = self.mutate_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !self
-            .get_agent(device_id)
-            .is_some_and(|a| Arc::ptr_eq(&a, &agent))
-        {
-            bail!("接入方式已变更，请重试")
-        }
         let mode = target_mode.as_str();
-        updated_record.mode = target_mode;
-        self.insert_and_start(updated_record);
-        self.persist()?;
+        updated_record.mode = target_mode.clone();
+        // Persist a candidate snapshot without mutating the running record.
+        // `insert_and_start` must still observe the previous mode so it closes
+        // the old Cloud backend when moving to Agent and keeps the Agent
+        // management backend alive when moving to Cloud. On persistence failure
+        // roll back the hardware transition symmetrically.
+        let persist_result = (|| -> Result<()> {
+            let _guard = self
+                .mutate_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self
+                .get_agent(device_id)
+                .is_some_and(|a| Arc::ptr_eq(&a, &agent))
+            {
+                bail!("接入方式已变更，请重试");
+            }
+            let snapshot: Vec<SpeakerConfig> = {
+                let guard = self
+                    .devices
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !guard.contains_key(device_id) {
+                    bail!("音箱不存在");
+                }
+                guard
+                    .values()
+                    .map(|entry| {
+                        if entry.record.device_id == device_id {
+                            updated_record.clone()
+                        } else {
+                            entry.record.clone()
+                        }
+                    })
+                    .collect()
+            };
+            self.store.save_devices(&snapshot)?;
+            self.insert_and_start(updated_record.clone());
+            Ok(())
+        })();
+        if let Err(err) = persist_result {
+            if hardware_touched {
+                let rollback = match target_mode {
+                    BackendKind::Agent => agent.enter_standby().await,
+                    BackendKind::Cloud => agent.activate().await,
+                };
+                if let Err(rollback_err) = rollback {
+                    bail!(
+                        "切换接入方式持久化失败（{err}），且回滚硬件失败：{rollback_err}"
+                    );
+                }
+            }
+            return Err(err);
+        }
         info!(event_name="speaker.switched",%device_id,backend=mode,"已切换音箱连接方式");
         self.get_summary(device_id)
             .ok_or_else(|| anyhow::anyhow!("device `{device_id}` disappeared after mode switch"))
@@ -662,6 +750,7 @@ impl SpeakerRegistry {
                         source: BackendKind::Agent,
                         device_id: id,
                         info,
+                        connection_generation: agent.connection_id(),
                     });
                 }
             }
@@ -816,4 +905,267 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use xa_backend::{
+        BackendError, BackendResult, ConnectionId, PcmStreamHandle, PcmStreamParams, PlayUrlCmd,
+        SpeakCmd, UplinkStreamState,
+    };
+    use xa_agent_protocol::{DeviceInfo, InterruptMode, PlaybackAction, PlaybackStatus};
+
+    struct FakeBackend {
+        mode: BackendKind,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SpeakerBackend for FakeBackend {
+        fn device_id(&self) -> &str {
+            "dev"
+        }
+        fn mode(&self) -> BackendKind {
+            self.mode.clone()
+        }
+        fn is_online(&self) -> bool {
+            false
+        }
+        fn connection_id(&self) -> ConnectionId {
+            ConnectionId::NONE
+        }
+        fn current_uplink(&self) -> Option<UplinkStreamState> {
+            None
+        }
+        fn device_info(&self) -> Option<DeviceInfo> {
+            None
+        }
+        fn playback_status(&self) -> PlaybackStatus {
+            PlaybackStatus::Idle
+        }
+        async fn speak(&self, _cmd: SpeakCmd) -> BackendResult<()> {
+            Err(BackendError::Unsupported("speak".into()))
+        }
+        async fn play_url(&self, _cmd: PlayUrlCmd) -> BackendResult<()> {
+            Err(BackendError::Unsupported("play_url".into()))
+        }
+        async fn interrupt(
+            &self,
+            _dialog_id: Option<String>,
+            _mode: InterruptMode,
+        ) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn playback_ctrl(&self, _action: PlaybackAction) -> BackendResult<()> {
+            Ok(())
+        }
+        async fn open_pcm_stream(
+            &self,
+            _params: PcmStreamParams,
+        ) -> BackendResult<PcmStreamHandle> {
+            Err(BackendError::Unsupported("pcm".into()))
+        }
+        fn shutdown(&self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeProvider {
+        mode: BackendKind,
+    }
+
+    impl BackendProvider for FakeProvider {
+        fn kind(&self) -> BackendKind {
+            self.mode.clone()
+        }
+        fn create(
+            &self,
+            cfg: &SpeakerConfig,
+            _agent: Option<Arc<AgentBackend>>,
+            _registry: &SpeakerRegistry,
+        ) -> Option<Arc<dyn SpeakerBackend>> {
+            if cfg.mode != self.mode {
+                return None;
+            }
+            Some(Arc::new(FakeBackend {
+                mode: self.mode.clone(),
+                shutdown: Arc::new(AtomicBool::new(false)),
+            }))
+        }
+    }
+
+    fn test_record(mode: BackendKind) -> SpeakerConfig {
+        SpeakerConfig {
+            device_id: "dev".into(),
+            name: "dev".into(),
+            mode,
+            bindings: vec![
+                BackendBinding::Agent {
+                    external_id: "dev".into(),
+                    secret: None,
+                },
+                BackendBinding::XiaomiCloud {
+                    account_id: "uid".into(),
+                    device: XiaomiCloudDevice {
+                        mina_device_id: "mina".into(),
+                        serial_number: "sn".into(),
+                        name: "speaker".into(),
+                        hardware: "LX06".into(),
+                        miot_did: None,
+                        mac: None,
+                        rom_version: None,
+                        presence: None,
+                    },
+                },
+            ],
+            model: String::new(),
+            tts_voice: None,
+            sn: None,
+            hidden: false,
+        }
+    }
+
+    fn test_registry(
+        root: std::path::PathBuf,
+        record: SpeakerConfig,
+        fake_backend: Arc<FakeBackend>,
+    ) -> (SpeakerRegistry, Arc<AgentBackend>) {
+        let store = PersistentStore::new(root.clone()).unwrap();
+        store.save_devices(&[record.clone()]).unwrap();
+        store
+            .save_xiaomi_cloud_accounts(&[XiaomiCloudCredentials {
+                user_id: "uid".into(),
+                pass_token: "pass".into(),
+                service_token: "service".into(),
+                ssecurity: "security".into(),
+                client_device_id: "client".into(),
+            }])
+            .unwrap();
+        let (backend_event_tx, _) = broadcast::channel(8);
+        let agent = AgentBackend::new_reverse("dev".into(), backend_event_tx.clone());
+        let mut devices = HashMap::new();
+        devices.insert(
+            "dev".into(),
+            RegisteredSpeaker {
+                record,
+                backend: Some(fake_backend),
+                agent: Some(agent.clone()),
+                voice_input_mode: None,
+            },
+        );
+        let mut cloud_creds = HashMap::new();
+        cloud_creds.insert(
+            "uid".into(),
+            Arc::new(RwLock::new(XiaomiCloudCredentials {
+                user_id: "uid".into(),
+                pass_token: "pass".into(),
+                service_token: "service".into(),
+                ssecurity: "security".into(),
+                client_device_id: "client".into(),
+            })),
+        );
+        let registry = SpeakerRegistry {
+            providers: BackendRegistry(vec![
+                Box::new(FakeProvider {
+                    mode: BackendKind::Agent,
+                }),
+                Box::new(FakeProvider {
+                    mode: BackendKind::Cloud,
+                }),
+            ]),
+            store,
+            backend_event_tx,
+            cloud_client: Arc::new(XiaomiCloudClient::new().unwrap()),
+            cloud_creds: RwLock::new(cloud_creds),
+            devices: RwLock::new(devices),
+            mutate_lock: Mutex::new(()),
+            binding_locks: Mutex::new(HashMap::new()),
+        };
+        (registry, agent)
+    }
+
+    #[tokio::test]
+    async fn switching_agent_to_cloud_keeps_agent_backend_alive() {
+        let root = std::env::temp_dir().join(format!("xa-devices-test-{}", uuid::Uuid::new_v4()));
+        let fake_agent = Arc::new(FakeBackend {
+            mode: BackendKind::Agent,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        });
+        let (registry, agent) = test_registry(root.clone(), test_record(BackendKind::Agent), fake_agent.clone());
+        let summary = registry
+            .switch_device_mode("dev", BackendKind::Cloud)
+            .await
+            .unwrap();
+        assert_eq!(summary.mode, BackendKind::Cloud);
+        assert!(
+            !fake_agent.shutdown.load(Ordering::SeqCst),
+            "switching to Cloud must keep the Agent management connection alive"
+        );
+        assert!(
+            registry
+                .get_agent("dev")
+                .is_some_and(|current| Arc::ptr_eq(&current, &agent)),
+            "agent identity must be preserved across mode switch"
+        );
+        let persisted = registry.store.load_devices().unwrap();
+        assert_eq!(persisted[0].mode, BackendKind::Cloud);
+        assert_eq!(
+            registry.devices.read().unwrap().get("dev").unwrap().record.mode,
+            BackendKind::Cloud
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn failed_mode_persistence_leaves_running_binding_unchanged() {
+        let root = std::env::temp_dir().join(format!("xa-devices-test-{}", uuid::Uuid::new_v4()));
+        let fake_agent = Arc::new(FakeBackend {
+            mode: BackendKind::Agent,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        });
+        let (registry, _agent) = test_registry(root.clone(), test_record(BackendKind::Agent), fake_agent.clone());
+        let devices_path = root.join("devices.json");
+        std::fs::remove_file(&devices_path).unwrap();
+        std::fs::create_dir_all(&devices_path).unwrap();
+
+        let err = registry
+            .switch_device_mode("dev", BackendKind::Cloud)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to rename") || err.to_string().contains("devices"), "{err}");
+        let guard = registry.devices.read().unwrap();
+        let entry = guard.get("dev").unwrap();
+        assert_eq!(entry.record.mode, BackendKind::Agent);
+        assert_eq!(entry.backend.as_ref().unwrap().mode(), BackendKind::Agent);
+        assert!(!fake_agent.shutdown.load(Ordering::SeqCst));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replacing_cloud_binding_with_agent_shuts_down_old_cloud_backend() {
+        let root = std::env::temp_dir().join(format!("xa-devices-test-{}", uuid::Uuid::new_v4()));
+        let fake_cloud = Arc::new(FakeBackend {
+            mode: BackendKind::Cloud,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        });
+        let (registry, _agent) = test_registry(root.clone(), test_record(BackendKind::Cloud), fake_cloud.clone());
+        let mut record = registry.devices.read().unwrap().get("dev").unwrap().record.clone();
+        record.mode = BackendKind::Agent;
+        registry.insert_and_start(record);
+        assert!(
+            fake_cloud.shutdown.load(Ordering::SeqCst),
+            "leaving Cloud mode must shut down the old Cloud backend"
+        );
+        let guard = registry.devices.read().unwrap();
+        let entry = guard.get("dev").unwrap();
+        assert_eq!(entry.record.mode, BackendKind::Agent);
+        assert_eq!(entry.backend.as_ref().unwrap().mode(), BackendKind::Agent);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

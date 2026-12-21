@@ -18,6 +18,7 @@ pub struct ArbiterOutcome {
     pub skipped_reason: Option<String>,
 }
 
+use crate::audio_session::RealtimeExit;
 use crate::playback::PlaybackCoordinator;
 use crate::store::{DndDaySlot, DndPolicy, PersistentStore};
 
@@ -113,7 +114,8 @@ struct QueuedItem {
 
 mod actor;
 pub mod conversation;
-use actor::{SpeakerHandle, Work};
+pub(crate) use actor::SpeakerHandle;
+use actor::Work;
 fn estimate_tts_duration(text: &str) -> Duration {
     let chars = text.chars().filter(|c| !c.is_whitespace()).count() as u64;
     let ms = (chars.saturating_mul(260) + 2_500).clamp(3_000, 30_000);
@@ -562,7 +564,7 @@ async fn play_dialog_pcm(
         _ = &mut cancel_rx => Err(anyhow::anyhow!("audio reply dialog interrupted")),
         res = proxy.open_pcm_stream(source) => res,
     }?;
-    let handle = item
+    let mut handle = item
         .backend
         .open_pcm_stream(PcmStreamParams {
             sample_rate,
@@ -751,8 +753,10 @@ async fn execute_audio_item(
                                 playback_id: Some(id),
                                 priority: item.priority,
                             },
-                            interrupt_first: item.backend.mode()
-                                == xa_skill_protocol::BackendKind::Cloud,
+                            interrupt_first: item
+                                .backend
+                                .backend_capabilities()
+                                .explicit_reply_interrupt,
                             seek_ms: None,
                         })
                         .await?;
@@ -845,7 +849,7 @@ async fn execute_audio_item(
             // before ACKing `Speak`, so TTS has already finished. Cloud MiNA returns
             // asynchronously and falls back to `estimate_tts_duration`.
             let delayed_resume = if exec_res.is_ok()
-                && item.backend.mode() == xa_skill_protocol::BackendKind::Cloud
+                && item.backend.backend_capabilities().async_speak_completion
             {
                 match &item.action {
                     AudioAction::Speak { text, .. } => Some(estimate_tts_duration(text)),
@@ -868,9 +872,13 @@ pub struct SpeakerRuntime {
     dnd: Arc<RwLock<DndPolicy>>,
     dnd_write_lock: Mutex<()>,
     queues: Mutex<HashMap<String, Arc<SpeakerHandle>>>,
+    connections: Mutex<HashMap<String, xa_backend::ConnectionId>>,
     http: reqwest::Client,
 
     playback: Option<Arc<PlaybackCoordinator>>,
+    audio_bus: Option<Arc<crate::audio_bus::AudioBus>>,
+    audio_sessions: Option<Arc<crate::audio_session::AudioSessionRouter>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SpeakerRuntime {
@@ -898,10 +906,27 @@ impl SpeakerRuntime {
             dnd: Arc::new(RwLock::new(dnd)),
             dnd_write_lock: Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
             http,
 
             playback,
+            audio_bus: None,
+            audio_sessions: None,
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Enables realtime audio sessions for this runtime. Session lifecycle is
+    /// owned by each device's speaker actor; the runtime only supplies the shared
+    /// audio bus and uplink router dependencies.
+    pub fn with_realtime_audio(
+        mut self,
+        audio_bus: Arc<crate::audio_bus::AudioBus>,
+        audio_sessions: Arc<crate::audio_session::AudioSessionRouter>,
+    ) -> Self {
+        self.audio_bus = Some(audio_bus);
+        self.audio_sessions = Some(audio_sessions);
+        self
     }
 
     pub fn get_dnd(&self) -> DndPolicy {
@@ -970,15 +995,39 @@ impl SpeakerRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn tracked_connection(&self, id: &str) -> Option<xa_backend::ConnectionId> {
+        self.connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+    }
+
     pub(crate) fn speaker(&self, id: &str) -> Arc<SpeakerHandle> {
+        // Lock order: connections -> queues, matching connection lifecycle
+        // updates so an actor created after Connected still inherits the
+        // current connection generation.
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let initial_connection = connections
+            .get(id)
+            .copied()
+            .unwrap_or(xa_backend::ConnectionId::NONE);
         self.queues
             .lock()
             .unwrap()
             .entry(id.to_owned())
             .or_insert_with(|| {
-                SpeakerHandle::start(
+                SpeakerHandle::start_with_shutdown(
                     id.to_owned(),
                     self.playback.as_ref().map(|p| p.for_speaker()),
+                    self.audio_bus.clone(),
+                    self.audio_sessions.clone(),
+                    self.shutting_down.clone(),
+                    initial_connection,
                 )
             })
             .clone()
@@ -1006,14 +1055,148 @@ impl SpeakerRuntime {
             }
         }
     }
-    pub async fn remove(&self, id: &str) {
-        let handle = self.queues.lock().unwrap().remove(id);
-        if let Some(h) = handle {
-            h.reset().await;
-            h.conversation.end(id, None, "offline").await;
-            if let Some(p) = &h.focus {
-                p.on_device_offline(id).await
+    /// Signals all active realtime sessions and waits for their unified cleanup
+    /// path to release capture, playback and speaker foreground ownership.
+    pub async fn stop_all_realtime(&self) {
+        // Refuse new sessions before taking the device snapshot so a handle
+        // created concurrently still inherits the shutdown state.
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
+        let handles: Vec<_> = self
+            .queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let results = futures_util::future::join_all(handles.into_iter().map(|handle| async move {
+            let id = handle.id.clone();
+            // One absolute deadline covers both enqueueing the stop request
+            // and waiting for cleanup, so a full actor mailbox cannot hang
+            // global shutdown past the timeout.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            let result: Result<RealtimeExit, String> = tokio::time::timeout_at(deadline, async {
+                let rx = handle
+                    .realtime_stop_receiver()
+                    .await
+                    .map_err(|err| err.to_string())?;
+                rx.await.map_err(|_| "stop waiter closed".to_string())
+            })
+            .await
+            .map_err(|_| "timed out".to_string())
+            .and_then(|res| res);
+            (id, result)
+        }))
+        .await;
+        for (id, result) in results {
+            match result {
+                Ok(RealtimeExit::Clean) => {}
+                Ok(RealtimeExit::CleanupFailed) => {
+                    tracing::warn!(speaker = %id, "realtime audio session cleanup failed during shutdown");
+                }
+                Err(err) => {
+                    tracing::warn!(speaker = %id, error = %err, "waiting for realtime audio session cleanup failed during shutdown");
+                }
             }
+        }
+    }
+
+    pub async fn connection_established(&self, id: &str, generation: xa_backend::ConnectionId) {
+        let handle = {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            connections.insert(id.to_string(), generation);
+            self.queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned()
+        };
+        if let Some(handle) = handle {
+            handle.connection_established(generation).await;
+        }
+    }
+
+    /// Clears any tracked transport binding for a device (for example when its
+    /// active backend switches away from Agent without closing the underlying
+    /// management socket). The actor is retained and receives ConnectionLost
+    /// for the generation it was actually holding.
+    pub async fn disconnect_device(&self, id: &str) {
+        let (generation, handle) = {
+            let mut connections = self
+                .connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let generation = connections.remove(id);
+            let handle = self
+                .queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned();
+            (generation, handle)
+        };
+        if let (Some(generation), Some(handle)) = (generation, handle) {
+            handle.connection_lost(generation).await;
+        }
+    }
+
+    /// Stops device activity and blocks new realtime starts while the
+    /// backend binding is switched. The timing guarantees that realtime
+    /// hardware cleanup completes before the old backend enters standby or the
+    /// new backend is bound. The device's speaker actor is kept registered so
+    /// only one actor ever owns the physical speaker lifecycle.
+    pub async fn begin_device_switch(&self, id: &str) -> Result<()> {
+        self.speaker(id).begin_mode_switch().await
+    }
+
+    pub async fn end_device_switch(&self, id: &str) {
+        let handle = self
+            .queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        if let Some(handle) = handle {
+            handle.end_mode_switch().await;
+        }
+    }
+
+    pub async fn stop_realtime_for_skill(&self, skill_id: &str) {
+        let handles: Vec<_> = self
+            .queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for handle in handles {
+            handle.realtime_stop_for_skill(skill_id).await;
+        }
+    }
+
+    /// Synchronously detaches a device handle from the runtime map so later
+    /// callbacks cannot reuse stale state while cleanup proceeds asynchronously.
+    pub(crate) fn detach(&self, id: &str) -> Option<Arc<SpeakerHandle>> {
+        self.queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+    }
+
+    pub(crate) async fn cleanup_removed(&self, id: &str, handle: Arc<SpeakerHandle>) {
+        handle.reset().await;
+        handle.conversation.end(id, None, "offline").await;
+        if let Some(p) = &handle.focus {
+            p.on_device_offline(id).await
+        }
+    }
+
+    pub async fn remove(&self, id: &str) {
+        if let Some(handle) = self.detach(id) {
+            self.cleanup_removed(id, handle).await;
         }
     }
     pub async fn run<T: Send + 'static>(
@@ -1211,7 +1394,7 @@ impl SpeakerRuntime {
                     }
                     PreparedAction::Voice(step) => match step {
                         Step::Speak { text, voice, .. } => {
-                            let cloud = backend.mode() == xa_skill_protocol::BackendKind::Cloud;
+                            let caps = backend.backend_capabilities();
                             let duration = estimate_tts_duration(&text);
                             let spoken_text = text.clone();
                             let voice = devices.resolve_tts_voice(backend.device_id(), voice);
@@ -1222,7 +1405,8 @@ impl SpeakerRuntime {
                                         text,
                                         voice,
                                         dialog_id: dialog.clone(),
-                                        interrupt_first: cloud && dialog.is_some(),
+                                        interrupt_first: caps.explicit_reply_interrupt
+                                            && dialog.is_some(),
                                     },
                                     priority,
                                     source,
@@ -1236,9 +1420,10 @@ impl SpeakerRuntime {
                             );
                             spoken_texts.push(spoken_text);
                             summary.had_output = true;
-                            if cloud && !prepared.is_empty() {
-                                // Cloud MiNA speaks asynchronously; wait an estimated duration before
-                                // the next action so the sequence does not overlap.
+                            if caps.async_speak_completion && !prepared.is_empty() {
+                                // Asynchronous reply backends acknowledge speak before playback
+                                // finishes; wait an estimated duration before the next action so
+                                // the sequence does not overlap.
                                 tokio::time::sleep(duration).await;
                             }
                         }
@@ -1739,6 +1924,12 @@ mod tests {
         }
         fn mode(&self) -> BackendKind {
             self.mode.clone()
+        }
+        fn backend_capabilities(&self) -> xa_backend::BackendCapabilities {
+            match self.mode {
+                BackendKind::Agent => xa_backend::BackendCapabilities::agent(),
+                BackendKind::Cloud => xa_backend::BackendCapabilities::cloud(),
+            }
         }
         fn is_online(&self) -> bool {
             self.online.load(std::sync::atomic::Ordering::Relaxed)

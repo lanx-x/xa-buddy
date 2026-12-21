@@ -44,7 +44,6 @@ pub struct AppState {
     pub skills: Arc<SkillManager>,
 
     pub voice_engine: Arc<crate::voice_engine::VoiceEngineBridge>,
-    pub audio_sessions: Arc<crate::audio_session::AudioSessionManager>,
     pub audio_bus: Arc<crate::audio_bus::AudioBus>,
     pub xiaomi_cloud: Arc<crate::xiaomi_cloud::XiaomiCloudManager>,
     pub log_hub: crate::log_hub::ServerLogHub,
@@ -314,11 +313,14 @@ async fn api_unbind_device(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
+    if state.devices.get_summary(&id).is_none() {
+        return json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found"));
+    }
+    // Stop the device actor and release realtime hardware/foreground resources
+    // while the backend is still registered, then unbind and shut it down.
+    state.speaker_runtime.remove(&id).await;
     match state.devices.unbind_device(&id) {
-        Ok(true) => {
-            state.speaker_runtime.remove(&id).await;
-            Json(serde_json::json!({ "deleted": true })).into_response()
-        }
+        Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
         Ok(false) => json_error(StatusCode::NOT_FOUND, format!("device `{id}` not found")),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -1566,7 +1568,7 @@ async fn handle_internal_pcm_ws(
         }
     };
 
-    let handle = match backend
+    let mut handle = match backend
         .open_pcm_stream(PcmStreamParams {
             sample_rate: start.sample_rate,
             channels: start.channels,
@@ -1863,28 +1865,12 @@ async fn api_put_device_mode(
     if let Err(resp) = check_admin_auth(&state.config, &headers) {
         return resp;
     }
-    if let Some(current) = state
-        .devices
-        .get_summary(&id)
-        .filter(|d| d.mode == req.mode)
-    {
-        return Json(current).into_response();
-    }
-    match state.devices.switch_device_mode(&id, req.mode).await {
-        Ok(summary) => {
-            state.speaker_runtime.remove(&id).await;
-            if summary.mode == BackendKind::Agent {
-                if let Some(d) = state.devices.get_agent(&id) {
-                    state
-                        .voice_engine
-                        .apply_input_mode(d.as_ref(), false)
-                        .await;
-                    let (kw, re) = state.skills.collect_specific_preempt_triggers().await;
-                    let _ = d.sync_voice_triggers(kw, re).await;
-                }
-            }
-            Json(summary).into_response()
-        }
+    // The transaction runs in its own task so an HTTP client cancellation
+    // cannot drop the future midway through BeginModeSwitch/EndModeSwitch or
+    // leave the device permanently in switching state. Concurrent switches
+    // for the same device are serialized by the registry's binding lock.
+    match state.switch_device_mode_transaction(&id, req.mode).await {
+        Ok(summary) => Json(summary).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
