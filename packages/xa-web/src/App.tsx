@@ -141,9 +141,8 @@ function SkillPhrases({ skill }: { skill: SkillSummary }) {
         const label = wake ? '专属唤醒词' : '触发关键词'
         return (
           <span key={`${index}-${phrase}`} title={label}
-            className={`inline-flex max-w-full items-center gap-1 rounded-xl rounded-bl-[3px] px-2 py-1 text-xs ${
-              skill.enabled ? 'bg-accent-50 text-accent-700' : 'bg-slate-100 text-slate-500'
-            }`}>
+            className={`inline-flex max-w-full items-center gap-1 rounded-xl rounded-bl-[3px] px-2 py-1 text-xs ${skill.enabled ? 'bg-accent-50 text-accent-700' : 'bg-slate-100 text-slate-500'
+              }`}>
             <svg aria-hidden="true" className="shrink-0" width="14" height="14" viewBox="0 0 16 16"
               fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
               {wake ? (
@@ -1720,7 +1719,6 @@ export default function App() {
                             </div>
                           ) : (
                             visibleDevices.map((dev) => {
-                              const modeLabel = dev.mode === 'agent' ? '音箱助手' : '小米云端'
                               const playback = devicePlayback(dev, skills)
                               const media = playback.visibleMedia
                               const playLabel = dev.online ? activityLabels[dev.activity ?? ''] ?? playback.label : playback.label
@@ -1813,7 +1811,7 @@ export default function App() {
                                             {dev.device_id}
                                           </span>
                                           <span>·</span>
-                                          <span>{modeLabel}</span>
+                                          <span>控制方式</span>
                                           {dev.has_agent && dev.has_cloud && (
                                             <span className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 ml-1">
                                               <button
