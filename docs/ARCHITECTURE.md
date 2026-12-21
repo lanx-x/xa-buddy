@@ -71,7 +71,7 @@ SDK 和所有技能由 [xa-buddy-skills](https://github.com/lanx-x/xa-buddy-skil
 
 ## 音频处理总线
 
-LX06 的全双工采集由音箱助手在本机完成。启动 PNS 前开启 `Loopback Enable`，从同一帧中读取固定麦克风与播放参考，交给 Agent 内的 WebRTC AEC3 消除回声。Agent 每 20 ms 上送一帧单声道音频，播放期间持续采集。参考信号仅在音箱内使用，因此 `echo_reference` 为 `false`。启动时需收到有效采集帧，结束或启动失败时恢复混音器和原厂 PNS。小米云端不提供这条采集路径。
+LX06 的全双工采集采用 ALSA 共享采集 + 服务端回声消除。音箱助手在显式初始化阶段按 `micocfg_model` 解析数据化的音频采集 Profile（内置 LX06：`arecord -D noop` 原生 48 kHz 8 通道 `S32_LE` / `dsnoop`，固定麦克风 CH5 与播放参考 CH6，开启 `Loopback Enable`；未知机型回退半双工，可通过 `agent.toml` 的 `[audio.models.<MODEL>]` / `[audio.profile]` 覆盖设备名、采样格式、通道、增益与混音器控制），`device_info()` 保持纯只读快照。为保证冷启动待机零侵入，回声参考探测在 `Activate` 激活时执行（且播放活跃时自动标记为可重试的 `Busy` 而不打断播放）：探测先校验完整的 `EchoRefPacker` 打包与降采样链路，再捕获目标格式并播放一段短暂低音量校准 chirp，经打包为规范 16 kHz 双通道 `S16_LE`（CH0=麦克风，CH1=硬件同步播放参考）后验证参考能量与互相关性；硬件不支持自动降级半双工，混音器恢复失败则进入统一待机恢复状态，并在冷启动/待机清理时恢复残留的 `loopback.before`。探测结果通过 `capabilities_updated` 与 `DeviceInfo.echo_probe` 上报服务端。探测通过后 Agent 与原厂 PNS 并行采集，按规范 16 kHz 双通道 `S16_LE` 契约每 20 ms 携带 `echo_reference` 增益调参元数据上送至 `xa-server`（因此 `speaker_caps.audio_session.echo_reference` 为 `true`）。服务端 `audio_bus.rs` 严格校验规范线格式，在每条带回声参考的上行流上运行独立 WebRTC AEC3 线程（`audio_aec.rs`），会话在发出 `session.start` 前等待 AEC3 初始化就绪以消除启动竞态；若初始化或运行中 AEC3 失败则降级为仅提取 CH0 的半双工门控，并在运行中向技能推送 `session.duplex_changed`。无需 `LD_PRELOAD` Hook 或重启原厂 PNS；小米云端不提供这条采集路径。
 
 服务端 `audio_bus.rs` 统一接收音箱上行 PCM，在每台音箱独立任务中按原始格式一次性规范化为 16 kHz 单声道 S16_LE，再依次执行可插拔 `AudioProcessor` 阶段（可扩展降噪/AEC 等），最后分发给注册的 `AudioConsumer`（技能双向音频会话与可选 `xa-voice`）；技能下行 PCM 携带实际采样格式经过同一处理器链后写入音箱。`xa-voice` 处理器保持可选，不注册时总线为直通。音频流使用 `(connection_generation, stream_generation, stream_id)` 完整身份，连接替换时总线立即失效旧连接的全部音频流和积压任务，异步处理器完成后再次校验流身份；路由创建时绑定不可变连接身份，只允许订阅同一连接上的音频流，流重启时重置序列边界。
 

@@ -100,7 +100,7 @@ export function installDemoMock() {
         { id: 'XiaoMi_xinran', label: '泡芙' },
       ],
     },
-    audio_session: { duplex: 'full', echo_reference: false },
+    audio_session: { duplex: 'full', echo_reference: true },
   }
 
   const cloudCaps: NonNullable<DeviceSummary['speaker_caps']> = {
@@ -122,6 +122,7 @@ export function installDemoMock() {
       agent_version: '0.1.15',
       firmware_version: '1.94.13',
       mic_muted: false,
+      mic_recording: false,
       sn: 'DEMO/00001',
       vendor: 'xiaomi',
       has_agent: true,
@@ -150,6 +151,7 @@ export function installDemoMock() {
       agent_version: null,
       firmware_version: null,
       mic_muted: null,
+      mic_recording: false,
       sn: 'DEMO/00002',
       vendor: 'xiaomi',
       has_agent: false,

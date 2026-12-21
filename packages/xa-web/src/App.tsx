@@ -1998,16 +1998,25 @@ export default function App() {
                                       <div
                                         className={`text-sm font-semibold mt-0.5 ${dev.mic_muted === true
                                           ? 'text-amber-600'
-                                          : dev.mic_muted === false
-                                            ? 'text-emerald-600'
-                                            : 'text-slate-400'
+                                          : dev.mic_recording
+                                            ? 'text-rose-600 inline-flex items-center gap-1.5'
+                                            : dev.mic_muted === false
+                                              ? 'text-emerald-600'
+                                              : 'text-slate-400'
                                           }`}
                                       >
-                                        {dev.mic_muted === true
-                                          ? '已静音'
-                                          : dev.mic_muted === false
-                                            ? '拾音开启'
-                                            : '未上报'}
+                                        {dev.mic_muted === true ? (
+                                          '禁用'
+                                        ) : dev.mic_recording ? (
+                                          <>
+                                            <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                                            <span>录音中</span>
+                                          </>
+                                        ) : dev.mic_muted === false ? (
+                                          '待机'
+                                        ) : (
+                                          '未上报'
+                                        )}
                                       </div>
                                     </div>
                                     <div className="min-w-0">

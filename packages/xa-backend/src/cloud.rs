@@ -816,6 +816,7 @@ impl XiaomiCloudBackend {
             },
             firmware_version: self.cloud_dev.rom_version.clone(),
             mic_muted: None,
+            echo_probe: None,
         }
     }
 

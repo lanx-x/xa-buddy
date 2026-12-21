@@ -852,6 +852,7 @@ fn to_summary(entry: &RegisteredSpeaker) -> CoreDeviceSummary {
         agent_version,
         firmware_version,
         mic_muted,
+        mic_recording: entry.backend.as_ref().is_some_and(|d| d.current_uplink().is_some()),
         sn,
         mac: None,
         vendor: info.as_ref().map(|i| i.vendor.clone()).unwrap_or_default(),

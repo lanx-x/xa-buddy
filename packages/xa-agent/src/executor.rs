@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +8,15 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use xa_agent_protocol::{
     AgentMessage, DeviceInfo, InterruptMode, NativeTtsCapability, NativeTtsVoice, PlaybackEvent,
     PlaybackStatus,
 };
+
+use crate::platforms::generic_linux::{force_kill_and_verify_dead, kill_and_reap};
 
 const MAX_INTERRUPTED_DIALOGS: usize = 64;
 const CMD_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
@@ -119,6 +122,7 @@ impl SpeakerExecutor {
             sn,
             firmware_version,
             mic_muted,
+            echo_probe: None,
         }
     }
 
@@ -592,26 +596,53 @@ impl SpeakerExecutor {
     }
 }
 
+struct DoneSignalGuard {
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for DoneSignalGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 struct ActiveStreamHandle {
     instance_id: u64,
     owner_session_id: u64,
     stream_id: u32,
-    /// `None` once `end()` has been called and the stream is draining.
+    /// `None` once `end()` or cancellation has been requested.
     chunk_tx: Option<mpsc::Sender<Vec<u8>>>,
-    cancel_tx: Option<oneshot::Sender<()>>,
+    cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
+    child_pid: Arc<AtomicU32>,
+    handle: JoinHandle<()>,
 }
 
 /// Manages real-time PCM audio streaming piped directly into ALSA `aplay`.
 /// Audio writes run in a dedicated background task fed by a bounded queue, so
 /// global management locks are never held across pipe I/O and cancellation
 /// remains immediate even while draining or when ALSA stalls.
+///
+/// Ownership of `ActiveStreamHandle` stays in `self.active` until BOTH the
+/// player worker task has exited AND the `aplay` child PID is confirmed dead,
+/// matching the ALSA capture supervisor so cancelled/timed-out stops remain
+/// retryable during standby recovery.
 #[derive(Clone)]
 pub struct PcmStreamManager {
     alsa_device: Option<String>,
     /// Serializes start/cancel lifecycle transitions without blocking `write_chunk`.
     lifecycle_lock: Arc<Mutex<()>>,
     active: Arc<Mutex<Option<ActiveStreamHandle>>>,
+    #[cfg(test)]
+    kill_verifier: Option<Arc<dyn Fn(u32) -> bool + Send + Sync>>,
 }
 
 impl PcmStreamManager {
@@ -620,6 +651,28 @@ impl PcmStreamManager {
             alsa_device,
             lifecycle_lock: Arc::new(Mutex::new(())),
             active: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            kill_verifier: None,
+        }
+    }
+
+    async fn verify_child_dead(&self, pid: u32) -> bool {
+        #[cfg(test)]
+        if let Some(verifier) = &self.kill_verifier {
+            return verifier(pid);
+        }
+        force_kill_and_verify_dead(pid).await
+    }
+
+    /// Signals cancellation to any active player without blocking on
+    /// `lifecycle_lock` or removing ownership. Used by `enter_standby` before
+    /// draining in-flight commands so writers/drainers unblock immediately while
+    /// confirmed process reap still runs during standby cleanup.
+    pub async fn signal_cancel_all(&self) {
+        let mut guard = self.active.lock().await;
+        if let Some(h) = guard.as_mut() {
+            h.chunk_tx = None;
+            let _ = h.cancel_tx.send(true);
         }
     }
 
@@ -634,19 +687,9 @@ impl PcmStreamManager {
         validate_pcm_params(sample_rate, channels, format)?;
         let _lifecycle = self.lifecycle_lock.lock().await;
 
-        // Stop any previous active or draining stream outside the state lock.
-        let prev = {
-            let mut guard = self.active.lock().await;
-            guard.take()
-        };
-        if let Some(handle) = prev {
-            debug!(
-                prev_owner = handle.owner_session_id,
-                prev_stream_id = handle.stream_id,
-                "cancelling previous PCM stream before starting new stream"
-            );
-            cancel_and_wait(handle).await;
-        }
+        // Confirm any previous active or draining stream has exited before
+        // spawning a replacement `aplay` process.
+        self.cancel_matching_locked(|_| true).await?;
 
         let rate_str = sample_rate.to_string();
         let ch_str = channels.to_string();
@@ -666,20 +709,29 @@ impl PcmStreamManager {
         let mut child = cmd
             .spawn()
             .context("failed to spawn aplay for PCM streaming")?;
-        let mut stdin = child.stdin.take().context("aplay stdin unavailable")?;
+        let child_pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = kill_and_reap(&mut child, &child_pid).await;
+                bail!("aplay stdin unavailable");
+            }
+        };
 
         let instance_id = NEXT_STREAM_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(PCM_QUEUE_CAPACITY);
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
 
         let active_ref = Arc::clone(&self.active);
-        tokio::spawn(async move {
-            let mut cancelled = false;
-            loop {
+        let child_pid_worker = Arc::clone(&child_pid);
+        let handle = tokio::spawn(async move {
+            let _done_guard = DoneSignalGuard { tx: done_tx };
+            let mut cancelled = *cancel_rx.borrow();
+            while !cancelled {
                 tokio::select! {
                     biased;
-                    _ = &mut cancel_rx => {
+                    _ = wait_watch_true(&mut cancel_rx) => {
                         cancelled = true;
                         break;
                     }
@@ -688,7 +740,7 @@ impl PcmStreamManager {
                             Some(data) => {
                                 tokio::select! {
                                     biased;
-                                    _ = &mut cancel_rx => {
+                                    _ = wait_watch_true(&mut cancel_rx) => {
                                         cancelled = true;
                                         break;
                                     }
@@ -721,40 +773,44 @@ impl PcmStreamManager {
             drop(stdin);
 
             if cancelled {
-                let _ = child.kill().await;
+                let _ = kill_and_reap(&mut child, &child_pid_worker).await;
                 info!(owner_session_id, stream_id, "cancelled aplay PCM stream");
             } else {
                 // Draining state: still cancellable until aplay exits or drain timeout elapses.
                 tokio::select! {
                     biased;
-                    _ = &mut cancel_rx => {
-                        let _ = child.kill().await;
+                    _ = wait_watch_true(&mut cancel_rx) => {
+                        let _ = kill_and_reap(&mut child, &child_pid_worker).await;
                         info!(owner_session_id, stream_id, "cancelled draining aplay PCM stream");
                     }
                     wait_res = tokio::time::timeout(PCM_DRAIN_TIMEOUT, child.wait()) => {
                         match wait_res {
                             Ok(Ok(_)) => {
+                                child_pid_worker.store(0, Ordering::Release);
                                 info!(owner_session_id, stream_id, "finished aplay PCM stream");
                             }
                             Ok(Err(err)) => {
                                 warn!(stream_id, error = %err, "aplay wait error");
+                                let _ = kill_and_reap(&mut child, &child_pid_worker).await;
                             }
                             Err(_) => {
                                 warn!(stream_id, "aplay drain timed out, killing player");
-                                let _ = child.kill().await;
+                                let _ = kill_and_reap(&mut child, &child_pid_worker).await;
                             }
                         }
                     }
                 }
             }
 
-            {
+            // Only clear ownership automatically when the child process is
+            // confirmed reaped; otherwise keep the handle so cancel/standby
+            // recovery can force-kill and verify exit.
+            if child_pid_worker.load(Ordering::Acquire) == 0 {
                 let mut guard = active_ref.lock().await;
                 if guard.as_ref().map(|h| h.instance_id) == Some(instance_id) {
                     guard.take();
                 }
             }
-            let _ = done_tx.send(true);
         });
 
         info!(
@@ -768,8 +824,10 @@ impl PcmStreamManager {
             owner_session_id,
             stream_id,
             chunk_tx: Some(chunk_tx),
-            cancel_tx: Some(cancel_tx),
+            cancel_tx,
             done_rx,
+            child_pid,
+            handle,
         });
         Ok(())
     }
@@ -810,7 +868,7 @@ impl PcmStreamManager {
     }
 
     pub async fn end(&self, owner_session_id: u64, stream_id: u32) -> Result<()> {
-        let mut done_rx = {
+        let (mut done_rx, child_pid) = {
             let mut guard = self.active.lock().await;
             let Some(h) = guard.as_mut() else {
                 return Ok(());
@@ -820,75 +878,92 @@ impl PcmStreamManager {
             }
             // Closing chunk_tx moves the player task into the cancellable Draining state.
             h.chunk_tx = None;
-            h.done_rx.clone()
+            (h.done_rx.clone(), Arc::clone(&h.child_pid))
         };
-        if *done_rx.borrow() {
-            return Ok(());
+        wait_watch_true(&mut done_rx).await;
+        let pid = child_pid.load(Ordering::Acquire);
+        if pid != 0 {
+            bail!("aplay process (pid {pid}) did not exit cleanly after drain");
         }
-        while done_rx.changed().await.is_ok() {
-            if *done_rx.borrow() {
-                break;
+        Ok(())
+    }
+
+    async fn cancel_matching_locked(
+        &self,
+        predicate: impl Fn(&ActiveStreamHandle) -> bool,
+    ) -> Result<()> {
+        let (instance_id, mut done_rx, child_pid) = {
+            let mut guard = self.active.lock().await;
+            let Some(h) = guard.as_mut() else {
+                return Ok(());
+            };
+            if !predicate(h) {
+                return Ok(());
             }
+            h.chunk_tx = None;
+            let _ = h.cancel_tx.send(true);
+            (h.instance_id, h.done_rx.clone(), Arc::clone(&h.child_pid))
+        };
+
+        // Wait outside `self.active` so the worker can finish and release
+        // cleanly. If this future is cancelled mid-await, `ActiveStreamHandle`
+        // remains in `self.active` for subsequent cancel/standby retries.
+        let worker_exited =
+            tokio::time::timeout(PCM_CANCEL_WAIT_TIMEOUT, wait_watch_true(&mut done_rx))
+                .await
+                .is_ok();
+        if !worker_exited {
+            {
+                let guard = self.active.lock().await;
+                if let Some(h) = guard.as_ref().filter(|h| h.instance_id == instance_id) {
+                    h.handle.abort();
+                }
+            }
+            if tokio::time::timeout(Duration::from_millis(500), wait_watch_true(&mut done_rx))
+                .await
+                .is_err()
+            {
+                bail!("aplay worker task did not terminate after abort; retry cancel to recover");
+            }
+        }
+
+        // Always confirm the `aplay` child PID is dead before clearing
+        // ownership, even on a retry after the worker already exited.
+        let pid = child_pid.load(Ordering::Acquire);
+        if pid != 0 {
+            if !self.verify_child_dead(pid).await {
+                bail!(
+                    "aplay process (pid {pid}) failed to exit after SIGKILL; retry cancel to recover"
+                );
+            }
+            child_pid.store(0, Ordering::Release);
+        }
+
+        let mut guard = self.active.lock().await;
+        if guard.as_ref().map(|h| h.instance_id) == Some(instance_id) {
+            guard.take();
         }
         Ok(())
     }
 
     pub async fn cancel(&self, owner_session_id: u64, stream_id: u32) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let handle = {
-            let mut guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(h) if h.owner_session_id == owner_session_id && h.stream_id == stream_id => {
-                    guard.take()
-                }
-                _ => None,
-            }
-        };
-        if let Some(h) = handle {
-            cancel_and_wait(h).await;
-        }
-        Ok(())
+        self.cancel_matching_locked(|h| {
+            h.owner_session_id == owner_session_id && h.stream_id == stream_id
+        })
+        .await
     }
 
-    pub async fn cancel_by_owner(&self, owner_session_id: u64) {
+    pub async fn cancel_by_owner(&self, owner_session_id: u64) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let handle = {
-            let mut guard = self.active.lock().await;
-            match guard.as_ref() {
-                Some(h) if h.owner_session_id == owner_session_id => guard.take(),
-                _ => None,
-            }
-        };
-        if let Some(h) = handle {
-            cancel_and_wait(h).await;
-        }
+        self.cancel_matching_locked(|h| h.owner_session_id == owner_session_id)
+            .await
     }
 
-    pub async fn cancel_all(&self) {
+    pub async fn cancel_all(&self) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let handle = {
-            let mut guard = self.active.lock().await;
-            guard.take()
-        };
-        if let Some(h) = handle {
-            cancel_and_wait(h).await;
-        }
+        self.cancel_matching_locked(|_| true).await
     }
-}
-
-async fn cancel_and_wait(mut handle: ActiveStreamHandle) {
-    handle.chunk_tx = None;
-    if let Some(tx) = handle.cancel_tx.take() {
-        let _ = tx.send(());
-    }
-    let _ = tokio::time::timeout(PCM_CANCEL_WAIT_TIMEOUT, async {
-        while !*handle.done_rx.borrow() {
-            if handle.done_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await;
 }
 
 pub fn spawn_playback_monitor(
@@ -1484,23 +1559,26 @@ mod tests {
     #[tokio::test]
     async fn pcm_stream_end_waits_for_drain_completion() {
         use std::sync::Arc;
-        use tokio::sync::{mpsc, oneshot, watch, Mutex};
+        use tokio::sync::{mpsc, watch, Mutex};
 
         let manager = PcmStreamManager {
             alsa_device: None,
             lifecycle_lock: Arc::new(Mutex::new(())),
             active: Arc::new(Mutex::new(None)),
+            kill_verifier: None,
         };
         let (chunk_tx, _chunk_rx) = mpsc::channel(4);
-        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         *manager.active.lock().await = Some(ActiveStreamHandle {
             instance_id: 1,
             owner_session_id: 11,
             stream_id: 22,
             chunk_tx: Some(chunk_tx),
-            cancel_tx: Some(cancel_tx),
+            cancel_tx,
             done_rx,
+            child_pid: Arc::new(AtomicU32::new(0)),
+            handle: tokio::spawn(async {}),
         });
         let end = tokio::spawn({
             let manager = manager.clone();
@@ -1518,6 +1596,88 @@ mod tests {
             .is_none());
         done_tx.send(true).unwrap();
         end.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pcm_cancel_all_keeps_handle_and_fails_while_aplay_pid_survives() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_hook = attempts.clone();
+        let mut manager = PcmStreamManager::new(None);
+        manager.kill_verifier = Some(Arc::new(move |pid| {
+            assert_eq!(pid, 51_515);
+            attempts_hook.fetch_add(1, Ordering::SeqCst) >= 2
+        }));
+
+        let (chunk_tx, _chunk_rx) = mpsc::channel(4);
+        let (cancel_tx, _cancel_rx) = watch::channel(true);
+        let (_done_tx, done_rx) = watch::channel(true);
+        *manager.active.lock().await = Some(ActiveStreamHandle {
+            instance_id: 7,
+            owner_session_id: 1,
+            stream_id: 99,
+            chunk_tx: Some(chunk_tx),
+            cancel_tx,
+            done_rx,
+            child_pid: Arc::new(AtomicU32::new(51_515)),
+            handle: tokio::spawn(async {}),
+        });
+
+        // Both first and second cancel attempts must fail and retain ownership.
+        assert!(manager.cancel_all().await.is_err());
+        assert!(manager.active.lock().await.is_some());
+        assert!(manager.cancel_all().await.is_err());
+        assert!(manager.active.lock().await.is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Third attempt confirms process exit and releases ownership.
+        manager
+            .cancel_all()
+            .await
+            .expect("third cancel must succeed once aplay exits");
+        assert!(manager.active.lock().await.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pcm_cancel_all_retains_handle_for_standby_reap() {
+        let manager = PcmStreamManager::new(None);
+        let (chunk_tx, _chunk_rx) = mpsc::channel(4);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = DoneSignalGuard { tx: done_tx };
+            wait_watch_true(&mut cancel_rx).await;
+            release_worker.notified().await;
+        });
+
+        *manager.active.lock().await = Some(ActiveStreamHandle {
+            instance_id: 8,
+            owner_session_id: 1,
+            stream_id: 100,
+            chunk_tx: Some(chunk_tx),
+            cancel_tx,
+            done_rx,
+            child_pid: Arc::new(AtomicU32::new(0)),
+            handle,
+        });
+
+        // Simulate epoch cancellation dropping an in-flight cancel_all() future.
+        let timed_out = tokio::time::timeout(Duration::from_millis(30), manager.cancel_all()).await;
+        assert!(timed_out.is_err(), "cancel_all should be cancelled mid-await");
+        assert!(
+            manager.active.lock().await.is_some(),
+            "handle must stay registered after mid-await cancellation"
+        );
+
+        // Standby retry waits for the same handle and cleans it up cleanly.
+        release.notify_one();
+        manager
+            .cancel_all()
+            .await
+            .expect("standby cancel_all retry must succeed");
+        assert!(manager.active.lock().await.is_none());
     }
 
     #[test]

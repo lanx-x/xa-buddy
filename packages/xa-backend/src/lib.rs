@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use xa_agent_protocol::{
-    AudioDuplex, AudioSessionCapability, DeviceInfo, DialogPhase, IndicatorState, InterruptMode,
-    PcmFrame, PlaybackAction, PlaybackEvent, PlaybackStatus, RoutingMeta, ServerMessage,
+    AudioCaptureStarted, AudioDuplex, AudioSessionCapability, DeviceInfo, DialogPhase,
+    IndicatorState, InterruptMode, PcmFrame, PlaybackAction, PlaybackEvent, PlaybackStatus,
+    RoutingMeta, ServerMessage,
 };
 use xa_speaker_types::BackendKind;
 
@@ -28,6 +29,8 @@ pub enum BackendError {
     Timeout(u64),
     #[error("agent rejected command: {0}")]
     CommandFailed(String),
+    #[error("agent hardware requires recovery: {0}")]
+    HardwareRecoveryRequired(String),
     #[error("capability unsupported by this backend: {0}")]
     Unsupported(String),
     #[error("transport error: {0}")]
@@ -71,6 +74,18 @@ pub struct UplinkStreamState {
     pub channels: u8,
     pub format: String,
     pub s32_shift: u8,
+    pub echo_reference: Option<xa_agent_protocol::EchoReferenceSpec>,
+}
+
+/// Versioned snapshot of the uplink stream lifecycle on one connection.
+/// `revision` increments monotonically on every `AudioUplinkStart` and
+/// `AudioUplinkStop`, ensuring an older `active: None` snapshot can never
+/// erase a newer stream during concurrent reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UplinkSnapshot {
+    pub connection_generation: ConnectionId,
+    pub revision: u64,
+    pub active: Option<UplinkStreamState>,
 }
 
 /// Atomic snapshot of a backend's connectivity and currently active uplink.
@@ -81,7 +96,7 @@ pub struct UplinkStreamState {
 pub struct BackendBindingSnapshot {
     pub connection: ConnectionId,
     pub online: bool,
-    pub uplink: Option<UplinkStreamState>,
+    pub uplink: UplinkSnapshot,
 }
 
 /// Static behavioral capabilities of a backend driver. This is separate from
@@ -154,6 +169,15 @@ pub enum BackendEvent {
         info: DeviceInfo,
         connection_generation: ConnectionId,
     },
+    CapabilitiesUpdated {
+        device_id: String,
+        speaker_caps: xa_agent_protocol::SpeakerCapabilities,
+        echo_probe: Option<xa_agent_protocol::EchoProbeSummary>,
+    },
+    MicState {
+        device_id: String,
+        muted: bool,
+    },
     Disconnected {
         source: BackendKind,
         device_id: String,
@@ -203,12 +227,14 @@ pub enum BackendEvent {
     AudioUplinkStart {
         device_id: String,
         connection_generation: ConnectionId,
+        uplink_revision: u64,
         stream_generation: u64,
         stream_id: u32,
         sample_rate: u32,
         channels: u8,
         format: String,
         s32_shift: u8,
+        echo_reference: Option<xa_agent_protocol::EchoReferenceSpec>,
     },
     AudioUplinkFrame {
         device_id: String,
@@ -220,6 +246,7 @@ pub enum BackendEvent {
     AudioUplinkStop {
         device_id: String,
         connection_generation: ConnectionId,
+        uplink_revision: u64,
         stream_generation: u64,
         stream_id: u32,
     },
@@ -258,9 +285,10 @@ pub(crate) enum OutboundFrame {
 }
 
 const PCM_STREAM_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
-const PCM_STREAM_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+const PCM_STREAM_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
-type PendingAcks = Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>;
+pub(crate) type PendingAcks =
+    Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<Option<AudioCaptureStarted>>>>>>;
 
 struct StreamAckGuard {
     pending_acks: PendingAcks,
@@ -345,7 +373,7 @@ impl PcmStreamHandle {
             .await
             .map_err(|_| BackendError::Transport("stream session closed".into()))?;
         match tokio::time::timeout(timeout, ack_rx).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => result.map(|_| ()),
             Ok(Err(_)) => Err(BackendError::Transport(
                 "stream command waiter dropped".into(),
             )),
@@ -451,11 +479,15 @@ pub trait RealtimeAudioEndpoint: Send + Sync {
         &self,
         session_id: &str,
         duplex: Option<AudioDuplex>,
-    ) -> BackendResult<()>;
+    ) -> BackendResult<AudioCaptureStarted>;
     async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()>;
     async fn open_pcm_stream(&self, params: PcmStreamParams) -> BackendResult<PcmStreamHandle>;
     async fn set_indicator(&self, state: IndicatorState) -> BackendResult<()>;
     async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()>;
+    /// Proactively tears down ONLY this endpoint's bound connection when
+    /// hardware cleanup outcome is uncertain or requires recovery, forcing the
+    /// agent through disconnect cleanup + reconnect reconciliation.
+    fn force_reconnect(&self, _reason: &str) {}
 }
 
 #[async_trait]
@@ -492,10 +524,17 @@ pub trait SpeakerBackend: Send + Sync {
     /// Transport-backed implementations override this; the default derives a
     /// snapshot for simple backends without a persistent session.
     fn binding_snapshot(&self) -> BackendBindingSnapshot {
+        let connection = self.connection_id();
+        let active = self.current_uplink();
+        let revision = u64::from(active.is_some());
         BackendBindingSnapshot {
-            connection: self.connection_id(),
+            connection,
             online: self.is_online(),
-            uplink: self.current_uplink(),
+            uplink: UplinkSnapshot {
+                connection_generation: connection,
+                revision,
+                active,
+            },
         }
     }
     fn device_info(&self) -> Option<DeviceInfo>;
@@ -518,7 +557,7 @@ pub trait SpeakerBackend: Send + Sync {
         &self,
         _session_id: &str,
         _duplex: Option<xa_agent_protocol::AudioDuplex>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<AudioCaptureStarted> {
         Err(BackendError::Unsupported("audio_capture".into()))
     }
 
@@ -616,7 +655,7 @@ mod tests {
             .unwrap()
             .remove(&env.msg_id)
             .expect("pending ack waiter");
-        ack.send(Ok(())).unwrap();
+        ack.send(Ok(None)).unwrap();
         finish.await.unwrap().unwrap();
     }
 
@@ -644,7 +683,7 @@ mod tests {
             .unwrap()
             .remove(&env.msg_id)
             .expect("pending ack waiter");
-        ack.send(Ok(())).unwrap();
+        ack.send(Ok(None)).unwrap();
         cancel.await.unwrap().unwrap();
     }
 

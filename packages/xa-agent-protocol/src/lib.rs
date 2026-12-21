@@ -58,6 +58,34 @@ pub struct DeviceInfo {
     pub firmware_version: Option<String>,
     #[serde(default)]
     pub mic_muted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_probe: Option<EchoProbeSummary>,
+}
+
+/// Diagnostic summary of the speaker's echo-reference capability probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EchoProbeSummary {
+    NotProbed,
+    NotConfigured,
+    Passed {
+        frames: usize,
+        /// RMS * 10 (tenths of an i16 unit) to preserve `Eq`.
+        mic_rms_x10: u32,
+        reference_rms_x10: u32,
+        /// Normalized correlation * 1000 (permille).
+        max_correlation_x1000: u32,
+        best_lag_samples: i32,
+    },
+    Busy {
+        reason: String,
+    },
+    Unsupported {
+        reason: String,
+    },
+    RecoveryRequired {
+        reason: String,
+    },
 }
 
 // ============================================================================
@@ -89,10 +117,72 @@ pub enum DialogPhase {
     Finished,
 }
 
+/// Canonical wire format for echo-referenced microphone uplinks sent to
+/// `xa-server` for server-side AEC3: 16 kHz, 2-channel `S16_LE`, with
+/// channel 0 carrying the microphone signal and channel 1 carrying the
+/// hardware-synchronized playback reference.
+pub const ECHO_REF_SAMPLE_RATE: u32 = 16_000;
+pub const ECHO_REF_CHANNELS: u8 = 2;
+pub const ECHO_REF_FORMAT: &str = "S16_LE";
+pub const ECHO_REF_MIC_CHANNEL: u8 = 0;
+pub const ECHO_REF_REFERENCE_CHANNEL: u8 = 1;
+
+/// Returns `true` when an `AudioUplinkStart` header conforms to the canonical
+/// echo-reference wire contract (`16 kHz`, `2ch`, `S16_LE`, `s32_shift == 0`).
+pub fn is_canonical_echo_reference_format(
+    sample_rate: u32,
+    channels: u8,
+    format: &str,
+    s32_shift: u8,
+) -> bool {
+    sample_rate == ECHO_REF_SAMPLE_RATE
+        && channels == ECHO_REF_CHANNELS
+        && format.eq_ignore_ascii_case(ECHO_REF_FORMAT)
+        && s32_shift == 0
+}
+
+/// AEC tuning metadata for an uplink PCM stream that conforms to the canonical
+/// echo-reference wire contract (`16 kHz`, `2ch`, `S16_LE`, channel 0 = mic,
+/// channel 1 = hardware-synchronized playback reference).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EchoReferenceSpec {
+    /// Optional post-AEC microphone gain in dB (0 = unity; e.g. 24 dB for raw
+    /// unamplified MEMS microphones such as LX06).
+    #[serde(default)]
+    pub mic_gain_db: i8,
+    /// Optional render power gain compensation in dB when hardware loopback is
+    /// post-volume (0 = unity; e.g. 10 dB on LX06).
+    #[serde(default)]
+    pub render_gain_db: i8,
+}
+
+/// Authoritative binding returned in `CommandAck` when `AudioCaptureStart`
+/// succeeds, identifying the exact uplink stream and echo-reference mode that
+/// `xa-server` must bind and verify before starting a realtime audio session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioCaptureStarted {
+    pub session_id: String,
+    pub stream_id: u32,
+    pub effective_duplex: AudioDuplex,
+    #[serde(default)]
+    pub echo_reference: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum AgentMessage {
     Hello(DeviceInfo),
+    /// Reports updated runtime capabilities (for example after activation-time
+    /// echo-reference probing completes or retries).
+    CapabilitiesUpdated {
+        speaker_caps: SpeakerCapabilities,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo_probe: Option<EchoProbeSummary>,
+    },
+    /// Reports a live change in the speaker's hardware microphone mute switch.
+    MicState {
+        muted: bool,
+    },
     VoiceCommand {
         dialog_id: String,
         text: String,
@@ -153,6 +243,10 @@ pub enum AgentMessage {
         channels: u8,
         format: String,
         s32_shift: u8,
+        /// Present when the uplink stream carries a hardware-synchronized
+        /// playback reference channel for server-side echo cancellation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo_reference: Option<EchoReferenceSpec>,
     },
     /// Notifies server that speaker stopped raw PCM microphone uplink.
     AudioUplinkStop {
@@ -163,6 +257,15 @@ pub enum AgentMessage {
         ok: bool,
         #[serde(default)]
         error: Option<String>,
+        /// Present when acknowledging `AudioCaptureStart` with a concrete
+        /// uplink stream binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_started: Option<AudioCaptureStarted>,
+        /// Set when a hardware cleanup/rollback failure placed the speaker
+        /// into global recovery mode; server must not silently retry or fall
+        /// back to another capture mode until standby recovery succeeds.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recovery_required: bool,
     },
     Ping,
     Pong,
@@ -518,6 +621,84 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn canonical_echo_reference_contract_and_capabilities_update_roundtrip() {
+        assert!(is_canonical_echo_reference_format(16_000, 2, "S16_LE", 0));
+        assert!(is_canonical_echo_reference_format(16_000, 2, "s16_le", 0));
+        assert!(!is_canonical_echo_reference_format(48_000, 2, "S16_LE", 0));
+        assert!(!is_canonical_echo_reference_format(16_000, 1, "S16_LE", 0));
+        assert!(!is_canonical_echo_reference_format(16_000, 2, "S32_LE", 16));
+        assert!(!is_canonical_echo_reference_format(16_000, 2, "S16_LE", 8));
+
+        let uplink = Envelope::new(
+            AgentMessage::AudioUplinkStart {
+                stream_id: 1001,
+                sample_rate: ECHO_REF_SAMPLE_RATE,
+                channels: ECHO_REF_CHANNELS,
+                format: ECHO_REF_FORMAT.to_string(),
+                s32_shift: 0,
+                echo_reference: Some(EchoReferenceSpec {
+                    mic_gain_db: 24,
+                    render_gain_db: 10,
+                }),
+            },
+            1700000000000,
+        );
+        let json = serde_json::to_string(&uplink).unwrap();
+        let parsed: Envelope<AgentMessage> = serde_json::from_str(&json).unwrap();
+        assert_eq!(uplink, parsed);
+
+        let cap_update = Envelope::new(
+            AgentMessage::CapabilitiesUpdated {
+                speaker_caps: SpeakerCapabilities {
+                    audio_session: Some(AudioSessionCapability {
+                        duplex: AudioDuplex::Full,
+                        echo_reference: true,
+                    }),
+                    ..Default::default()
+                },
+                echo_probe: Some(EchoProbeSummary::Passed {
+                    frames: 7200,
+                    mic_rms_x10: 239,
+                    reference_rms_x10: 1528,
+                    max_correlation_x1000: 381,
+                    best_lag_samples: 43,
+                }),
+            },
+            1700000000001,
+        );
+        let json = serde_json::to_string(&cap_update).unwrap();
+        assert!(json.contains("\"kind\":\"capabilities_updated\""));
+        let parsed: Envelope<AgentMessage> = serde_json::from_str(&json).unwrap();
+        assert_eq!(cap_update, parsed);
+
+        let ack = Envelope::new(
+            AgentMessage::CommandAck {
+                reply_to: "req-1".into(),
+                ok: true,
+                error: None,
+                capture_started: Some(AudioCaptureStarted {
+                    session_id: "as-1".into(),
+                    stream_id: 1007,
+                    effective_duplex: AudioDuplex::Full,
+                    echo_reference: true,
+                }),
+                recovery_required: false,
+            },
+            1700000000002,
+        );
+        let json = serde_json::to_string(&ack).unwrap();
+        assert!(json.contains("\"stream_id\":1007"));
+        let parsed: Envelope<AgentMessage> = serde_json::from_str(&json).unwrap();
+        assert_eq!(ack, parsed);
+
+        let mic_state = Envelope::new(AgentMessage::MicState { muted: true }, 1700000000003);
+        let json = serde_json::to_string(&mic_state).unwrap();
+        assert!(json.contains("\"kind\":\"mic_state\""));
+        let parsed: Envelope<AgentMessage> = serde_json::from_str(&json).unwrap();
+        assert_eq!(mic_state, parsed);
     }
 
     #[test]

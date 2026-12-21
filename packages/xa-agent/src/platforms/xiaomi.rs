@@ -1,28 +1,27 @@
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 #[cfg(target_os = "linux")]
 use tracing::info;
-#[cfg(target_os = "linux")]
-use xa_agent_protocol::{AgentMessage, PcmFrame};
 use xa_agent_protocol::{
-    DeviceInfo, InterruptMode, OutputCapability, PlaybackStatus,
-    SpeakerCapabilities,
+    DeviceInfo, EchoProbeSummary, InterruptMode, NativeTtsCapability, OutputCapability,
+    PlaybackStatus, SpeakerCapabilities,
 };
 
+#[cfg(target_os = "linux")]
+use crate::audio_probe::{ProbeError, ProbeProcessTracker};
+#[cfg(target_os = "linux")]
+use crate::audio_profile::EchoRefProfile;
+use crate::audio_profile::AudioProfile;
 use crate::config::AgentConfig;
 use crate::executor::{PcmStreamManager, SpeakerExecutor};
 use crate::hook_bridge::AivsHookBridge;
@@ -30,7 +29,9 @@ use crate::platform::{
     AudioOutput, DialogSignal, InputKind, InputProviderDesc, InputSink, MediaControl,
     SpeakerPlatform, VoiceInput,
 };
-use crate::platforms::generic_linux::AlsaUplinkInput;
+#[cfg(target_os = "linux")]
+use crate::platforms::generic_linux::EchoRefPacker;
+use crate::platforms::generic_linux::{AlsaCaptureObserver, AlsaCaptureRole, AlsaUplinkInput};
 use crate::suppress::{DialogSuppressor, LocalTriggerMatcher};
 use crate::watcher;
 
@@ -221,338 +222,371 @@ impl VoiceInput for XiaomiAivsHookInput {
 }
 
 // ============================================================================
-// 2b. XiaomiAecUplinkInput: Hook mipns-xiaomi for clean 16kHz 1ch S16_LE AEC PCM
+// 2b. XiaomiAecUplinkInput: LX06 ALSA dsnoop capture with hardware echo reference
 // ============================================================================
 
-#[cfg(all(target_os = "linux", has_embedded_pns_hook))]
-const EMBEDDED_PNS_HOOK_SO: Option<&[u8]> =
-    Some(include_bytes!(concat!(env!("OUT_DIR"), "/xa-pns-hook.so")));
-#[cfg(all(target_os = "linux", not(has_embedded_pns_hook)))]
-const EMBEDDED_PNS_HOOK_SO: Option<&[u8]> = None;
+#[cfg(target_os = "linux")]
+const LOOPBACK_STATE_DIR: &str = "/tmp/xa-agent";
+#[cfg(target_os = "linux")]
+const LOOPBACK_BEFORE_PATH: &str = "/tmp/xa-agent/loopback.before";
 
-#[cfg(target_os = "linux")]
-const PNS_HOOK_DIR: &str = "/tmp/xa-agent";
-#[cfg(target_os = "linux")]
-const PNS_HOOK_SO_PATH: &str = "/tmp/xa-agent/xa-pns-hook.so";
-#[cfg(target_os = "linux")]
-const PNS_AEC_SOCK_PATH: &str = "/tmp/xa-agent/aec_pcm.sock";
-#[cfg(target_os = "linux")]
-const PNS_STOCK_INIT_PATH: &str = "/etc/init.d/pns";
-#[cfg(target_os = "linux")]
-const PNS_LOOPBACK_BEFORE_PATH: &str = "/tmp/xa-agent/loopback.before";
-#[cfg(target_os = "linux")]
-const PNS_HOOK_INIT_PATH: &str = "/tmp/xa-agent/pns.init";
-
-#[cfg(target_os = "linux")]
-static NEXT_AEC_STREAM_ID: AtomicU32 = AtomicU32::new(2000);
-
-/// Reframe synchronous 8 ms LX06 mic/loopback pairs into AEC3's 10 ms blocks.
-#[cfg(any(target_os = "linux", test))]
-struct PnsAecDecoder {
-    pipeline: aec3::pipelines::linear::LinearPipeline,
-    mic: [f32; 160],
-    reference: [f32; 160],
-    used: usize,
-    uplink: Vec<u8>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl PnsAecDecoder {
-    fn new() -> Result<Self> {
-        let format = aec3::nodes::audio::AudioFormat::ten_ms(16_000, 1);
-        // The LX06 loopback is post-volume. Compensate its low level in
-        // the echo model so quiet playback still drives filter adaptation.
-        let mut config = aec3::api::config::EchoCanceller3Config::default();
-        // Both planes share a clock. The measured acoustic path is ~41
-        // samples, within the first 64-sample block even at startup.
-        config.delay.default_delay = 0;
-        config.transparent_mode.enabled = false;
-        config.render_levels.render_power_gain_db = 10.;
-        let pipeline = aec3::pipelines::linear::builder(format, format)
-            .aec3_config(config)
-            .enable_gain_controller2(false)
-            .enable_noise_suppression(false)
-            .enable_post_filter(false)
-            .build()?;
-        Ok(Self {
-            pipeline,
-            mic: [0.; 160],
-            reference: [0.; 160],
-            used: 0,
-            uplink: Vec::with_capacity(640),
-        })
-    }
-
-    fn decode(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>> {
-        anyhow::ensure!(packet.len() == 512, "invalid LX06 recorder packet");
-        let (mic, reference) = packet.split_at(256);
-        let sample = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.;
-        let mut frame = None;
-        for (m, r) in mic.chunks_exact(2).zip(reference.chunks_exact(2)) {
-            self.mic[self.used] = sample(m);
-            self.reference[self.used] = sample(r);
-            self.used += 1;
-            if self.used == self.mic.len() {
-                self.used = 0;
-                self.pipeline.handle_render_frame(&self.reference)?;
-                let mut out = [0.; 160];
-                if self.pipeline.process_capture_frame(&self.mic, &mut out)? {
-                    // Raw PNS microphones precede the firmware's gain stage.
-                    const MIC_GAIN: f32 = 16.;
-                    self.uplink.extend(
-                        out.into_iter()
-                            .flat_map(|x| ((x * 32768. * MIC_GAIN) as i16).to_le_bytes()),
-                    );
-                    // Send 20 ms of 16 kHz mono S16_LE per uplink packet.
-                    if self.uplink.len() == 640 {
-                        frame = Some(std::mem::replace(&mut self.uplink, Vec::with_capacity(640)));
-                    }
-                }
-            }
-        }
-        Ok(frame)
-    }
-}
-
+/// Captures the model's configured ALSA echo-reference PCM stream alongside
+/// stock `mipns-xiaomi` without `LD_PRELOAD` or restarting PNS. The active
+/// `AudioProfile` determines device, native format, channel layout, decimation
+/// and gain metadata.
 pub struct XiaomiAecUplinkInput {
-    task: Mutex<Option<RunningTask>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    profile_initialized: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    available: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    profile: Arc<RwLock<AudioProfile>>,
+    inner: AlsaUplinkInput,
 }
 
 impl XiaomiAecUplinkInput {
-    pub fn new() -> Self {
+    fn new(
+        profile_initialized: Arc<AtomicBool>,
+        available: Arc<AtomicBool>,
+        profile: Arc<RwLock<AudioProfile>>,
+        led: Arc<XiaomiLed>,
+    ) -> Self {
         Self {
-            task: Mutex::new(None),
+            profile_initialized,
+            available,
+            inner: AlsaUplinkInput::with_profile(
+                "xiaomi_aec_uplink",
+                profile.clone(),
+                AlsaCaptureRole::FullDuplexEchoReference,
+            )
+            .with_observer(Arc::new(XiaomiCaptureLed { led })),
+            profile,
         }
     }
+}
+
+struct XiaomiLedState {
+    indicator: xa_agent_protocol::IndicatorState,
+    capture_active: bool,
+    l1_on: bool,
+    l2_on: bool,
+    refresher: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+}
+
+impl XiaomiLedState {
+    fn is_active(&self) -> bool {
+        self.capture_active || !matches!(self.indicator, xa_agent_protocol::IndicatorState::Idle)
+    }
+}
+
+/// Serialized LED state controller shared by server `SetIndicator` commands and
+/// local microphone capture lifecycle events. The microphone-in-use light (L1)
+/// stays lit whenever ALSA capture is active unless the server requested the
+/// Thinking/Speaking effect (L2).
+///
+/// Stock `mipns-xiaomi` runs its own LED state machine and can switch these
+/// effects off while a realtime session is capturing, so while active a
+/// refresher polls `led status` every 2 s and only re-shows a missing effect
+/// (without shutting a running breathing effect). When returning to Idle or
+/// entering standby, the refresher is explicitly cancelled and awaited so zero
+/// hardware polling occurs in idle/standby.
+struct XiaomiLed {
+    state: Mutex<XiaomiLedState>,
+}
+
+impl XiaomiLed {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(XiaomiLedState {
+                indicator: xa_agent_protocol::IndicatorState::Idle,
+                capture_active: false,
+                l1_on: false,
+                l2_on: false,
+                refresher: None,
+            }),
+        }
+    }
+
+    async fn set_indicator(self: &Arc<Self>, state: xa_agent_protocol::IndicatorState) {
+        let stop_handle = {
+            let mut st = self.state.lock().await;
+            st.indicator = state;
+            self.apply_locked(&mut st).await;
+            self.reconcile_refresher_locked(&mut st)
+        };
+        Self::stop_refresher_handle(stop_handle).await;
+    }
+
+    async fn set_capture_active(self: &Arc<Self>, active: bool) {
+        let stop_handle = {
+            let mut st = self.state.lock().await;
+            st.capture_active = active;
+            self.apply_locked(&mut st).await;
+            self.reconcile_refresher_locked(&mut st)
+        };
+        Self::stop_refresher_handle(stop_handle).await;
+    }
+
+    /// Stops any active LED refresher task, resets indicator/capture state to
+    /// Idle, and explicitly turns off L1/L2 on hardware. Called during standby
+    /// and disconnect cleanup to guarantee zero-footprint standby. Only marks
+    /// hardware LEDs off when `ubus` confirms success so failed shutoffs remain
+    /// retryable on subsequent transitions.
+    async fn shutdown(self: &Arc<Self>) -> Result<()> {
+        let stop_handle = {
+            let mut st = self.state.lock().await;
+            st.indicator = xa_agent_protocol::IndicatorState::Idle;
+            st.capture_active = false;
+            st.refresher.take()
+        };
+        Self::stop_refresher_handle(stop_handle).await;
+        let mut st = self.state.lock().await;
+        let mut errors = Vec::new();
+        if st.l1_on {
+            match run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await {
+                Ok(()) => st.l1_on = false,
+                Err(err) => errors.push(format!("L1 shut: {err}")),
+            }
+        }
+        if st.l2_on {
+            match run_ubus_quiet(&["call", "led", "shut", r#"{"L":2}"#]).await {
+                Ok(()) => st.l2_on = false,
+                Err(err) => errors.push(format!("L2 shut: {err}")),
+            }
+        }
+        if !errors.is_empty() {
+            bail!("failed to extinguish speaker LEDs: {}", errors.join("; "));
+        }
+        Ok(())
+    }
+
+    fn reconcile_refresher_locked(
+        self: &Arc<Self>,
+        st: &mut XiaomiLedState,
+    ) -> Option<(watch::Sender<bool>, JoinHandle<()>)> {
+        if st.is_active() {
+            if st.refresher.is_none() {
+                let (stop_tx, mut stop_rx) = watch::channel(false);
+                let led = self.clone();
+                let handle = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(2000)) => {}
+                        }
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        let effects = tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => break,
+                            effects = led_status_effects() => effects,
+                        };
+                        let mut st = led.state.lock().await;
+                        if *stop_rx.borrow() || !st.is_active() {
+                            break;
+                        }
+                        // Only sync tracked on/off when `ubus call led status`
+                        // succeeded; query timeouts/errors must not overwrite
+                        // tracked state as extinguished.
+                        if let Some((has_l1, has_l2)) = effects {
+                            st.l1_on = has_l1;
+                            st.l2_on = has_l2;
+                            led.apply_locked(&mut st).await;
+                        }
+                    }
+                });
+                st.refresher = Some((stop_tx, handle));
+            }
+            None
+        } else {
+            st.refresher.take()
+        }
+    }
+
+    async fn stop_refresher_handle(handle: Option<(watch::Sender<bool>, JoinHandle<()>)>) {
+        if let Some((stop_tx, mut handle)) = handle {
+            let _ = stop_tx.send(true);
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
+    async fn apply_locked(&self, st: &mut XiaomiLedState) {
+        use xa_agent_protocol::IndicatorState;
+        let want_l2 = matches!(
+            st.indicator,
+            IndicatorState::Thinking | IndicatorState::Speaking
+        );
+        let want_l1 =
+            !want_l2 && (matches!(st.indicator, IndicatorState::Listening) || st.capture_active);
+        if want_l2 {
+            if st.l1_on {
+                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await {
+                    Ok(()) => st.l1_on = false,
+                    Err(err) => warn!(error = %err, "failed to shut LED L1"),
+                }
+            }
+            if !st.l2_on {
+                match run_ubus_quiet(&["call", "led", "show", r#"{"L":2}"#]).await {
+                    Ok(()) => st.l2_on = true,
+                    Err(err) => warn!(error = %err, "failed to show LED L2"),
+                }
+            }
+        } else if want_l1 {
+            if st.l2_on {
+                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":2}"#]).await {
+                    Ok(()) => st.l2_on = false,
+                    Err(err) => warn!(error = %err, "failed to shut LED L2"),
+                }
+            }
+            if !st.l1_on {
+                match run_ubus_quiet(&["call", "led", "show", r#"{"L":1}"#]).await {
+                    Ok(()) => st.l1_on = true,
+                    Err(err) => warn!(error = %err, "failed to show LED L1"),
+                }
+            }
+        } else {
+            if st.l1_on {
+                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await {
+                    Ok(()) => st.l1_on = false,
+                    Err(err) => warn!(error = %err, "failed to shut LED L1"),
+                }
+            }
+            if st.l2_on {
+                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":2}"#]).await {
+                    Ok(()) => st.l2_on = false,
+                    Err(err) => warn!(error = %err, "failed to shut LED L2"),
+                }
+            }
+        }
+    }
+}
+
+async fn led_status_effects() -> Option<(bool, bool)> {
+    let mut cmd = tokio::process::Command::new("ubus");
+    cmd.args(["-t", "1", "call", "led", "status"])
+        .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(1500), cmd.output()).await else {
+        return None;
+    };
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some((
+        text.contains("\"type\": 1") || text.contains("\"type\":1"),
+        text.contains("\"type\": 2") || text.contains("\"type\":2"),
+    ))
+}
+
+struct XiaomiCaptureLed {
+    led: Arc<XiaomiLed>,
+}
+
+#[async_trait]
+impl AlsaCaptureObserver for XiaomiCaptureLed {
+    async fn on_capture_started(&self) {
+        self.led.set_capture_active(true).await;
+    }
+
+    async fn on_capture_stopped(&self) {
+        self.led.set_capture_active(false).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn active_loopback_control(profile: &Arc<RwLock<AudioProfile>>) -> Option<String> {
+    let guard = profile.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .full_duplex
+        .as_ref()
+        .and_then(|full| full.loopback_control.clone())
 }
 
 #[async_trait]
 impl VoiceInput for XiaomiAecUplinkInput {
     fn descriptor(&self) -> InputProviderDesc {
-        InputProviderDesc {
-            id: "xiaomi_aec_uplink".to_string(),
-            kind: InputKind::AudioStream,
-        }
+        self.inner.descriptor()
     }
 
-    async fn start(&self, sink: InputSink, _params: serde_json::Value) -> Result<String> {
+    async fn start(&self, sink: InputSink, params: serde_json::Value) -> Result<String> {
         self.stop().await?;
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = sink;
+            let _ = (sink, params);
             bail!("xiaomi_aec_uplink is only supported on Linux speakers");
         }
 
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::PermissionsExt;
-
-            let so_bytes =
-                EMBEDDED_PNS_HOOK_SO.context("xa-pns-hook.so was not embedded at build time")?;
-
-            std::fs::create_dir_all(PNS_HOOK_DIR)?;
-            let _ = std::fs::remove_file(PNS_AEC_SOCK_PATH);
-            let socket = std::os::unix::net::UnixDatagram::bind(PNS_AEC_SOCK_PATH)
-                .with_context(|| format!("failed to bind {PNS_AEC_SOCK_PATH}"))?;
-            socket.set_read_timeout(Some(Duration::from_millis(50)))?;
-            if let Ok(meta) = std::fs::metadata(PNS_AEC_SOCK_PATH) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o666);
-                let _ = std::fs::set_permissions(PNS_AEC_SOCK_PATH, perms);
+            if !self.profile_initialized.load(Ordering::Acquire) {
+                bail!("xiaomi_aec_uplink 音频配置尚未初始化");
             }
-
-            let stream_id = NEXT_AEC_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-            let (stop_tx, stop_rx) = watch::channel(false);
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            // Keep the thread-local DSP graph off the async control path.
-            let handle = tokio::task::spawn_blocking(move || {
-                let mut ready = Some(ready_tx);
-                let mut run = || -> Result<()> {
-                    let mut decoder = PnsAecDecoder::new()?;
-                    let mut buf = [0u8; 513];
-                    while !*stop_rx.borrow() && stop_rx.has_changed().is_ok() {
-                        let n = match socket.recv(&mut buf) {
-                            Ok(n) => n,
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                continue
-                            }
-                            Err(e) => return Err(e.into()),
-                        };
-                        let Some(pcm) = decoder.decode(&buf[..n])? else {
-                            continue;
-                        };
-                        if let Some(tx) = ready.take() {
-                            let _ = sink.event_tx.send(AgentMessage::AudioUplinkStart {
-                                stream_id,
-                                sample_rate: 16_000,
-                                channels: 1,
-                                format: "S16_LE".to_string(),
-                                s32_shift: 0,
-                            });
-                            let _ = tx.send(());
-                        }
-                        let _ = sink
-                            .audio_uplink_tx
-                            .send(PcmFrame::new(stream_id, pcm).encode());
-                    }
-                    Ok(())
-                };
-                if let Err(err) = run() {
-                    warn!(%err, "PNS echo cancellation stopped");
-                }
-                if ready.is_none() {
-                    let _ = sink
-                        .event_tx
-                        .send(AgentMessage::AudioUplinkStop { stream_id });
-                }
-            });
-
-            *self.task.lock().await = Some(RunningTask { stop_tx, handle });
-            let start = async {
-                let pid = ensure_pns_preloaded(so_bytes).await?;
-                tokio::time::timeout(Duration::from_secs(2), ready_rx)
-                    .await
-                    .context("no LX06 recorder frames")??;
-                Ok::<_, anyhow::Error>(pid)
+            if !self.available.load(Ordering::Acquire) {
+                bail!("xiaomi_aec_uplink 未通过回声参考探测，仅支持半双工");
             }
-            .await;
-            let pid = match start {
-                Ok(pid) => pid,
-                Err(err) => {
-                    self.stop()
-                        .await
-                        .context(format!("PNS setup failed: {err}"))?;
-                    return Err(err);
-                }
+            let control = active_loopback_control(&self.profile);
+            let lease = if let Some(control) = control.as_deref() {
+                Some(LoopbackLease::acquire(control).await.map_err(|err| match err {
+                    LoopbackAcquireError::Unavailable(e)
+                    | LoopbackAcquireError::RecoveryRequired(e) => e,
+                })?)
+            } else {
+                None
             };
-            let detail = format!("mipns-xiaomi pid={pid} -> 16000Hz mono S16_LE (AEC3)");
-            info!(%detail, "xiaomi_aec_uplink started");
-            Ok(detail)
+            match self.inner.start(sink, params).await {
+                Ok(detail) => {
+                    info!(%detail, "xiaomi_aec_uplink started (ALSA echo-ref -> server AEC3)");
+                    Ok(detail)
+                }
+                Err(err) => {
+                    if let Some(lease) = lease {
+                        if let Err(restore_err) = lease.restore().await {
+                            return Err(err.context(format!(
+                                "failed to restore loopback mixer state after start failure: {restore_err:#}"
+                            )));
+                        }
+                    }
+                    Err(err)
+                }
+            }
         }
     }
 
     async fn stop(&self) -> Result<()> {
         let mut errors = Vec::new();
-        let prev = self.task.lock().await.take();
-        if let Some(t) = prev {
-            let _ = t.stop_tx.send(true);
-            if let Err(err) = t.handle.await {
-                errors.push(format!("xiaomi AEC task stopped abnormally: {err}"));
-            }
+        if let Err(err) = self.inner.stop().await {
+            errors.push(err.to_string());
         }
         #[cfg(target_os = "linux")]
-        {
-            let _ = std::fs::remove_file(PNS_AEC_SOCK_PATH);
-            let has_hook = find_mipns_pid_with_hook().is_some();
-            let has_init = Path::new(PNS_HOOK_INIT_PATH).exists();
-            let mounted = match crate::hook_bridge::is_bind_mounted(PNS_STOCK_INIT_PATH) {
-                Ok(mounted) => mounted,
-                Err(err) => {
-                    errors.push(err.to_string());
-                    false
-                }
-            };
-            if let Err(err) = restore_pns_loopback_reference().await {
-                errors.push(err.to_string());
-            }
-            if has_hook || has_init || mounted {
-                info!("unmounting xa-pns-hook.so and restoring stock pns");
-                if let Err(err) = crate::hook_bridge::restore_stock_service(
-                    PNS_STOCK_INIT_PATH,
-                    PNS_HOOK_INIT_PATH,
-                    "pns",
-                )
-                .await
-                {
-                    errors.push(err.to_string());
-                }
-            }
+        if let Err(err) = LoopbackLease::recover_saved_state().await {
+            errors.push(err.to_string());
         }
         if errors.is_empty() {
             Ok(())
         } else {
             bail!(
-                "无法恢复原厂 pns，麦克风采集可能仍被占用: {}",
+                "无法完全停止 ALSA 回声参考采集: {}",
                 errors.join("; ")
             )
         }
     }
-}
 
-#[cfg(target_os = "linux")]
-async fn ensure_pns_preloaded(so_bytes: &[u8]) -> Result<u32> {
-    use std::os::unix::fs::PermissionsExt;
-
-    if !Path::new(PNS_STOCK_INIT_PATH).exists() {
-        bail!("{PNS_STOCK_INIT_PATH} not found on this device");
+    fn active_uplink_stream(&self) -> Option<(u32, bool)> {
+        self.inner.active_uplink_stream()
     }
-
-    std::fs::create_dir_all(PNS_HOOK_DIR)?;
-    let desired_sha = xa_agent_protocol::sha256_hex(so_bytes);
-    let existing_matches = std::fs::read(PNS_HOOK_SO_PATH)
-        .map(|b| xa_agent_protocol::sha256_hex(&b) == desired_sha)
-        .unwrap_or(false);
-
-    if !existing_matches {
-        let tmp_so = format!("{PNS_HOOK_SO_PATH}.tmp");
-        std::fs::write(&tmp_so, so_bytes)?;
-        let mut perms = std::fs::metadata(&tmp_so)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tmp_so, perms)?;
-        std::fs::rename(&tmp_so, PNS_HOOK_SO_PATH)?;
-    }
-
-    // The patched init script enables loopback before opening capture.
-    // Save the original setting across agent restarts until stop restores it.
-    let previous = read_pns_loopback_reference().await?;
-    std::fs::write(PNS_LOOPBACK_BEFORE_PATH, previous)?;
-
-    crate::hook_bridge::unmount_if_mounted(PNS_STOCK_INIT_PATH).await?;
-
-    let stock_init = std::fs::read_to_string(PNS_STOCK_INIT_PATH)
-        .with_context(|| format!("failed to read {PNS_STOCK_INIT_PATH}"))?;
-    let patched = inject_pns_ld_preload(&stock_init, PNS_HOOK_SO_PATH)
-        .context("could not locate _start_mipns_xiaomi in /etc/init.d/pns")?;
-
-    std::fs::write(PNS_HOOK_INIT_PATH, patched)?;
-    let mut init_perms = std::fs::metadata(PNS_HOOK_INIT_PATH)?.permissions();
-    init_perms.set_mode(0o755);
-    std::fs::set_permissions(PNS_HOOK_INIT_PATH, init_perms)?;
-
-    let mount_status = tokio::process::Command::new("mount")
-        .args(["--bind", PNS_HOOK_INIT_PATH, PNS_STOCK_INIT_PATH])
-        .status()
-        .await
-        .context("failed to mount --bind for /etc/init.d/pns")?;
-    if !mount_status.success() {
-        bail!("mount --bind pns exited with {mount_status}");
-    }
-
-    let restart_status = tokio::process::Command::new(PNS_STOCK_INIT_PATH)
-        .arg("restart")
-        .status()
-        .await;
-    if !matches!(restart_status, Ok(s) if s.success()) {
-        bail!("/etc/init.d/pns restart failed");
-    }
-
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if let Some(pid) = find_mipns_pid_with_hook() {
-            if read_pns_loopback_reference().await? != "Enable" {
-                bail!("PNS started without a playback reference");
-            }
-            return Ok(pid);
-        }
-    }
-
-    bail!("mipns-xiaomi did not load xa-pns-hook.so within 5s");
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -564,111 +598,233 @@ fn parse_loopback_enable(stdout: &str) -> Option<String> {
     })
 }
 
-#[cfg(target_os = "linux")]
-async fn read_pns_loopback_reference() -> Result<String> {
-    let out = tokio::process::Command::new("amixer")
-        .args(["-c", "0", "sget", "Loopback Enable"])
-        .output()
+/// Categorized error from acquiring a transactional ALSA loopback mixer lease.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+enum LoopbackAcquireError {
+    /// Failed before mutating hardware or rolled back cleanly after a failure.
+    Unavailable(anyhow::Error),
+    /// Mixer state may have been mutated and rollback failed — caller MUST
+    /// enter `RecoveryRequired` rather than treating it as ordinary unsupported.
+    RecoveryRequired(anyhow::Error),
+}
+
+/// Pure transactional state machine for acquiring a mixer control lease:
+/// persists the prior value before any write, rolls back on ANY write/verify
+/// error, and promotes rollback failures to `RecoveryRequired`.
+#[cfg(any(target_os = "linux", test))]
+async fn acquire_loopback_transaction<FRead, FutRead, FSave, FWrite, FutWrite, FRecover, FutRecover>(
+    control: &str,
+    mut read_control: FRead,
+    mut save_before: FSave,
+    mut write_enable: FWrite,
+    mut recover_saved: FRecover,
+) -> std::result::Result<bool, LoopbackAcquireError>
+where
+    FRead: FnMut() -> FutRead,
+    FutRead: std::future::Future<Output = Result<String>>,
+    FSave: FnMut(&str) -> Result<()>,
+    FWrite: FnMut() -> FutWrite,
+    FutWrite: std::future::Future<Output = Result<()>>,
+    FRecover: FnMut() -> FutRecover,
+    FutRecover: std::future::Future<Output = Result<()>>,
+{
+    let current = read_control()
         .await
-        .context("failed to execute amixer for Loopback Enable")?;
-    if !out.status.success() {
-        bail!("amixer could not read Loopback Enable");
+        .map_err(LoopbackAcquireError::Unavailable)?;
+    if current == "Enable" {
+        return Ok(false);
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_loopback_enable(&stdout).context("Loopback Enable control not available")
+    save_before(&current).map_err(LoopbackAcquireError::Unavailable)?;
+
+    let apply_result: Result<()> = async {
+        write_enable().await?;
+        let verified = read_control().await?;
+        if verified != "Enable" {
+            bail!("mixer control '{control}' read back '{verified}' instead of 'Enable'");
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(apply_err) = apply_result {
+        match recover_saved().await {
+            Ok(()) => Err(LoopbackAcquireError::Unavailable(apply_err)),
+            Err(recover_err) => Err(LoopbackAcquireError::RecoveryRequired(
+                apply_err.context(format!(
+                    "failed to roll back mixer control '{control}': {recover_err:#}"
+                )),
+            )),
+        }
+    } else {
+        Ok(true)
+    }
 }
 
 #[cfg(target_os = "linux")]
-async fn restore_pns_loopback_reference() -> Result<()> {
-    let save_path = Path::new(PNS_LOOPBACK_BEFORE_PATH);
-    if !save_path.exists() {
-        return Ok(());
+const AMIXER_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+struct LoopbackLease {
+    owns_restore: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LoopbackLease {
+    async fn acquire(control: &str) -> std::result::Result<Self, LoopbackAcquireError> {
+        let owns_restore = acquire_loopback_transaction(
+            control,
+            || read_loopback_control(control),
+            |current| {
+                let save_path = Path::new(LOOPBACK_BEFORE_PATH);
+                if !save_path.exists() {
+                    std::fs::create_dir_all(LOOPBACK_STATE_DIR)?;
+                    let tmp_path = format!("{LOOPBACK_BEFORE_PATH}.tmp");
+                    std::fs::write(&tmp_path, format!("{control}\t{current}\n"))?;
+                    std::fs::rename(&tmp_path, save_path)?;
+                }
+                Ok(())
+            },
+            || write_loopback_control(control, "Enable"),
+            || Self::recover_saved_state(),
+        )
+        .await?;
+        Ok(Self { owns_restore })
     }
-    let previous = std::fs::read_to_string(save_path)?.trim().to_string();
-    if previous != "Enable" && previous != "Disable" {
-        bail!("invalid saved Loopback Enable value: {previous}");
+
+    async fn restore(self) -> Result<()> {
+        if self.owns_restore {
+            Self::recover_saved_state().await?;
+        }
+        Ok(())
     }
-    let status = tokio::process::Command::new("amixer")
-        .args(["-c", "0", "sset", "Loopback Enable", &previous])
-        .status()
+
+    /// Restores any ALSA loopback mixer override recorded in
+    /// [`LOOPBACK_BEFORE_PATH`], regardless of the currently configured profile.
+    /// Safe to invoke during cold-boot/standby recovery after a crash or failed probe.
+    async fn recover_saved_state() -> Result<()> {
+        let save_path = Path::new(LOOPBACK_BEFORE_PATH);
+        if !save_path.exists() {
+            return Ok(());
+        }
+        let saved = std::fs::read_to_string(save_path)?;
+        let (saved_control, previous) = match saved.trim().split_once('\t') {
+            Some((saved_control, previous)) => {
+                (saved_control.trim().to_string(), previous.trim().to_string())
+            }
+            None => ("Loopback Enable".to_string(), saved.trim().to_string()),
+        };
+        if previous != "Enable" && previous != "Disable" {
+            bail!("invalid saved mixer control value: {previous}");
+        }
+        let target_control = if saved_control.is_empty() {
+            "Loopback Enable"
+        } else {
+            saved_control.as_str()
+        };
+        write_loopback_control(target_control, &previous).await?;
+        let verified = read_loopback_control(target_control).await?;
+        if verified != previous {
+            bail!("failed to restore mixer control '{target_control}'={previous} (got {verified})");
+        }
+        std::fs::remove_file(save_path)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_loopback_control(control: &str) -> Result<String> {
+    let mut cmd = tokio::process::Command::new("amixer");
+    cmd.args(["-c", "0", "sget", control]).kill_on_drop(true);
+    let out = tokio::time::timeout(AMIXER_TIMEOUT, cmd.output())
         .await
-        .context("failed to execute amixer to restore Loopback Enable")?;
-    if !status.success() || read_pns_loopback_reference().await? != previous {
-        bail!("failed to restore Loopback Enable={previous}");
+        .with_context(|| format!("timed out executing amixer sget '{control}'"))?
+        .with_context(|| format!("failed to execute amixer sget '{control}'"))?;
+    if !out.status.success() {
+        bail!("amixer could not read mixer control '{control}'");
     }
-    std::fs::remove_file(save_path)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_loopback_enable(&stdout).with_context(|| format!("mixer control '{control}' not available"))
+}
+
+#[cfg(target_os = "linux")]
+async fn write_loopback_control(control: &str, value: &str) -> Result<()> {
+    let mut cmd = tokio::process::Command::new("amixer");
+    cmd.args(["-c", "0", "sset", control, value])
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(AMIXER_TIMEOUT, cmd.status())
+        .await
+        .with_context(|| format!("timed out executing amixer sset '{control}' {value}"))?
+        .with_context(|| format!("failed to execute amixer sset '{control}' {value}"))?;
+    if !status.success() {
+        bail!("amixer sset '{control}' {value} exited with {status}");
+    }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn find_mipns_pid_with_hook() -> Option<u32> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if !cmdline.contains("mipns-xiaomi") {
-            continue;
-        }
-        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
-        if maps.contains("xa-pns-hook.so") {
-            return Some(pid);
-        }
-    }
-    None
+enum XiaomiProbeOutcome {
+    Passed(crate::audio_probe::EchoProbeReport),
+    Busy(String),
+    Unsupported(String),
+    RestoreFailed(String),
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn inject_pns_ld_preload(stock_init: &str, so_path: &str) -> Option<String> {
-    let mut out = String::with_capacity(stock_init.len() + 128);
-    let mut in_xiaomi_fn = false;
-    let mut injected = false;
-    for line in stock_init.lines() {
-        out.push_str(line);
-        out.push('\n');
-        let trimmed = line.trim();
-        if trimmed.starts_with("_start_mipns_xiaomi()") {
-            in_xiaomi_fn = true;
-        } else if in_xiaomi_fn && !injected && trimmed == "procd_open_instance" {
-            // Keep the hardware reference lane enabled whenever procd starts
-            // mipns-xiaomi (restarting PNS may reset codec routing on LX06).
-            out.push_str(
-                "    amixer -c 0 sset 'Loopback Enable' Enable >/dev/null 2>&1 || return 1\n",
-            );
-            out.push_str(&format!("    procd_set_param env LD_PRELOAD={so_path}\n"));
-            injected = true;
-        } else if in_xiaomi_fn && trimmed == "}" {
-            in_xiaomi_fn = false;
-        }
+#[cfg(target_os = "linux")]
+async fn probe_xiaomi_echo_reference(
+    full: &EchoRefProfile,
+    playback_device: Option<&str>,
+    tracker: &ProbeProcessTracker,
+) -> XiaomiProbeOutcome {
+    // Validate the full packing pipeline before touching any ALSA mixer control.
+    if let Err(err) = EchoRefPacker::from_profile(full) {
+        return XiaomiProbeOutcome::Unsupported(format!(
+            "echo reference packing pipeline validation failed: {err:#}"
+        ));
     }
-    if injected {
-        Some(out)
+    let lease = if let Some(control) = full.loopback_control.as_deref() {
+        match LoopbackLease::acquire(control).await {
+            Ok(lease) => Some(lease),
+            Err(LoopbackAcquireError::Unavailable(err)) => {
+                return XiaomiProbeOutcome::Unsupported(format!("{err:#}"));
+            }
+            Err(LoopbackAcquireError::RecoveryRequired(err)) => {
+                return XiaomiProbeOutcome::RestoreFailed(format!("{err:#}"));
+            }
+        }
     } else {
         None
-    }
-}
-
-/// Read-only check whether the embedded mipns-xiaomi AEC hook can be installed
-/// on this firmware. Actual load/handshake is verified when an audio session
-/// starts; if that fails the server automatically falls back to half-duplex.
-#[cfg(target_os = "linux")]
-fn xiaomi_aec_full_duplex_supported() -> bool {
-    #[cfg(all(target_os = "linux", has_embedded_pns_hook))]
-    {
-        if EMBEDDED_PNS_HOOK_SO.is_none() {
-            return false;
+    };
+    let probe_result =
+        crate::audio_probe::probe_echo_reference(full, playback_device, tracker).await;
+    let restore_result = if let Some(lease) = lease {
+        lease.restore().await
+    } else {
+        Ok(())
+    };
+    match (probe_result, restore_result) {
+        (Ok(report), Ok(())) => XiaomiProbeOutcome::Passed(report),
+        (Err(ProbeError::Busy(err)), Ok(())) => XiaomiProbeOutcome::Busy(format!("{err:#}")),
+        (Err(ProbeError::Unsupported(err)), Ok(())) => {
+            XiaomiProbeOutcome::Unsupported(format!("{err:#}"))
         }
-        let Ok(stock_init) = std::fs::read_to_string(PNS_STOCK_INIT_PATH) else {
-            return false;
-        };
-        return inject_pns_ld_preload(&stock_init, PNS_HOOK_SO_PATH).is_some();
-    }
-    #[cfg(not(all(target_os = "linux", has_embedded_pns_hook)))]
-    {
-        false
+        (Err(ProbeError::RecoveryRequired(err)), Ok(())) => {
+            XiaomiProbeOutcome::RestoreFailed(format!("{err:#}"))
+        }
+        (Err(ProbeError::RecoveryRequired(err)), Err(restore_err)) => {
+            XiaomiProbeOutcome::RestoreFailed(format!(
+                "{err:#}; also failed to restore loopback mixer state: {restore_err:#}"
+            ))
+        }
+        (Ok(_), Err(restore_err)) => XiaomiProbeOutcome::RestoreFailed(format!(
+            "echo probe passed but failed to restore loopback mixer state: {restore_err:#}"
+        )),
+        (Err(ProbeError::Busy(err) | ProbeError::Unsupported(err)), Err(restore_err)) => {
+            XiaomiProbeOutcome::RestoreFailed(format!(
+                "echo probe failed ({err:#}) and failed to restore loopback mixer state: {restore_err:#}"
+            ))
+        }
     }
 }
 
@@ -696,7 +852,7 @@ impl AudioOutput for XiaomiAudioOutput {
     }
 
     async fn stop_all(&self, dialog_id: Option<&str>, mode: InterruptMode) -> Result<()> {
-        self.pcm_streams.cancel_all().await;
+        self.pcm_streams.cancel_all().await?;
         self.executor.interrupt(dialog_id, mode).await
     }
 
@@ -787,9 +943,26 @@ impl MediaControl for XiaomiMediaControl {
 // 4. XiaomiPlatform: composes Xiaomi inputs + universal AlsaUplinkInput
 // ============================================================================
 
+struct CachedXiaomiIdentity {
+    base_info: DeviceInfo,
+    native_tts: Option<NativeTtsCapability>,
+}
+
 pub struct XiaomiPlatform {
     default_input: &'static str,
-    aec_available: AtomicBool,
+    profile_initialized: Arc<AtomicBool>,
+    aec_available: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    profile: Arc<RwLock<AudioProfile>>,
+    cached_identity: RwLock<Option<CachedXiaomiIdentity>>,
+    probe_lock: Mutex<()>,
+    probe_summary: RwLock<EchoProbeSummary>,
+    #[cfg(target_os = "linux")]
+    probe_processes: ProbeProcessTracker,
+    led: Arc<XiaomiLed>,
+    audio_config: crate::config::AudioConfig,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    playback_alsa_device: Option<String>,
     hook_input: Arc<XiaomiAivsHookInput>,
     log_poll_input: Arc<XiaomiLogPollInput>,
     aec_uplink_input: Arc<XiaomiAecUplinkInput>,
@@ -797,7 +970,6 @@ pub struct XiaomiPlatform {
     output: Arc<XiaomiAudioOutput>,
     media: Arc<XiaomiMediaControl>,
     executor: SpeakerExecutor,
-    paused_by_wake: AtomicBool,
 }
 
 impl XiaomiPlatform {
@@ -809,15 +981,35 @@ impl XiaomiPlatform {
         } else {
             "xiaomi_log_poll"
         };
+        let profile_initialized = Arc::new(AtomicBool::new(false));
+        let aec_available = Arc::new(AtomicBool::new(false));
+        let led = Arc::new(XiaomiLed::new());
+        let profile = Arc::new(RwLock::new(AudioProfile::portable_default()));
         Self {
             default_input,
-            aec_available: AtomicBool::new(false),
+            aec_uplink_input: Arc::new(XiaomiAecUplinkInput::new(
+                profile_initialized.clone(),
+                aec_available.clone(),
+                profile.clone(),
+                led.clone(),
+            )),
+            profile_initialized,
+            aec_available,
+            profile: profile.clone(),
+            cached_identity: RwLock::new(None),
+            probe_lock: Mutex::new(()),
+            probe_summary: RwLock::new(EchoProbeSummary::NotProbed),
+            #[cfg(target_os = "linux")]
+            probe_processes: ProbeProcessTracker::new(),
+            led: led.clone(),
+            audio_config: config.audio.clone(),
+            playback_alsa_device: config.playback.alsa_device.clone(),
             hook_input: Arc::new(XiaomiAivsHookInput::new(config.watcher.enable_aivs_hook)),
             log_poll_input: Arc::new(XiaomiLogPollInput::new(config, executor.clone())),
-            aec_uplink_input: Arc::new(XiaomiAecUplinkInput::new()),
-            uplink_input: Arc::new(AlsaUplinkInput::with_defaults(
-                "noop", 16_000, 4, "S32_LE", 16,
-            )),
+            uplink_input: Arc::new(
+                AlsaUplinkInput::with_profile("pcm_uplink", profile, AlsaCaptureRole::HalfDuplex)
+                    .with_observer(Arc::new(XiaomiCaptureLed { led: led.clone() })),
+            ),
             output: Arc::new(XiaomiAudioOutput {
                 executor: executor.clone(),
                 pcm_streams,
@@ -826,7 +1018,23 @@ impl XiaomiPlatform {
                 executor: executor.clone(),
             }),
             executor,
-            paused_by_wake: AtomicBool::new(false),
+        }
+    }
+
+    fn current_probe_summary(&self) -> EchoProbeSummary {
+        self.probe_summary
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_probe_summary(&self, next: EchoProbeSummary) -> bool {
+        let mut guard = self.probe_summary.write().unwrap_or_else(|e| e.into_inner());
+        if *guard == next {
+            false
+        } else {
+            *guard = next;
+            true
         }
     }
 }
@@ -837,26 +1045,243 @@ impl SpeakerPlatform for XiaomiPlatform {
         "xiaomi"
     }
 
+    async fn initialize(&self, id_override: Option<&str>) -> Result<()> {
+        let mut base_info = self.executor.read_device_info(id_override).await;
+        base_info.vendor = self.vendor().to_string();
+        let resolved = AudioProfile::resolve(&base_info.model, &self.audio_config);
+        *self.profile.write().unwrap_or_else(|e| e.into_inner()) = resolved.clone();
+        self.profile_initialized.store(true, Ordering::Release);
+        let initial_summary = if resolved.full_duplex.is_some() {
+            EchoProbeSummary::NotProbed
+        } else {
+            EchoProbeSummary::NotConfigured
+        };
+        let _ = self.set_probe_summary(initial_summary);
+        let native_tts = self.executor.probe_native_tts_capability().await;
+        *self
+            .cached_identity
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedXiaomiIdentity {
+            base_info,
+            native_tts,
+        });
+        Ok(())
+    }
+
     async fn device_info(&self, id_override: Option<&str>) -> DeviceInfo {
-        let mut info = self.executor.read_device_info(id_override).await;
-        info.vendor = self.vendor().to_string();
-        // Only LX06 has a verified seven-plane recorder layout.
-        #[cfg(target_os = "linux")]
-        self.aec_available.store(
-            info.model.eq_ignore_ascii_case("LX06")
-                && xiaomi_aec_full_duplex_supported()
-                && read_pns_loopback_reference().await.is_ok(),
-            Ordering::Relaxed,
-        );
+        let cached = {
+            self.cached_identity
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|c| (c.base_info.clone(), c.native_tts.clone()))
+        };
+        let (mut info, native_tts) = match cached {
+            Some(pair) => pair,
+            None => {
+                let mut info = self.executor.read_device_info(id_override).await;
+                info.vendor = self.vendor().to_string();
+                let native_tts = self.executor.probe_native_tts_capability().await;
+                (info, native_tts)
+            }
+        };
+        // Dynamic microphone mute state is never frozen in the static identity
+        // cache: refresh it on every snapshot so reconnects see live status.
+        info.mic_muted = self.mic_muted().await;
         info.speaker_caps = SpeakerCapabilities {
             reopen_mic: true,
             capture_all: true,
             send_udp: true,
             outputs: self.output.capabilities(),
-            native_tts: self.executor.probe_native_tts_capability().await,
+            native_tts,
             audio_session: Some(self.audio_session_capability()),
         };
+        info.echo_probe = Some(self.current_probe_summary());
         info
+    }
+
+    async fn mic_muted(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = Path::new("/tmp/mipns");
+            dir.is_dir().then(|| dir.join("mute").try_exists().ok()).flatten()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    async fn probe_audio_capability(&self) -> Result<bool> {
+        let _guard = self.probe_lock.lock().await;
+        if !self.profile_initialized.load(Ordering::Acquire) {
+            bail!("音箱音频配置尚未初始化，请先执行平台初始化");
+        }
+        match self.current_probe_summary() {
+            EchoProbeSummary::Passed { .. }
+            | EchoProbeSummary::NotConfigured
+            | EchoProbeSummary::Unsupported { .. } => return Ok(false),
+            EchoProbeSummary::RecoveryRequired { reason } => {
+                #[cfg(target_os = "linux")]
+                if let Err(err) = LoopbackLease::recover_saved_state().await {
+                    bail!("ALSA loopback 混音器状态尚未恢复 ({reason}): {err}");
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = reason;
+                let _ = self.set_probe_summary(EchoProbeSummary::NotProbed);
+            }
+            EchoProbeSummary::NotProbed | EchoProbeSummary::Busy { .. } => {}
+        }
+
+        let full = {
+            let guard = self.profile.read().unwrap_or_else(|e| e.into_inner());
+            guard.full_duplex.clone()
+        };
+        let model = {
+            let guard = self
+                .cached_identity
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|c| c.base_info.model.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        let Some(full) = full else {
+            debug!(
+                %model,
+                "no echo reference audio profile for model; reporting half-duplex"
+            );
+            let prev = self.aec_available.swap(false, Ordering::AcqRel);
+            let summary_changed = self.set_probe_summary(EchoProbeSummary::NotConfigured);
+            return Ok(prev || summary_changed);
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            if matches!(
+                self.executor.get_play_status().await,
+                Ok(PlaybackStatus::Playing)
+            ) {
+                let reason = "音箱正在播放，推迟回声参考探测".to_string();
+                warn!(%model, %reason, "echo reference probe deferred due to active playback");
+                let prev = self.aec_available.swap(false, Ordering::AcqRel);
+                let summary_changed =
+                    self.set_probe_summary(EchoProbeSummary::Busy { reason });
+                return Ok(prev || summary_changed);
+            }
+            match probe_xiaomi_echo_reference(
+                &full,
+                self.playback_alsa_device.as_deref(),
+                &self.probe_processes,
+            )
+            .await
+            {
+                XiaomiProbeOutcome::Passed(report) => {
+                    info!(
+                        %model,
+                        device = %full.capture.device,
+                        frames = report.frames,
+                        mic_rms = report.mic_rms,
+                        reference_rms = report.reference_rms,
+                        max_correlation = report.max_correlation,
+                        best_lag_samples = report.best_lag_samples,
+                        "echo reference activation probe passed"
+                    );
+                    let prev = self.aec_available.swap(true, Ordering::AcqRel);
+                    let summary_changed = self.set_probe_summary(report.to_summary());
+                    Ok(!prev || summary_changed)
+                }
+                XiaomiProbeOutcome::Busy(reason) => {
+                    warn!(
+                        %model,
+                        error = %reason,
+                        "echo reference probe hit transient busy state; reporting half-duplex and will retry"
+                    );
+                    let prev = self.aec_available.swap(false, Ordering::AcqRel);
+                    let summary_changed =
+                        self.set_probe_summary(EchoProbeSummary::Busy { reason });
+                    Ok(prev || summary_changed)
+                }
+                XiaomiProbeOutcome::Unsupported(reason) => {
+                    warn!(
+                        %model,
+                        error = %reason,
+                        "echo reference probe failed; reporting half-duplex"
+                    );
+                    let prev = self.aec_available.swap(false, Ordering::AcqRel);
+                    let summary_changed =
+                        self.set_probe_summary(EchoProbeSummary::Unsupported { reason });
+                    Ok(prev || summary_changed)
+                }
+                XiaomiProbeOutcome::RestoreFailed(reason) => {
+                    tracing::error!(
+                        %model,
+                        error = %reason,
+                        "echo reference probe failed to restore loopback mixer; entering recovery state"
+                    );
+                    self.aec_available.store(false, Ordering::Release);
+                    let _ = self.set_probe_summary(EchoProbeSummary::RecoveryRequired {
+                        reason: reason.clone(),
+                    });
+                    bail!(reason)
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (full, model);
+            let prev = self.aec_available.swap(false, Ordering::AcqRel);
+            let summary_changed = self.set_probe_summary(EchoProbeSummary::Unsupported {
+                reason: "echo reference probe requires Linux".to_string(),
+            });
+            Ok(prev || summary_changed)
+        }
+    }
+
+    async fn cleanup_hardware(&self) -> Result<()> {
+        // LED is non-critical visual hardware (best-effort shutoff with
+        // retained state so subsequent transitions retry); never let a transient
+        // LED ubus glitch skip reaping audio subprocesses or restoring loopback.
+        if let Err(err) = self.led.shutdown().await {
+            warn!(error = %err, "LED shutdown reported best-effort hardware error during cleanup");
+        }
+        let _guard = self.probe_lock.lock().await;
+        #[cfg(target_os = "linux")]
+        {
+            let mut errors = Vec::new();
+            if let Err(err) = self.probe_processes.reap_all().await {
+                errors.push(format!("probe subprocess cleanup: {err}"));
+            }
+            if let Err(err) = LoopbackLease::recover_saved_state().await {
+                errors.push(format!("loopback mixer cleanup: {err}"));
+            }
+            if !errors.is_empty() {
+                let reason = errors.join("; ");
+                let _ = self.set_probe_summary(EchoProbeSummary::RecoveryRequired {
+                    reason: reason.clone(),
+                });
+                bail!(reason);
+            }
+        }
+        if matches!(
+            self.current_probe_summary(),
+            EchoProbeSummary::RecoveryRequired { .. }
+        ) {
+            let _ = self.set_probe_summary(EchoProbeSummary::NotProbed);
+        }
+        Ok(())
+    }
+
+    fn hardware_recovery_required(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.probe_processes.has_unconfirmed() {
+            return Some("probe subprocesses still awaiting confirmed exit".to_string());
+        }
+        match self.current_probe_summary() {
+            EchoProbeSummary::RecoveryRequired { reason } => Some(reason),
+            _ => None,
+        }
     }
 
     fn voice_inputs(&self) -> Vec<Arc<dyn VoiceInput>> {
@@ -905,9 +1330,9 @@ impl SpeakerPlatform for XiaomiPlatform {
         if self.aec_available.load(Ordering::Relaxed) {
             xa_agent_protocol::AudioSessionCapability {
                 duplex: xa_agent_protocol::AudioDuplex::Full,
-                // AEC runs locally in xa-agent; no separate
-                // playback reference stream is exposed to the server.
-                echo_reference: false,
+                // Synchronized mic + hardware playback reference are streamed to
+                // xa-server, which runs AEC3 before delivering mono PCM to skills.
+                echo_reference: true,
             }
         } else {
             xa_agent_protocol::AudioSessionCapability {
@@ -937,40 +1362,9 @@ impl SpeakerPlatform for XiaomiPlatform {
     }
 
     async fn set_indicator(&self, state: xa_agent_protocol::IndicatorState) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        use xa_agent_protocol::IndicatorState;
-        match state {
-            IndicatorState::Listening => {
-                // Pause active media via normal `pause` (keeps HTTP stream position instead of
-                // `player_wakeup` which tears down & restarts `player_play_url` from 0:00!)
-                if matches!(
-                    self.executor.get_play_status().await,
-                    Ok(PlaybackStatus::Playing)
-                ) {
-                    if self.executor.pause().await.is_ok() {
-                        self.paused_by_wake.store(true, Ordering::Release);
-                    }
-                }
-                let _ = run_ubus_quiet(&["call", "led", "shut", r#"{"L":2}"#]).await;
-                let _ = run_ubus_quiet(&["call", "led", "show", r#"{"L":1}"#]).await;
-            }
-            IndicatorState::Thinking | IndicatorState::Speaking => {
-                let _ = run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await;
-                let _ = run_ubus_quiet(&["call", "led", "show", r#"{"L":2}"#]).await;
-            }
-            IndicatorState::Idle => {
-                let _ = run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await;
-                let _ = run_ubus_quiet(&["call", "led", "shut", r#"{"L":2}"#]).await;
-                if self.paused_by_wake.swap(false, Ordering::AcqRel)
-                    && matches!(
-                        self.executor.get_play_status().await,
-                        Ok(PlaybackStatus::Paused)
-                    )
-                {
-                    let _ = self.executor.play().await;
-                }
-            }
-        }
+        // Indicator commands are strictly visual presentation (LED ring).
+        // Media pause/resume arbitration belongs to server PlaybackCoordinator.
+        self.led.set_indicator(state).await;
         Ok(())
     }
 
@@ -1037,25 +1431,20 @@ impl SpeakerPlatform for XiaomiPlatform {
 
 async fn run_ubus_quiet(args: &[&str]) -> Result<()> {
     let mut cmd = tokio::process::Command::new("ubus");
-    cmd.arg("-t").arg("1").args(args);
-    let _ = tokio::time::timeout(Duration::from_millis(1500), cmd.output()).await;
+    cmd.arg("-t").arg("1").args(args).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
+        .await
+        .context("ubus command timed out")?
+        .context("failed to execute ubus")?;
+    if !out.status.success() {
+        bail!("ubus exited with {}", out.status);
+    }
     Ok(())
 }
 
 #[cfg(test)]
-mod pns_pcm_tests {
+mod loopback_tests {
     use super::*;
-
-    #[test]
-    fn pns_init_patch_enables_loopback_before_preload() {
-        let stock = "_start_mipns_xiaomi() {\n\tprocd_open_instance\n\tprocd_set_param command /usr/bin/mipns-xiaomi\n}\n";
-        let patched = inject_pns_ld_preload(stock, "/tmp/xa-agent/xa-pns-hook.so").unwrap();
-        let amixer = patched.find("Loopback Enable' Enable").unwrap();
-        let preload = patched
-            .find("LD_PRELOAD=/tmp/xa-agent/xa-pns-hook.so")
-            .unwrap();
-        assert!(amixer < preload);
-    }
 
     #[test]
     fn parses_loopback_enable_control_value() {
@@ -1066,55 +1455,131 @@ mod pns_pcm_tests {
         assert_eq!(parse_loopback_enable("no control"), None);
     }
 
-    fn sample_frame(first: &[i16], second: &[i16]) -> Vec<u8> {
-        first
-            .iter()
-            .chain(second.iter())
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect()
+    #[tokio::test]
+    async fn probe_requires_explicit_initialize_and_cleanup_clears_recovery() {
+        let mut cfg = AgentConfig::default();
+        cfg.audio.profile = Some(crate::config::AudioProfileOverride {
+            full_duplex: Some(crate::config::FullDuplexOverride {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let platform = XiaomiPlatform::new(&cfg);
+
+        // Calling probe before initialize must fail explicitly instead of
+        // relying on implicit `device_info()` side effects.
+        let err = platform
+            .probe_audio_capability()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("尚未初始化"), "{err}");
+
+        // Pure read-only device_info must NOT initialize profile or run probe.
+        let info = platform.device_info(Some("test-dev")).await;
+        assert_eq!(info.device_id, "test-dev");
+        assert_eq!(info.echo_probe, Some(EchoProbeSummary::NotProbed));
+        assert!(!platform.profile_initialized.load(Ordering::Acquire));
+
+        // Explicit initialize resolves profile without probing.
+        platform.initialize(Some("test-dev")).await.unwrap();
+        assert!(platform.profile_initialized.load(Ordering::Acquire));
+        assert_eq!(platform.current_probe_summary(), EchoProbeSummary::NotProbed);
+
+        // Simulate RecoveryRequired and verify cleanup_hardware resets it.
+        platform.set_probe_summary(EchoProbeSummary::RecoveryRequired {
+            reason: "simulated restore error".into(),
+        });
+        platform.cleanup_hardware().await.unwrap();
+        assert_eq!(platform.current_probe_summary(), EchoProbeSummary::NotProbed);
     }
 
-    #[test]
-    fn preserves_sample_count_across_packet_boundaries() {
-        let mut decoder = PnsAecDecoder::new().unwrap();
-        assert!(decoder.decode(&[0; 511]).is_err());
-        let frames: Vec<_> = (0..5)
-            .filter_map(|_| decoder.decode(&[0; 512]).unwrap())
-            .collect();
-        assert_eq!(frames.len(), 2);
-        assert!(frames.iter().all(|f| f.len() == 640));
+    #[tokio::test]
+    async fn loopback_transaction_rolls_back_or_enters_recovery_on_verify_read_failure() {
+        // Case 1: initial read = Disable, write succeeds, verify read fails, rollback succeeds -> Unavailable.
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let saved = std::sync::atomic::AtomicBool::new(false);
+        let recovered = std::sync::atomic::AtomicBool::new(false);
+        let err = acquire_loopback_transaction(
+            "Loopback Enable",
+            || {
+                let n = reads.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok("Disable".to_string())
+                    } else {
+                        bail!("amixer sget verify failed")
+                    }
+                }
+            },
+            |val| {
+                assert_eq!(val, "Disable");
+                saved.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+            || {
+                recovered.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(saved.load(Ordering::SeqCst));
+        assert!(recovered.load(Ordering::SeqCst));
+        assert!(matches!(err, LoopbackAcquireError::Unavailable(_)));
+
+        // Case 2: write succeeds, verify read fails, rollback ALSO fails -> RecoveryRequired!
+        let reads2 = std::sync::atomic::AtomicUsize::new(0);
+        let err2 = acquire_loopback_transaction(
+            "Loopback Enable",
+            || {
+                let n = reads2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok("Disable".to_string())
+                    } else {
+                        bail!("amixer sget verify timed out")
+                    }
+                }
+            },
+            |_| Ok(()),
+            || async { Ok(()) },
+            || async { bail!("amixer restore also failed") },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err2, LoopbackAcquireError::RecoveryRequired(_)),
+            "failed rollback must promote to RecoveryRequired, got {err2:?}"
+        );
     }
 
-    #[test]
-    fn suppresses_delayed_echo_and_preserves_double_talk() {
-        let mut decoder = PnsAecDecoder::new().unwrap();
-        let mut seed = 123u32;
-        let mut delay = [0i16; 41];
-        let mut energy = [0f64; 4];
-        for n in 0..500 {
-            let reference = std::array::from_fn::<_, 128, _>(|_| {
-                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                (seed as i32 >> 19) as i16
-            });
-            let mut mic = [0i16; 128];
-            mic[..41].copy_from_slice(&delay);
-            mic[41..].copy_from_slice(&reference[..87]);
-            delay.copy_from_slice(&reference[87..]);
-            for sample in &mut mic {
-                *sample /= 4;
-            }
-            if n >= 375 {
-                for (i, v) in mic.iter_mut().enumerate() {
-                    *v += (500. * (0.17 * (128 * n + i) as f32).sin()) as i16;
-                }
-            }
-            if let Some(frame) = decoder.decode(&sample_frame(&mic, &reference)).unwrap() {
-                for b in frame.chunks_exact(2) {
-                    energy[n / 125] += (i16::from_le_bytes([b[0], b[1]]) as f64).powi(2);
-                }
-            }
-        }
-        let rms = energy.map(|e| (e / 16000.).sqrt());
-        assert!(rms[2] < 100. && rms[3] > 1600., "{rms:?}");
+    #[tokio::test]
+    async fn xiaomi_led_refresher_runs_only_while_active_and_stops_on_shutdown() {
+        let led = Arc::new(XiaomiLed::new());
+        assert!(led.state.lock().await.refresher.is_none());
+
+        // Listening starts refresher.
+        led.set_indicator(xa_agent_protocol::IndicatorState::Listening)
+            .await;
+        assert!(led.state.lock().await.refresher.is_some());
+
+        // Returning to Idle stops refresher (zero idle polling).
+        led.set_indicator(xa_agent_protocol::IndicatorState::Idle)
+            .await;
+        assert!(led.state.lock().await.refresher.is_none());
+
+        // Listening + disconnect/standby shutdown resets indicator & stops refresher.
+        led.set_indicator(xa_agent_protocol::IndicatorState::Listening)
+            .await;
+        assert!(led.state.lock().await.refresher.is_some());
+        let _ = led.shutdown().await;
+        let st = led.state.lock().await;
+        assert!(st.refresher.is_none());
+        assert_eq!(st.indicator, xa_agent_protocol::IndicatorState::Idle);
+        assert!(!st.capture_active);
+        assert!(!st.l1_on && !st.l2_on);
     }
 }

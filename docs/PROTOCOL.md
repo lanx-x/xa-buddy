@@ -31,7 +31,9 @@
 
 #### Agent → Server 事件
 - **`preempt_event`** 按 `dialog_id` 上报语音拦截状态。接管时发送一次 `suppressed`，原厂对话结束时发送 `dialog_finish`，其中 `counts` 包含语音指令数 `speech`、展示指令数 `display` 和其他指令数 `other`。逐条 `dropped` 仅在音箱助手本地以 TRACE 记录。服务端以 INFO 记录就绪和接管，以 DEBUG 记录汇总和备用拦截，以 WARN 记录异常。汇总和备用拦截不转发至实时事件页。原厂对话结束与技能音频播完是两个独立事件。
-- **`hello`**：建连首包，上报设备型号、主机名、Agent 版本及能力列表。
+- **`hello`**：建连首包，上报设备型号、主机名、Agent 版本、能力列表及可选的回声参考探测诊断快照（`echo_probe`）。
+- **`capabilities_updated`**：运行时能力更新事件 `{ "speaker_caps": ..., "echo_probe": ... }`，例如 `activate` 激活阶段完成或重试回声参考探测后，在 `activate` ACK 之前同步给服务端。
+- **`audio_uplink_start` / `audio_uplink_stop`**：上报音箱麦克风上行 PCM 流起止。当携带 `echo_reference: { "mic_gain_db": ..., "render_gain_db": ... }` 时，流格式必须严格遵守规范化双通道线契约：`sample_rate = 16000`、`channels = 2`、`format = "S16_LE"`、`s32_shift = 0`，固定 CH0 为麦克风、CH1 为硬件同步播放参考；`echo_reference` 仅传递服务端 AEC3 所需的增益调参元数据。不符合规范契约的参考流将被服务端拒绝进入 AEC3，并仅提取 CH0 降级为半双工。
 - **`voice_command`**：`instruction.log` 出现 `is_final: true` 时上报：
 ```json
 {
@@ -41,7 +43,11 @@
 }
 ```
 - **`playback_state`**：播放状态变化（`playing` / `paused` / `idle`），附带 `event: "finished"`（从 `playing` 跳变为 `idle` 时触发自动连播）。
-- **`command_ack`**：对服务端控制指令的执行回执 `{ "reply_to": "msg-001", "ok": true, "error": null }`。
+- **`mic_state`**：助手激活期间每 2 秒检查物理麦克风静音开关，变化时上报 `{ "muted": true | false }`。服务端更新 `mic_muted`，并在静音或音频上行状态变化时通过 SSE 通知前端刷新。
+  - `/api/v1/devices` 的 `mic_recording` 表示当前连接有活跃 PCM 上行，包含持续采集模式，不代表音频已保存，也不涵盖原厂唤醒检测。界面优先显示物理静音「禁用」，其次为「录音中」，未静音且无上行时显示「待机」。云端无法获取麦克风状态，显示「未上报」。
+- **`command_ack`**：对服务端控制指令的执行回执 `{ "reply_to": "msg-001", "ok": true, "error": null, "capture_started": ..., "recovery_required": false }`：
+  - 确认 `audio_capture_start` 成功时，Agent **必须**先刷新 `audio_uplink_stop` / `audio_uplink_start` 控制事件，并在 `capture_started` 中返回必填的 `{ "session_id", "stream_id", "effective_duplex", "echo_reference" }`；缺失凭证或 `session_id` 不匹配均视为失败。
+  - 当硬件清理或回声探测回滚失败时，Agent 返回 `ok: false, recovery_required: true` 并立即失效当前执行代次，阻断后续采集/模式切换/激活直到待机硬件清理确认成功。服务端收到 `recovery_required: true` 时**禁止**自动回退半双工，并主动断开当前绑定连接触发 Agent 断连清理与重连同步。
 - **`ping` / `pong`**：双向应用层心跳保活帧（无 `payload` 字段），用于 NAT / 公网环境下及时感知半开连接。
 
 #### Server → Agent 控制指令

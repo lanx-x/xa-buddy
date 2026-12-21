@@ -421,6 +421,16 @@ pub enum AudioSessionServerMessage {
         input: AudioStreamFormat,
         output: AudioStreamFormat,
     },
+    /// Sent when the effective duplex mode changes mid-session (for example if
+    /// server-side AEC3 fails after startup and the session degrades to
+    /// half-duplex gating).
+    #[serde(rename = "session.duplex_changed")]
+    SessionDuplexChanged {
+        session_id: String,
+        duplex: AudioDuplex,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 fn default_audio_output_sample_rate() -> u32 {
@@ -512,6 +522,8 @@ pub struct CoreDeviceSummary {
     pub firmware_version: Option<String>,
     #[serde(default)]
     pub mic_muted: Option<bool>,
+    #[serde(default)]
+    pub mic_recording: bool,
     #[serde(default)]
     pub sn: Option<String>,
     #[serde(default)]
@@ -981,6 +993,20 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AudioSessionServerMessage>(value).unwrap(),
             start
+        );
+
+        let changed = AudioSessionServerMessage::SessionDuplexChanged {
+            session_id: "as-1".into(),
+            duplex: AudioDuplex::Half,
+            reason: Some("server_aec_unavailable".into()),
+        };
+        let changed_value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(changed_value["type"], "session.duplex_changed");
+        assert_eq!(changed_value["duplex"], "half");
+        assert_eq!(changed_value["reason"], "server_aec_unavailable");
+        assert_eq!(
+            serde_json::from_value::<AudioSessionServerMessage>(changed_value).unwrap(),
+            changed
         );
 
         let config: AudioSessionClientMessage = serde_json::from_value(json!({

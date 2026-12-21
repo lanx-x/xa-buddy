@@ -2361,7 +2361,6 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "xa-agent"
 version = "0.1.16"
 dependencies = [
- "aec3",
  "anyhow",
  "async-trait",
  "clap",
@@ -2423,6 +2422,7 @@ dependencies = [
 name = "xa-server"
 version = "0.1.19"
 dependencies = [
+ "aec3",
  "anyhow",
  "async-trait",
  "axum",

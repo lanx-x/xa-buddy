@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -10,7 +11,67 @@ pub struct AgentConfig {
     pub device_id: Option<String>,
     pub watcher: WatcherConfig,
     pub playback: PlaybackConfig,
+    pub audio: AudioConfig,
     pub server: ServerConfig,
+}
+
+/// Optional audio capture profile overrides for non-LX06 speakers/firmware.
+/// Built-in profiles already cover LX06; these entries let operators adapt a
+/// new model or firmware without rebuilding `xa-agent`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioConfig {
+    /// Global profile override for this host (highest precedence).
+    pub profile: Option<AudioProfileOverride>,
+    /// Per-model overrides keyed by `micocfg_model` value (matched case-insensitively).
+    pub models: HashMap<String, AudioProfileOverride>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioProfileOverride {
+    #[serde(default)]
+    pub half_duplex: Option<AlsaCaptureOverride>,
+    #[serde(default)]
+    pub full_duplex: Option<FullDuplexOverride>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlsaCaptureOverride {
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub channels: Option<u8>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub s32_shift: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FullDuplexOverride {
+    /// Set false to disable echo-reference capture on this model.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub capture: Option<AlsaCaptureOverride>,
+    #[serde(default)]
+    pub mic_channel: Option<u8>,
+    #[serde(default)]
+    pub reference_channel: Option<u8>,
+    #[serde(default)]
+    pub output_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub mic_gain_db: Option<i8>,
+    #[serde(default)]
+    pub render_gain_db: Option<i8>,
+    /// ALSA mixer enum control to enable before echo-reference capture.
+    #[serde(default)]
+    pub loopback_control: Option<String>,
 }
 
 impl AgentConfig {
@@ -111,5 +172,54 @@ mod tests {
         cfg.server.allow_insecure_ws = true;
         cfg.validate().unwrap();
         assert!(toml::from_str::<AgentConfig>("[[remote_servers]]").is_err());
+    }
+
+    #[test]
+    fn parses_audio_profile_overrides_from_toml() {
+        let cfg: AgentConfig = toml::from_str(
+            r#"
+[audio.models.LX06]
+[audio.models.LX06.half_duplex]
+device = "custom_capture"
+sample_rate = 48000
+channels = 2
+format = "S16_LE"
+s32_shift = 0
+
+[audio.models.LX06.full_duplex]
+enabled = true
+mic_channel = 5
+reference_channel = 6
+output_sample_rate = 16000
+mic_gain_db = 24
+render_gain_db = 10
+loopback_control = "Loopback Enable"
+
+[audio.models.LX06.full_duplex.capture]
+device = "custom_capture"
+sample_rate = 48000
+channels = 8
+format = "S32_LE"
+s32_shift = 16
+
+[audio.profile.half_duplex]
+channels = 1
+"#,
+        )
+        .unwrap();
+        let model_cfg = cfg.audio.models.get("LX06").expect("model override parsed");
+        let half = model_cfg.half_duplex.as_ref().unwrap();
+        assert_eq!(half.device.as_deref(), Some("custom_capture"));
+        assert_eq!(half.sample_rate, Some(48_000));
+        let full = model_cfg.full_duplex.as_ref().unwrap();
+        assert_eq!(full.enabled, Some(true));
+        assert_eq!(full.mic_channel, Some(5));
+        assert_eq!(full.reference_channel, Some(6));
+        assert_eq!(full.loopback_control.as_deref(), Some("Loopback Enable"));
+        let full_capture = full.capture.as_ref().unwrap();
+        assert_eq!(full_capture.channels, Some(8));
+        assert_eq!(full_capture.format.as_deref(), Some("S32_LE"));
+        let global_half = cfg.audio.profile.as_ref().unwrap().half_duplex.as_ref().unwrap();
+        assert_eq!(global_half.channels, Some(1));
     }
 }

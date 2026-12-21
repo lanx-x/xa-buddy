@@ -28,7 +28,9 @@ use xa_skill_protocol::{
     AudioSessionClientMessage, AudioSessionServerMessage, AudioStreamFormat,
 };
 
-use crate::audio_bus::{AudioBus, AudioConsumer, AudioFormat, AudioStreamKey, CurrentUplink, SampleFormat};
+use crate::audio_bus::{
+    AecReadiness, AudioBus, AudioConsumer, AudioFormat, AudioStreamKey, CurrentUplink, SampleFormat,
+};
 use crate::playback::PlaybackCoordinator;
 use crate::skills::{SkillAccess, SkillAudioSocket};
 
@@ -36,9 +38,10 @@ const UPLINK_QUEUE_CAP: usize = 64;
 const DEFAULT_OUTPUT_RATE: u32 = 24_000;
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const INDICATOR_TIMEOUT: Duration = Duration::from_secs(3);
-const CAPTURE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const CAPTURE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
+const AEC_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const PCM_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-const PCM_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+const PCM_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn default_output_format() -> AudioStreamFormat {
     AudioStreamFormat {
@@ -51,6 +54,9 @@ fn default_output_format() -> AudioStreamFormat {
 #[derive(Clone, Copy)]
 struct UplinkSubscription {
     stream: Option<AudioStreamKey>,
+    expected_stream_id: Option<u32>,
+    require_echo_ref: bool,
+    last_stream_generation: u64,
     min_sequence: u64,
     enabled: bool,
 }
@@ -61,13 +67,41 @@ struct UplinkRoute {
     session_id: String,
     skill_id: String,
     connection: ConnectionId,
-    duplex: RwLock<AudioDuplex>,
+    /// Single source of truth for effective session duplex. Downgrades to
+    /// `Half` are monotonic via [`Self::degrade_to_half`].
+    duplex_tx: watch::Sender<AudioDuplex>,
     uplink_tx: mpsc::Sender<Vec<u8>>,
     gate_half_duplex: Arc<AtomicBool>,
     subscription: RwLock<UplinkSubscription>,
 }
 
 impl UplinkRoute {
+    fn current_duplex(&self) -> AudioDuplex {
+        *self.duplex_tx.borrow()
+    }
+
+    fn degrade_to_half(&self) -> bool {
+        self.duplex_tx.send_if_modified(|duplex| {
+            if *duplex != AudioDuplex::Half {
+                *duplex = AudioDuplex::Half;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn configure_target(&self, expected_stream_id: Option<u32>, require_echo_ref: bool) {
+        let mut sub = self.subscription.write().unwrap_or_else(|e| e.into_inner());
+        sub.expected_stream_id = expected_stream_id;
+        sub.require_echo_ref = require_echo_ref;
+        if let Some(target_id) = expected_stream_id {
+            if sub.stream.is_some_and(|s| s.stream_id != target_id) {
+                sub.stream = None;
+            }
+        }
+    }
+
     fn enable(&self, stream: Option<AudioStreamKey>, min_sequence: u64) {
         // A route is permanently owned by the connection that created the
         // session. Reject any attempt to subscribe it to another connection.
@@ -75,8 +109,19 @@ impl UplinkRoute {
             return;
         }
         let mut sub = self.subscription.write().unwrap_or_else(|e| e.into_inner());
-        sub.stream = stream;
-        sub.min_sequence = min_sequence;
+        let matching_stream = stream.filter(|s| {
+            sub.expected_stream_id
+                .is_none_or(|target_id| s.stream_id == target_id)
+        });
+        if let Some(s) = matching_stream {
+            sub.last_stream_generation = sub.last_stream_generation.max(s.stream_generation);
+        }
+        sub.stream = matching_stream;
+        sub.min_sequence = if matching_stream.is_some() {
+            min_sequence
+        } else {
+            0
+        };
         sub.enabled = true;
     }
 
@@ -243,6 +288,31 @@ impl AudioSessionRouter {
             );
             return;
         }
+        let mut sub = route.subscription.write().unwrap_or_else(|e| e.into_inner());
+        if stream.stream_generation < sub.last_stream_generation {
+            debug!(
+                %device_id,
+                skill_id = %route.skill_id,
+                stream_id = stream.stream_id,
+                stream_generation = stream.stream_generation,
+                last_stream_generation = sub.last_stream_generation,
+                "ignoring out-of-order older uplink stream start"
+            );
+            return;
+        }
+        if sub
+            .expected_stream_id
+            .is_some_and(|target_id| target_id != stream.stream_id)
+        {
+            debug!(
+                %device_id,
+                skill_id = %route.skill_id,
+                stream_id = stream.stream_id,
+                expected_stream_id = ?sub.expected_stream_id,
+                "ignoring uplink stream that does not match session capture stream"
+            );
+            return;
+        }
         debug!(
             %device_id,
             skill_id = %route.skill_id,
@@ -251,11 +321,11 @@ impl AudioSessionRouter {
             connection_generation = %stream.connection_generation,
             "audio session uplink stream registered"
         );
-        let mut sub = route.subscription.write().unwrap_or_else(|e| e.into_inner());
         if sub.enabled {
             // A replacement stream restarts sequence numbering at zero.
             sub.min_sequence = 0;
         }
+        sub.last_stream_generation = stream.stream_generation;
         sub.stream = Some(stream);
     }
 
@@ -278,7 +348,7 @@ impl AudioSessionRouter {
                 return;
             }
         }
-        let duplex = *route.duplex.read().unwrap_or_else(|e| e.into_inner());
+        let duplex = route.current_duplex();
         if duplex == AudioDuplex::Half && route.gate_half_duplex.load(Ordering::Relaxed) {
             return;
         }
@@ -303,6 +373,60 @@ impl AudioSessionRouter {
             sub.stream = None;
         }
     }
+
+    fn handle_uplink_started_plain(&self, device_id: &str, stream: AudioStreamKey) {
+        let Some(route) = self.route(device_id) else {
+            return;
+        };
+        if stream.connection_generation != route.connection {
+            return;
+        }
+        let should_degrade = {
+            let sub = route.subscription.read().unwrap_or_else(|e| e.into_inner());
+            sub.require_echo_ref
+                && sub.expected_stream_id.is_none_or(|id| id == stream.stream_id)
+                && sub.stream.is_none_or(|active| active == stream)
+        };
+        if should_degrade && route.degrade_to_half() {
+            warn!(
+                %device_id,
+                session_id = %route.session_id,
+                skill_id = %route.skill_id,
+                stream_id = stream.stream_id,
+                "degraded active audio session to half-duplex because replacement stream has no echo reference"
+            );
+        }
+    }
+
+    fn handle_uplink_aec_degraded(&self, device_id: &str, stream: AudioStreamKey) {
+        let Some(route) = self.route(device_id) else {
+            return;
+        };
+        if stream.connection_generation != route.connection {
+            return;
+        }
+        {
+            let sub = route.subscription.read().unwrap_or_else(|e| e.into_inner());
+            if sub.stream.is_some_and(|active| active != stream) {
+                return;
+            }
+            if sub
+                .expected_stream_id
+                .is_some_and(|target| target != stream.stream_id)
+            {
+                return;
+            }
+        }
+        if route.degrade_to_half() {
+            warn!(
+                %device_id,
+                session_id = %route.session_id,
+                skill_id = %route.skill_id,
+                stream_id = stream.stream_id,
+                "degraded active audio session to half-duplex because server AEC3 is unavailable"
+            );
+        }
+    }
 }
 
 impl AudioConsumer for AudioSessionRouter {
@@ -312,6 +436,10 @@ impl AudioConsumer for AudioSessionRouter {
 
     fn on_uplink_start(&self, device_id: &str, stream: AudioStreamKey) {
         self.handle_uplink_start(device_id, stream);
+    }
+
+    fn on_uplink_started_plain(&self, device_id: &str, stream: AudioStreamKey) {
+        self.handle_uplink_started_plain(device_id, stream);
     }
 
     fn on_uplink_frame(
@@ -326,6 +454,10 @@ impl AudioConsumer for AudioSessionRouter {
 
     fn on_uplink_stop(&self, device_id: &str, stream: AudioStreamKey) {
         self.handle_uplink_stop(device_id, stream);
+    }
+
+    fn on_uplink_aec_degraded(&self, device_id: &str, stream: AudioStreamKey) {
+        self.handle_uplink_aec_degraded(device_id, stream);
     }
 
     fn on_device_disconnected(&self, device_id: &str, connection: ConnectionId) {
@@ -593,7 +725,6 @@ async fn run_realtime_session(
     let mut out_handle: Option<PcmStreamHandle> = None;
     let gate = Arc::new(AtomicBool::new(false));
     let mut out_cfg = default_output_format();
-    let mut duplex = requested_duplex;
     let mut normal_end = true;
     let mut capture_attempted = false;
     let mut foreground_acquired = false;
@@ -606,15 +737,19 @@ async fn run_realtime_session(
         ws = Some(socket);
 
         let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(UPLINK_QUEUE_CAP);
+        let (duplex_tx, _) = watch::channel(requested_duplex);
         let route = Arc::new(UplinkRoute {
             session_id: session_id.clone(),
             skill_id: skill_id.clone(),
             connection,
-            duplex: RwLock::new(requested_duplex),
+            duplex_tx,
             uplink_tx,
             gate_half_duplex: gate.clone(),
             subscription: RwLock::new(UplinkSubscription {
                 stream: None,
+                expected_stream_id: None,
+                require_echo_ref: false,
+                last_stream_generation: 0,
                 min_sequence: 0,
                 enabled: false,
             }),
@@ -643,51 +778,105 @@ async fn run_realtime_session(
             endpoint.audio_capture_start(&session_id, Some(requested_duplex)),
         )
         .await?;
-        let actual_duplex = if let Err(err) = first {
-            if requested_duplex == AudioDuplex::Full {
-                warn!(
-                    %device_id,
-                    %session_id,
-                    %skill_id,
-                    error = %err,
-                    "full-duplex audio capture failed; falling back to half-duplex"
-                );
-                match cancellable(
-                    &mut stop_rx,
-                    timeout(CAPTURE_STOP_TIMEOUT, endpoint.audio_capture_stop(&session_id)),
-                )
-                .await?
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(stop_err)) => {
-                        bail!("全双工采集启动失败，且无法释放残留采集：{stop_err}")
-                    }
-                    Err(_) => bail!("全双工采集启动失败，且停止残留采集超时"),
-                }
-                {
-                    let mut d = route.duplex.write().unwrap_or_else(|e| e.into_inner());
-                    *d = AudioDuplex::Half;
-                }
-                let half = cancellable(
-                    &mut stop_rx,
-                    endpoint.audio_capture_start(&session_id, Some(AudioDuplex::Half)),
-                )
-                .await?;
-                if let Err(half_err) = half {
-                    bail!("启动音箱实时音频采集失败：{err}；半双工回退失败：{half_err}");
-                }
-                AudioDuplex::Half
-            } else {
-                bail!("启动音箱实时音频采集失败：{err}");
+        let capture_info = match first {
+            Ok(info) => info,
+            Err(xa_backend::BackendError::HardwareRecoveryRequired(msg)) => {
+                bail!("音箱硬件资源需要恢复，禁止继续采集：{msg}");
             }
-        } else {
-            requested_duplex
+            Err(err) => {
+                if requested_duplex == AudioDuplex::Full {
+                    warn!(
+                        %device_id,
+                        %session_id,
+                        %skill_id,
+                        error = %err,
+                        "full-duplex audio capture failed; falling back to half-duplex"
+                    );
+                    match cancellable(
+                        &mut stop_rx,
+                        timeout(CAPTURE_STOP_TIMEOUT, endpoint.audio_capture_stop(&session_id)),
+                    )
+                    .await?
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(stop_err)) => {
+                            bail!("全双工采集启动失败，且无法释放残留采集：{stop_err}")
+                        }
+                        Err(_) => bail!("全双工采集启动失败，且停止残留采集超时"),
+                    }
+                    route.degrade_to_half();
+                    let half = cancellable(
+                        &mut stop_rx,
+                        endpoint.audio_capture_start(&session_id, Some(AudioDuplex::Half)),
+                    )
+                    .await?;
+                    match half {
+                        Ok(info) => info,
+                        Err(half_err) => {
+                            bail!("启动音箱实时音频采集失败：{err}；半双工回退失败：{half_err}");
+                        }
+                    }
+                } else {
+                    bail!("启动音箱实时音频采集失败：{err}");
+                }
+            }
         };
-        duplex = actual_duplex;
-        {
-            let mut d = route.duplex.write().unwrap_or_else(|e| e.into_inner());
-            *d = actual_duplex;
+        if capture_info.session_id != session_id {
+            bail!(
+                "音箱采集回执会话不匹配：期望 {session_id}，实际 {}",
+                capture_info.session_id
+            );
         }
+        let server_needs_echo_ref = endpoint.capabilities().echo_reference;
+        if capture_info.effective_duplex == AudioDuplex::Half
+            || (route.current_duplex() == AudioDuplex::Full
+                && server_needs_echo_ref
+                && !capture_info.echo_reference)
+        {
+            route.degrade_to_half();
+        }
+        let expected_stream_id = Some(capture_info.stream_id);
+        let require_echo_ref =
+            route.current_duplex() == AudioDuplex::Full && server_needs_echo_ref;
+        route.configure_target(expected_stream_id, require_echo_ref);
+
+        if route.current_duplex() == AudioDuplex::Full {
+            match cancellable(
+                &mut stop_rx,
+                audio_bus.await_uplink_aec_ready(
+                    &device_id,
+                    connection,
+                    expected_stream_id,
+                    require_echo_ref,
+                    AEC_READY_TIMEOUT,
+                ),
+            )
+            .await?
+            {
+                AecReadiness::Ready => {}
+                AecReadiness::Degraded => {
+                    warn!(
+                        %device_id,
+                        %session_id,
+                        %skill_id,
+                        ?expected_stream_id,
+                        "server AEC3 unavailable for target uplink; starting session in half-duplex"
+                    );
+                    route.degrade_to_half();
+                }
+                AecReadiness::StaleConnection => {
+                    bail!(
+                        "音箱连接状态已变化（会话连接 {} 已不是当前连接），请重试",
+                        connection
+                    );
+                }
+            }
+        }
+        // Subscribe to the single-source-of-truth duplex watch and capture the
+        // initial snapshot atomically: any subsequent monotonic downgrade is
+        // guaranteed to wake `duplex_rx.changed()` in `run_session_loop`.
+        let mut duplex_rx = route.duplex_tx.subscribe();
+        let actual_duplex = *duplex_rx.borrow_and_update();
         let initial = AudioSessionServerMessage::SessionStart {
             session_id: session_id.clone(),
             device_id: device_id.clone(),
@@ -722,7 +911,15 @@ async fn run_realtime_session(
                 CurrentUplink::Active {
                     stream,
                     next_sequence,
-                } => route.enable(Some(stream), next_sequence),
+                    aec_degraded,
+                } => {
+                    if aec_degraded
+                        && expected_stream_id.is_none_or(|target_id| target_id == stream.stream_id)
+                    {
+                        route.degrade_to_half();
+                    }
+                    route.enable(Some(stream), next_sequence);
+                }
             }
             Ok(())
         })?;
@@ -749,6 +946,8 @@ async fn run_realtime_session(
         let ws = ws.as_mut().expect("websocket connected");
         run_session_loop(
             ws,
+            &session_id,
+            &mut duplex_rx,
             &mut uplink_rx,
             &gate,
             &mut stop_rx,
@@ -756,7 +955,6 @@ async fn run_realtime_session(
             &audio_bus,
             &device_id,
             &skill_id,
-            duplex,
             &mut out_handle,
             &mut out_cfg,
             &mut normal_end,
@@ -825,6 +1023,15 @@ async fn run_realtime_session(
     } else {
         router.release_indicator(&device_id, &indicator_token);
     }
+    if !cleanup_ok && endpoint.is_connected() {
+        warn!(
+            %device_id,
+            %session_id,
+            connection = %connection,
+            "realtime audio cleanup unconfirmed; forcing bound connection reconnect so agent cleans hardware"
+        );
+        endpoint.force_reconnect("realtime audio cleanup failed or timed out");
+    }
     if foreground_acquired {
         playback.end_realtime_session(&device_id, &session_id, Some(endpoint.clone()));
     }
@@ -877,6 +1084,8 @@ async fn run_realtime_session(
 #[allow(clippy::too_many_arguments)]
 async fn run_session_loop(
     ws: &mut SkillAudioSocket,
+    session_id: &str,
+    duplex_rx: &mut watch::Receiver<AudioDuplex>,
     uplink_rx: &mut mpsc::Receiver<Vec<u8>>,
     gate: &Arc<AtomicBool>,
     stop_rx: &mut watch::Receiver<bool>,
@@ -884,7 +1093,6 @@ async fn run_session_loop(
     audio_bus: &Arc<AudioBus>,
     device_id: &str,
     skill_id: &str,
-    duplex: AudioDuplex,
     out_handle: &mut Option<PcmStreamHandle>,
     out_cfg: &mut AudioStreamFormat,
     normal_end: &mut bool,
@@ -897,6 +1105,36 @@ async fn run_session_loop(
             _ = wait_until_stopped(&mut stop_wait) => {
                 *normal_end = false;
                 break Ok(());
+            }
+            changed = duplex_rx.changed() => {
+                if changed.is_ok() {
+                    let new_duplex = *duplex_rx.borrow_and_update();
+                    let msg = AudioSessionServerMessage::SessionDuplexChanged {
+                        session_id: session_id.to_string(),
+                        duplex: new_duplex,
+                        reason: (new_duplex == AudioDuplex::Half)
+                            .then(|| "server_aec_unavailable".to_string()),
+                    };
+                    if let Ok(text) = serde_json::to_string(&msg) {
+                        let mut send_stop = stop_rx.clone();
+                        let send = tokio::select! {
+                            biased;
+                            _ = wait_until_stopped(&mut send_stop) => None,
+                            result = ws.send(TungMsg::Text(text.into())) => Some(result),
+                        };
+                        match send {
+                            None => {
+                                *normal_end = false;
+                                break Ok(());
+                            }
+                            Some(Err(err)) => {
+                                *normal_end = false;
+                                break Err(anyhow::anyhow!("发送音频会话双工状态更新失败：{err}"));
+                            }
+                            Some(Ok(())) => {}
+                        }
+                    }
+                }
             }
             maybe_uplink = uplink_rx.recv() => {
                 let Some(bytes) = maybe_uplink else { break Ok(()); };
@@ -1022,9 +1260,10 @@ async fn run_session_loop(
                             continue;
                         }
                         if out_handle.is_none() {
-                            if duplex == AudioDuplex::Half {
-                                gate.store(true, Ordering::Relaxed);
-                            }
+                            // Always track active speaker output so a runtime
+                            // AEC degradation to half-duplex engages uplink
+                            // gating immediately, even mid-utterance.
+                            gate.store(true, Ordering::Relaxed);
                             let params = PcmStreamParams {
                                 sample_rate: out_cfg.sample_rate,
                                 channels: out_cfg.channels,
@@ -1103,7 +1342,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::time::Instant;
     use xa_agent_protocol::{
-        DeviceInfo, InterruptMode, PlaybackAction, PlaybackStatus, SpeakerCapabilities,
+        AudioCaptureStarted, DeviceInfo, InterruptMode, PlaybackAction, PlaybackStatus,
+        SpeakerCapabilities,
     };
     use xa_backend::{BackendError, BackendResult, PlayUrlCmd, SpeakCmd};
     use crate::playback::CoreMediaPlayRequest;
@@ -1120,7 +1360,9 @@ mod tests {
 
     struct FakeBackend {
         connection_id: ConnectionId,
+        audio_session_caps: AudioSessionCapability,
         fail_capture: bool,
+        fail_capture_recovery: AtomicBool,
         fail_capture_stop: bool,
         block_capture: bool,
         block_open: bool,
@@ -1128,6 +1370,7 @@ mod tests {
         fail_pcm_release: AtomicBool,
         capture_starts: AtomicUsize,
         capture_stops: AtomicUsize,
+        capture_started_reply: std::sync::Mutex<Option<AudioCaptureStarted>>,
         capture_attempted: AtomicBool,
         open_attempted: AtomicBool,
         pause_attempted: AtomicBool,
@@ -1163,10 +1406,35 @@ mod tests {
             block_open: bool,
             block_pause: bool,
         ) -> Arc<Self> {
+            Self::with_caps_and_connection(
+                connection_id,
+                AudioSessionCapability {
+                    duplex: AudioDuplex::Half,
+                    echo_reference: false,
+                },
+                fail_capture,
+                fail_capture_stop,
+                block_capture,
+                block_open,
+                block_pause,
+            )
+        }
+
+        fn with_caps_and_connection(
+            connection_id: ConnectionId,
+            audio_session_caps: AudioSessionCapability,
+            fail_capture: bool,
+            fail_capture_stop: bool,
+            block_capture: bool,
+            block_open: bool,
+            block_pause: bool,
+        ) -> Arc<Self> {
             let (closed_tx, closed_rx) = watch::channel(false);
             Arc::new_cyclic(|weak| Self {
                 connection_id,
+                audio_session_caps,
                 fail_capture,
+                fail_capture_recovery: AtomicBool::new(false),
                 fail_capture_stop,
                 block_capture,
                 block_open,
@@ -1174,6 +1442,7 @@ mod tests {
                 fail_pcm_release: AtomicBool::new(false),
                 capture_starts: AtomicUsize::new(0),
                 capture_stops: AtomicUsize::new(0),
+                capture_started_reply: std::sync::Mutex::new(None),
                 capture_attempted: AtomicBool::new(false),
                 open_attempted: AtomicBool::new(false),
                 pause_attempted: AtomicBool::new(false),
@@ -1251,15 +1520,13 @@ mod tests {
                 agent_arch: String::new(),
                 agent_version: "0.0.1".into(),
                 speaker_caps: SpeakerCapabilities {
-                    audio_session: Some(AudioSessionCapability {
-                        duplex: AudioDuplex::Half,
-                        echo_reference: false,
-                    }),
+                    audio_session: Some(self.audio_session_caps.clone()),
                     ..Default::default()
                 },
                 sn: None,
                 firmware_version: None,
                 mic_muted: None,
+                echo_probe: None,
             })
         }
         fn playback_status(&self) -> PlaybackStatus {
@@ -1291,7 +1558,7 @@ mod tests {
             &self,
             session_id: &str,
             duplex: Option<AudioDuplex>,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<AudioCaptureStarted> {
             handle_fake_capture_start(self, session_id, duplex).await
         }
         async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
@@ -1329,17 +1596,30 @@ mod tests {
 
     async fn handle_fake_capture_start(
         backend: &FakeBackend,
-        _session_id: &str,
-        _duplex: Option<AudioDuplex>,
-    ) -> BackendResult<()> {
+        session_id: &str,
+        duplex: Option<AudioDuplex>,
+    ) -> BackendResult<AudioCaptureStarted> {
         backend.capture_attempted.store(true, Ordering::SeqCst);
         backend.capture_starts.fetch_add(1, Ordering::SeqCst);
         if backend.block_capture {
-            std::future::pending::<BackendResult<()>>().await
+            std::future::pending::<BackendResult<AudioCaptureStarted>>().await
+        } else if backend.fail_capture_recovery.load(Ordering::SeqCst) {
+            Err(BackendError::HardwareRecoveryRequired(
+                "mixer loopback rollback failed".into(),
+            ))
         } else if backend.fail_capture {
             Err(BackendError::CommandFailed("capture failed".into()))
+        } else if let Some(reply) = backend.capture_started_reply.lock().unwrap().clone() {
+            Ok(reply)
         } else {
-            Ok(())
+            let effective_duplex = duplex.unwrap_or(backend.audio_session_caps.duplex);
+            Ok(AudioCaptureStarted {
+                session_id: session_id.to_string(),
+                stream_id: 42,
+                effective_duplex,
+                echo_reference: effective_duplex == AudioDuplex::Full
+                    && backend.audio_session_caps.echo_reference,
+            })
         }
     }
 
@@ -1366,10 +1646,7 @@ mod tests {
             "dev"
         }
         fn capabilities(&self) -> AudioSessionCapability {
-            AudioSessionCapability {
-                duplex: AudioDuplex::Half,
-                echo_reference: false,
-            }
+            self.audio_session_caps.clone()
         }
         fn is_connected(&self) -> bool {
             !*self.closed_rx.borrow()
@@ -1381,7 +1658,7 @@ mod tests {
             &self,
             session_id: &str,
             duplex: Option<AudioDuplex>,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<AudioCaptureStarted> {
             handle_fake_capture_start(self, session_id, duplex).await
         }
         async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
@@ -1775,15 +2052,19 @@ mod tests {
     #[tokio::test]
     async fn route_rejects_stream_from_another_connection() {
         let (uplink_tx, mut uplink_rx) = mpsc::channel(4);
+        let (duplex_tx, _) = watch::channel(AudioDuplex::Half);
         let route = Arc::new(UplinkRoute {
             session_id: "s1".into(),
             skill_id: "skill".into(),
             connection: ConnectionId(1),
-            duplex: RwLock::new(AudioDuplex::Half),
+            duplex_tx,
             uplink_tx,
             gate_half_duplex: Arc::new(AtomicBool::new(false)),
             subscription: RwLock::new(UplinkSubscription {
                 stream: None,
+                expected_stream_id: None,
+                require_echo_ref: false,
+                last_stream_generation: 0,
                 min_sequence: 0,
                 enabled: true,
             }),
@@ -1892,15 +2173,19 @@ mod tests {
             stream_generation: 1,
             stream_id: 42,
         };
+        let (duplex_tx, _) = watch::channel(AudioDuplex::Half);
         let route = Arc::new(UplinkRoute {
             session_id: "s1".into(),
             skill_id: "skill".into(),
             connection: ConnectionId(1),
-            duplex: RwLock::new(AudioDuplex::Half),
+            duplex_tx,
             uplink_tx,
             gate_half_duplex: Arc::new(AtomicBool::new(false)),
             subscription: RwLock::new(UplinkSubscription {
                 stream: Some(old),
+                expected_stream_id: None,
+                require_echo_ref: false,
+                last_stream_generation: 1,
                 min_sequence: 500,
                 enabled: true,
             }),
@@ -1917,6 +2202,62 @@ mod tests {
         router.handle_uplink_frame("dev", new, 0, b"new");
         assert_eq!(uplink_rx.recv().await.unwrap(), b"new");
         assert!(uplink_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn degraded_aec_uplink_downgrades_full_duplex_route_to_half_duplex_gating() {
+        let (uplink_tx, mut uplink_rx) = mpsc::channel(4);
+        let stream = AudioStreamKey {
+            connection_generation: ConnectionId(1),
+            stream_generation: 1,
+            stream_id: 77,
+        };
+        let gate = Arc::new(AtomicBool::new(true));
+        let (duplex_tx, _) = watch::channel(AudioDuplex::Full);
+        let route = Arc::new(UplinkRoute {
+            session_id: "s-degrade".into(),
+            skill_id: "skill".into(),
+            connection: ConnectionId(1),
+            duplex_tx,
+            uplink_tx,
+            gate_half_duplex: gate.clone(),
+            subscription: RwLock::new(UplinkSubscription {
+                stream: Some(stream),
+                expected_stream_id: None,
+                require_echo_ref: true,
+                last_stream_generation: 1,
+                min_sequence: 0,
+                enabled: true,
+            }),
+        });
+        let router = AudioSessionRouter::new();
+        router.register("dev".into(), route);
+
+        // In Full duplex, frames flow even while output gate is active.
+        router.handle_uplink_frame("dev", stream, 0, b"full");
+        assert_eq!(uplink_rx.recv().await.unwrap(), b"full");
+
+        // Stale connection degradation must be ignored.
+        router.on_uplink_aec_degraded(
+            "dev",
+            AudioStreamKey {
+                connection_generation: ConnectionId(99),
+                stream_generation: 1,
+                stream_id: 77,
+            },
+        );
+        router.handle_uplink_frame("dev", stream, 1, b"still-full");
+        assert_eq!(uplink_rx.recv().await.unwrap(), b"still-full");
+
+        // Active stream AEC degradation immediately engages half-duplex gating.
+        router.on_uplink_aec_degraded("dev", stream);
+        router.handle_uplink_frame("dev", stream, 2, b"gated-out");
+        assert!(uplink_rx.try_recv().is_err());
+
+        // Once speaker output finishes, uplink resumes in half-duplex.
+        gate.store(false, Ordering::Relaxed);
+        router.handle_uplink_frame("dev", stream, 3, b"after-output");
+        assert_eq!(uplink_rx.recv().await.unwrap(), b"after-output");
     }
 
     #[tokio::test]
@@ -2049,6 +2390,274 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_aec_init_failure_announces_half_duplex_in_session_start() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (start_tx, start_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let parsed: AudioSessionServerMessage = serde_json::from_str(&first).unwrap();
+            let _ = start_tx.send(parsed);
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        let stream = AudioStreamKey {
+            connection_generation: ConnectionId(1),
+            stream_generation: 1,
+            stream_id: 90,
+        };
+        bus.install_echo_cancel_worker_for_test(
+            "dev",
+            stream,
+            xa_agent_protocol::EchoReferenceSpec::default(),
+            crate::audio_aec::Aec3Worker::spawn_delayed_init_failure_for_test(
+                Duration::from_millis(30),
+                "simulated async aec init failure".into(),
+            ),
+            1,
+        );
+
+        let playback = PlaybackCoordinator::new(Arc::new(NoopSink));
+        let router = Arc::new(AudioSessionRouter::new());
+        bus.register_consumer(router.clone());
+        let handle = SpeakerHandle::start(
+            "dev".into(),
+            Some(playback),
+            Some(bus),
+            Some(router),
+        );
+        handle.connection_established(ConnectionId(1)).await;
+        let backend = FakeBackend::with_caps_and_connection(
+            ConnectionId(1),
+            AudioSessionCapability {
+                duplex: AudioDuplex::Full,
+                echo_reference: true,
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        handle
+            .realtime_start(request(addr, "s-async-aec-fail", backend))
+            .await
+            .unwrap();
+
+        match start_rx.await.unwrap() {
+            AudioSessionServerMessage::SessionStart { duplex, .. } => {
+                assert_eq!(
+                    duplex,
+                    AudioDuplex::Half,
+                    "session.start must wait for AEC readiness and report Half on init failure"
+                );
+            }
+            other => panic!("expected SessionStart, got {other:?}"),
+        }
+        handle.realtime_stop_and_wait().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_session_aec_degradation_pushes_duplex_changed_to_skill() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (start_tx, start_rx) = oneshot::channel();
+        let (changed_tx, changed_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let _ = start_tx.send(serde_json::from_str::<AudioSessionServerMessage>(&first).unwrap());
+            while let Some(Ok(msg)) = ws.next().await {
+                if let TungMsg::Text(text) = msg {
+                    if let Ok(parsed) = serde_json::from_str::<AudioSessionServerMessage>(&text) {
+                        let _ = changed_tx.send(parsed);
+                        break;
+                    }
+                }
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        let stream = AudioStreamKey {
+            connection_generation: ConnectionId(1),
+            stream_generation: 1,
+            stream_id: 91,
+        };
+        bus.install_echo_cancel_worker_for_test(
+            "dev",
+            stream,
+            xa_agent_protocol::EchoReferenceSpec::default(),
+            crate::audio_aec::Aec3Worker::spawn_failing_for_test(
+                crate::audio_aec::AecWorkerError::ProcessFailed("runtime dsp failure".into()),
+            ),
+            0,
+        );
+
+        let playback = PlaybackCoordinator::new(Arc::new(NoopSink));
+        let router = Arc::new(AudioSessionRouter::new());
+        bus.register_consumer(router.clone());
+        let handle = SpeakerHandle::start(
+            "dev".into(),
+            Some(playback),
+            Some(bus.clone()),
+            Some(router),
+        );
+        handle.connection_established(ConnectionId(1)).await;
+        let backend = FakeBackend::with_caps_and_connection(
+            ConnectionId(1),
+            AudioSessionCapability {
+                duplex: AudioDuplex::Full,
+                echo_reference: true,
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        *backend.capture_started_reply.lock().unwrap() = Some(AudioCaptureStarted {
+            session_id: "s-mid-degrade".into(),
+            stream_id: 91,
+            effective_duplex: AudioDuplex::Full,
+            echo_reference: true,
+        });
+        handle
+            .realtime_start(request(addr, "s-mid-degrade", backend))
+            .await
+            .unwrap();
+
+        match start_rx.await.unwrap() {
+            AudioSessionServerMessage::SessionStart { duplex, .. } => {
+                assert_eq!(duplex, AudioDuplex::Full);
+            }
+            other => panic!("expected SessionStart, got {other:?}"),
+        }
+
+        // Feed one frame to trigger the runtime ProcessFailed with 0 restarts left.
+        let payload = vec![0u8; 160 * 4];
+        bus.submit_uplink_frame("dev", ConnectionId(1), 1, 91, payload);
+
+        let changed = timeout(Duration::from_secs(2), changed_rx)
+            .await
+            .expect("timed out waiting for session.duplex_changed")
+            .unwrap();
+        assert_eq!(
+            changed,
+            AudioSessionServerMessage::SessionDuplexChanged {
+                session_id: "s-mid-degrade".into(),
+                duplex: AudioDuplex::Half,
+                reason: Some("server_aec_unavailable".into()),
+            }
+        );
+
+        handle.realtime_stop_and_wait().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn capture_ack_before_echo_ref_start_waits_for_target_stream_and_ignores_old_plain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (start_tx, start_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let _ = start_tx.send(serde_json::from_str::<AudioSessionServerMessage>(&first).unwrap());
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            1,
+            100,
+            16_000,
+            1,
+            "S16_LE".into(),
+            0,
+            None,
+        );
+
+        let playback = PlaybackCoordinator::new(Arc::new(NoopSink));
+        let router = Arc::new(AudioSessionRouter::new());
+        bus.register_consumer(router.clone());
+        let handle = SpeakerHandle::start(
+            "dev".into(),
+            Some(playback),
+            Some(bus.clone()),
+            Some(router),
+        );
+        handle.connection_established(ConnectionId(1)).await;
+
+        let backend = FakeBackend::with_caps_and_connection(
+            ConnectionId(1),
+            AudioSessionCapability {
+                duplex: AudioDuplex::Full,
+                echo_reference: true,
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        *backend.capture_started_reply.lock().unwrap() = Some(AudioCaptureStarted {
+            session_id: "s-target-stream".into(),
+            stream_id: 202,
+            effective_duplex: AudioDuplex::Full,
+            echo_reference: true,
+        });
+
+        let bus_bg = bus.clone();
+        let stream_arrived = Arc::new(AtomicBool::new(false));
+        let arrived_flag = stream_arrived.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            arrived_flag.store(true, Ordering::Release);
+            bus_bg.on_uplink_start_with_generation(
+                "dev",
+                ConnectionId(1),
+                2,
+                202,
+                16_000,
+                2,
+                "S16_LE".into(),
+                0,
+                Some(xa_agent_protocol::EchoReferenceSpec::default()),
+            );
+        });
+
+        handle
+            .realtime_start(request(addr, "s-target-stream", backend))
+            .await
+            .unwrap();
+        assert!(
+            stream_arrived.load(Ordering::Acquire),
+            "session must not announce Full before target echo-ref stream 202 arrives"
+        );
+        match start_rx.await.unwrap() {
+            AudioSessionServerMessage::SessionStart { duplex, .. } => {
+                assert_eq!(duplex, AudioDuplex::Full);
+            }
+            other => panic!("expected SessionStart, got {other:?}"),
+        }
+
+        handle.realtime_stop_and_wait().await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn mid_session_output_release_failure_marks_cleanup_failed() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2097,6 +2706,114 @@ mod tests {
             .await;
         assert!(retry.is_err(), "recovery must block a new session");
         handle.connection_lost(ConnectionId::NONE).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hardware_recovery_error_blocks_half_duplex_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        let playback = PlaybackCoordinator::new(Arc::new(NoopSink));
+        let router = Arc::new(AudioSessionRouter::new());
+        let handle = SpeakerHandle::start(
+            "dev".into(),
+            Some(playback),
+            Some(bus),
+            Some(router),
+        );
+        handle.connection_established(ConnectionId(1)).await;
+        let backend = FakeBackend::with_caps_and_connection(
+            ConnectionId(1),
+            AudioSessionCapability {
+                duplex: AudioDuplex::Full,
+                echo_reference: true,
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        backend.fail_capture_recovery.store(true, Ordering::SeqCst);
+
+        let err = handle
+            .realtime_start(request(addr, "session-recovery-block", backend.clone()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("硬件资源需要恢复"), "{err}");
+        // Must NOT attempt half-duplex fallback after HardwareRecoveryRequired.
+        assert_eq!(backend.capture_starts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn capture_started_without_echo_ref_degrades_full_duplex_to_half() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (duplex_tx, duplex_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(TungMsg::Text(text))) = ws.next().await {
+                let parsed: AudioSessionServerMessage = serde_json::from_str(&text).unwrap();
+                if let AudioSessionServerMessage::SessionStart { duplex, .. } = parsed {
+                    let _ = duplex_tx.send(duplex);
+                }
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        bus.on_uplink_start("dev", ConnectionId(1), 55, 16_000, 1, "S16_LE".into(), 0);
+        let playback = PlaybackCoordinator::new(Arc::new(NoopSink));
+        let router = Arc::new(AudioSessionRouter::new());
+        let handle = SpeakerHandle::start(
+            "dev".into(),
+            Some(playback),
+            Some(bus),
+            Some(router),
+        );
+        handle.connection_established(ConnectionId(1)).await;
+        let backend = FakeBackend::with_caps_and_connection(
+            ConnectionId(1),
+            AudioSessionCapability {
+                duplex: AudioDuplex::Full,
+                echo_reference: true,
+            },
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        // Agent claims Full duplex but echo_reference=false even though speaker
+        // capability requires server-side AEC on an echo-reference stream.
+        *backend.capture_started_reply.lock().unwrap() = Some(AudioCaptureStarted {
+            session_id: "session-no-echoref".into(),
+            stream_id: 55,
+            effective_duplex: AudioDuplex::Full,
+            echo_reference: false,
+        });
+
+        handle
+            .realtime_start(request(addr, "session-no-echoref", backend.clone()))
+            .await
+            .unwrap();
+        let announced = tokio::time::timeout(Duration::from_secs(1), duplex_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(announced, AudioDuplex::Half);
+        handle.realtime_stop_and_wait().await;
         server.abort();
     }
 

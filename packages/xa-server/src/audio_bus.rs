@@ -1,26 +1,40 @@
 //! Shared PCM audio processing bus.
 //!
-//! Raw speaker uplink chunks are normalized once to canonical 16 kHz mono S16_LE
-//! and run through an ordered chain of pluggable [`AudioProcessor`] stages in a
-//! per-device worker before being fanned out to registered [`AudioConsumer`]s
-//! (skill audio sessions and the optional `xa-voice` engine). Downlink PCM from
-//! skills traverses the same processors with its actual format metadata before
-//! reaching the speaker. This keeps optional extensions such as `xa-voice`
-//! AEC/noise suppression reusable across channels without making `xa-voice` a
-//! required dependency.
+//! Uplink processing is explicitly split into two stages inside a per-device worker:
+//! 1. **Stage 1 (Format normalization & hardware-reference AEC3)**: raw speaker
+//!    uplink chunks are normalized to canonical 16 kHz mono `S16_LE`. Streams
+//!    carrying a hardware-synchronized playback reference (`echo_reference`)
+//!    run through a per-stream server-side WebRTC AEC3 worker before dropping
+//!    the reference channel; if AEC3 is unavailable or fails, the stream
+//!    strictly degrades to mic-only extraction (never mixing the reference
+//!    channel) and notifies consumers so sessions can switch to half-duplex.
+//! 2. **Stage 2 (Post-processing & fan-out)**: canonical mono [`AudioFrame`]s
+//!    traverse the pluggable [`AudioProcessor`] chain and are fanned out to
+//!    registered [`AudioConsumer`]s (skill audio sessions and optional `xa-voice`).
+//!
+//! Downlink PCM from skills traverses the same [`AudioProcessor`] chain with its
+//! actual format metadata before reaching the speaker.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
-use tracing::debug;
+use tokio::sync::{mpsc, Notify};
+use tracing::{debug, error, warn};
 
+use xa_agent_protocol::{
+    is_canonical_echo_reference_format, EchoReferenceSpec, ECHO_REF_MIC_CHANNEL,
+};
 use xa_backend::ConnectionId;
 
-use crate::audio_pcm::normalize_to_s16_mono_16k;
+use crate::audio_aec::{Aec3Worker, AecWorkerError};
+use crate::audio_pcm::{
+    decode_canonical_echo_ref_pair, extract_single_channel_s16_16k, normalize_to_s16_mono_16k,
+};
 
 const UPLINK_QUEUE_CAP: usize = 32;
+const MAX_AEC_RESTARTS: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormat {
@@ -108,6 +122,16 @@ pub trait AudioConsumer: Send + Sync {
 
     fn on_uplink_stop(&self, device_id: &str, stream: AudioStreamKey);
 
+    /// Called when an uplink stream starts without server-side AEC (plain PCM).
+    /// Sessions requiring echo-referenced AEC use this to degrade if a stream
+    /// replacement silently drops echo cancellation.
+    fn on_uplink_started_plain(&self, _device_id: &str, _stream: AudioStreamKey) {}
+
+    /// Called when an uplink stream that declared a hardware playback reference
+    /// could not initialize or sustain server-side AEC3 and degraded to
+    /// mic-only delivery.
+    fn on_uplink_aec_degraded(&self, _device_id: &str, _stream: AudioStreamKey) {}
+
     fn on_device_disconnected(&self, _device_id: &str, _connection: ConnectionId) {}
 }
 
@@ -121,16 +145,54 @@ pub enum CurrentUplink {
     Active {
         stream: AudioStreamKey,
         next_sequence: u64,
+        aec_degraded: bool,
     },
 }
 
-#[derive(Debug, Clone)]
+/// Outcome of waiting for an uplink stream's server-side AEC3 worker to become
+/// ready before announcing a full-duplex session to a skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AecReadiness {
+    Ready,
+    Degraded,
+    StaleConnection,
+}
+
+enum UplinkProcessingMode {
+    /// Standard raw microphone stream without a hardware echo reference channel.
+    Plain,
+    /// Stream carries a hardware-synchronized `(mic, reference)` channel pair
+    /// processed by a dedicated server-side WebRTC AEC3 worker.
+    EchoCancel {
+        spec: EchoReferenceSpec,
+        worker: Aec3Worker,
+        restarts_remaining: u8,
+    },
+    /// Stream declared an echo reference channel, but server-side AEC3 is
+    /// unavailable/failed. Extract only `mic_channel` so the playback reference
+    /// is strictly excluded and active sessions degrade to half-duplex gating.
+    MicOnlyFallback {
+        mic_channel: u8,
+        mic_gain_db: i8,
+    },
+    /// Stream declared an unusable echo reference layout where even the
+    /// microphone channel cannot be safely identified; drop all frames.
+    Disabled,
+}
+
+impl UplinkProcessingMode {
+    fn is_aec_degraded(&self) -> bool {
+        matches!(self, Self::MicOnlyFallback { .. } | Self::Disabled)
+    }
+}
+
 struct UplinkFormat {
     stream: AudioStreamKey,
     sample_rate: u32,
     channels: u8,
     format: String,
     s32_shift: u8,
+    mode: UplinkProcessingMode,
     next_sequence: u64,
 }
 
@@ -147,9 +209,18 @@ static NEXT_UPLINK_STREAM_GENERATION: std::sync::atomic::AtomicU64 =
 pub struct AudioBus {
     connections: RwLock<HashMap<String, ConnectionId>>,
     formats: RwLock<HashMap<String, UplinkFormat>>,
+    /// Highest applied uplink lifecycle revision per device/connection.
+    /// Both `AudioUplinkStart` and `AudioUplinkStop` advance this revision so a
+    /// stale `UplinkSnapshot { active: None }` can never erase a newer stream.
+    uplink_revisions: RwLock<HashMap<String, (ConnectionId, u64)>>,
+    /// High-water `stream_generation` per device/connection, retained across
+    /// stream stops so a late/reordered older `AudioUplinkStart` cannot
+    /// resurrect a stopped stream.
+    max_stream_generations: RwLock<HashMap<String, (ConnectionId, u64)>>,
     processors: RwLock<Vec<Arc<dyn AudioProcessor>>>,
     consumers: RwLock<Vec<Arc<dyn AudioConsumer>>>,
     uplink_jobs: RwLock<HashMap<String, mpsc::Sender<UplinkJob>>>,
+    uplink_notify: Arc<Notify>,
 }
 
 impl Default for AudioBus {
@@ -163,9 +234,12 @@ impl AudioBus {
         Self {
             connections: RwLock::new(HashMap::new()),
             formats: RwLock::new(HashMap::new()),
+            uplink_revisions: RwLock::new(HashMap::new()),
+            max_stream_generations: RwLock::new(HashMap::new()),
             processors: RwLock::new(Vec::new()),
             consumers: RwLock::new(Vec::new()),
             uplink_jobs: RwLock::new(HashMap::new()),
+            uplink_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -227,6 +301,14 @@ impl AudioBus {
         }
         let removed_format = {
             let mut formats = self.formats.write().unwrap_or_else(|e| e.into_inner());
+            self.uplink_revisions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(device_id);
+            self.max_stream_generations
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(device_id);
             match formats.get(device_id) {
                 Some(format) if format.stream.connection_generation != connection => {
                     formats.remove(device_id)
@@ -239,6 +321,7 @@ impl AudioBus {
             .unwrap_or_else(|e| e.into_inner())
             .remove(device_id);
         drop(connections);
+        self.uplink_notify.notify_waiters();
         if let Some(format) = removed_format {
             for consumer in self.consumers() {
                 consumer.on_uplink_stop(device_id, format.stream);
@@ -267,9 +350,11 @@ impl AudioBus {
             channels,
             format,
             s32_shift,
+            None,
         );
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn on_uplink_start_with_generation(
         &self,
@@ -281,13 +366,44 @@ impl AudioBus {
         channels: u8,
         format: String,
         s32_shift: u8,
+        echo_reference: Option<EchoReferenceSpec>,
+    ) {
+        self.on_uplink_start_with_revision(
+            device_id,
+            connection_generation,
+            0,
+            stream_generation,
+            stream_id,
+            sample_rate,
+            channels,
+            format,
+            s32_shift,
+            echo_reference,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_uplink_start_with_revision(
+        &self,
+        device_id: &str,
+        connection_generation: ConnectionId,
+        uplink_revision: u64,
+        stream_generation: u64,
+        stream_id: u32,
+        sample_rate: u32,
+        channels: u8,
+        format: String,
+        s32_shift: u8,
+        echo_reference: Option<EchoReferenceSpec>,
     ) {
         let stream = AudioStreamKey {
             connection_generation,
             stream_generation,
             stream_id,
         };
-        let previous = {
+        // Fast read-only pre-check so stale/duplicate starts do not spawn an
+        // OS thread unnecessarily. Revalidated atomically under write lock below.
+        {
             let connections = self
                 .connections
                 .read()
@@ -301,21 +417,156 @@ impl AudioBus {
                 );
                 return;
             }
-            let mut guard = self.formats.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(device_id) {
-                if existing.stream.connection_generation == connection_generation
-                    && stream_generation <= existing.stream.stream_generation
-                {
+            if uplink_revision > 0 {
+                let revisions = self
+                    .uplink_revisions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(&(conn, rev)) = revisions.get(device_id) {
+                    if conn == connection_generation && uplink_revision <= rev {
+                        debug!(
+                            device_id,
+                            connection = %connection_generation,
+                            stream_id,
+                            uplink_revision,
+                            current_revision = rev,
+                            "ignoring stale or duplicate uplink start revision"
+                        );
+                        return;
+                    }
+                }
+            }
+            let max_gens = self
+                .max_stream_generations
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(conn, max_gen)) = max_gens.get(device_id) {
+                if conn == connection_generation && stream_generation <= max_gen {
                     debug!(
                         device_id,
                         connection = %connection_generation,
                         stream_id,
                         stream_generation,
+                        max_gen,
                         "ignoring duplicate or stale uplink start"
                     );
                     return;
                 }
             }
+        }
+
+        // Spawn the AEC3 worker OUTSIDE all AudioBus locks so OS thread
+        // creation never blocks other devices' uplink submissions or reads.
+        let mode = match echo_reference {
+            None => UplinkProcessingMode::Plain,
+            Some(spec)
+                if is_canonical_echo_reference_format(sample_rate, channels, &format, s32_shift) =>
+            {
+                match Aec3Worker::spawn(spec) {
+                    Ok(worker) => UplinkProcessingMode::EchoCancel {
+                        spec,
+                        worker,
+                        restarts_remaining: MAX_AEC_RESTARTS,
+                    },
+                    Err(err) => {
+                        error!(
+                            device_id,
+                            stream_id,
+                            error = %err,
+                            "failed to spawn server AEC3 worker; degrading to mic-only half-duplex"
+                        );
+                        UplinkProcessingMode::MicOnlyFallback {
+                            mic_channel: ECHO_REF_MIC_CHANNEL,
+                            mic_gain_db: spec.mic_gain_db,
+                        }
+                    }
+                }
+            }
+            Some(spec) => {
+                error!(
+                    device_id,
+                    stream_id,
+                    sample_rate,
+                    channels,
+                    format = %format,
+                    s32_shift,
+                    ?spec,
+                    "non-canonical echo_reference uplink format (expected 16000Hz 2ch S16_LE); refusing to mix reference channel"
+                );
+                if sample_rate > 0
+                    && channels >= 1
+                    && matches!(
+                        format.to_ascii_uppercase().as_str(),
+                        "U8" | "S16_LE" | "S16_BE" | "S32_LE" | "FLOAT_LE"
+                    )
+                {
+                    UplinkProcessingMode::MicOnlyFallback {
+                        mic_channel: ECHO_REF_MIC_CHANNEL,
+                        mic_gain_db: spec.mic_gain_db,
+                    }
+                } else {
+                    UplinkProcessingMode::Disabled
+                }
+            }
+        };
+        let aec_degraded = mode.is_aec_degraded();
+        let is_plain = matches!(mode, UplinkProcessingMode::Plain);
+
+        let previous = {
+            let connections = self
+                .connections
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if connections.get(device_id) != Some(&connection_generation) {
+                debug!(
+                    device_id,
+                    connection = %connection_generation,
+                    stream_id,
+                    "ignoring uplink start from stale connection after worker spawn"
+                );
+                return;
+            }
+            let mut guard = self.formats.write().unwrap_or_else(|e| e.into_inner());
+            let mut revisions = self
+                .uplink_revisions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if uplink_revision > 0 {
+                if let Some(&(conn, rev)) = revisions.get(device_id) {
+                    if conn == connection_generation && uplink_revision <= rev {
+                        debug!(
+                            device_id,
+                            connection = %connection_generation,
+                            stream_id,
+                            uplink_revision,
+                            current_revision = rev,
+                            "ignoring stale or duplicate uplink start revision after worker spawn"
+                        );
+                        return;
+                    }
+                }
+            }
+            let mut max_gens = self
+                .max_stream_generations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(conn, max_gen)) = max_gens.get(device_id) {
+                if conn == connection_generation && stream_generation <= max_gen {
+                    debug!(
+                        device_id,
+                        connection = %connection_generation,
+                        stream_id,
+                        stream_generation,
+                        max_gen,
+                        "ignoring duplicate or stale uplink start after worker spawn"
+                    );
+                    return;
+                }
+            }
+            if uplink_revision > 0 {
+                revisions.insert(device_id.to_string(), (connection_generation, uplink_revision));
+            }
+            max_gens.insert(device_id.to_string(), (connection_generation, stream_generation));
             let previous = guard.insert(
                 device_id.to_string(),
                 UplinkFormat {
@@ -324,13 +575,15 @@ impl AudioBus {
                     channels,
                     format,
                     s32_shift,
+                    mode,
                     next_sequence: 0,
                 },
             );
-            // Keep lock order connections -> formats, and release before
-            // notifying consumers.
+            // Keep lock order connections -> formats -> max_stream_generations,
+            // and release before notifying consumers.
             previous.map(|format| format.stream)
         };
+        self.uplink_notify.notify_waiters();
         if let Some(previous) = previous {
             if previous != stream {
                 for consumer in self.consumers() {
@@ -340,9 +593,16 @@ impl AudioBus {
         }
         for consumer in self.consumers() {
             consumer.on_uplink_start(device_id, stream);
+            if is_plain {
+                consumer.on_uplink_started_plain(device_id, stream);
+            }
+            if aec_degraded {
+                consumer.on_uplink_aec_degraded(device_id, stream);
+            }
         }
     }
 
+    #[cfg(test)]
     pub fn on_uplink_stop(
         &self,
         device_id: &str,
@@ -352,6 +612,7 @@ impl AudioBus {
         self.on_uplink_stop_with_generation(device_id, connection_generation, stream_id, 0);
     }
 
+    #[cfg(test)]
     pub fn on_uplink_stop_with_generation(
         &self,
         device_id: &str,
@@ -359,14 +620,56 @@ impl AudioBus {
         stream_id: u32,
         stream_generation: u64,
     ) {
+        self.on_uplink_stop_with_revision(
+            device_id,
+            connection_generation,
+            0,
+            stream_id,
+            stream_generation,
+        );
+    }
+
+    pub fn on_uplink_stop_with_revision(
+        &self,
+        device_id: &str,
+        connection_generation: ConnectionId,
+        uplink_revision: u64,
+        stream_id: u32,
+        stream_generation: u64,
+    ) {
         let removed = {
+            let connections = self
+                .connections
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if connections.get(device_id) != Some(&connection_generation) {
+                return;
+            }
             let mut guard = self.formats.write().unwrap_or_else(|e| e.into_inner());
+            let mut revisions = self
+                .uplink_revisions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if uplink_revision > 0 {
+                if let Some(&(conn, rev)) = revisions.get(device_id) {
+                    if conn == connection_generation && uplink_revision <= rev {
+                        return;
+                    }
+                }
+                revisions.insert(
+                    device_id.to_string(),
+                    (connection_generation, uplink_revision),
+                );
+            }
             match guard.get(device_id) {
                 Some(format)
                     if format.stream.connection_generation == connection_generation
-                        && format.stream.stream_id == stream_id
-                        && (stream_generation == 0
-                            || format.stream.stream_generation == stream_generation) =>
+                        && ((format.stream.stream_id == stream_id
+                            && (stream_generation == 0
+                                || format.stream.stream_generation == stream_generation))
+                            || (uplink_revision > 0
+                                && (stream_generation == 0
+                                    || format.stream.stream_generation <= stream_generation))) =>
                 {
                     guard.remove(device_id)
                 }
@@ -374,6 +677,7 @@ impl AudioBus {
             }
         };
         if let Some(format) = removed {
+            self.uplink_notify.notify_waiters();
             for consumer in self.consumers() {
                 consumer.on_uplink_stop(device_id, format.stream);
             }
@@ -383,7 +687,8 @@ impl AudioBus {
     pub fn on_device_disconnected(&self, device_id: &str, connection: Option<ConnectionId>) {
         // Keep the connections lock across format/job removal so a concurrent
         // reconnect cannot install a new stream that this stale disconnect then
-        // removes. Lock order matches on_uplink_start: connections -> formats.
+        // removes. Lock order matches on_uplink_start:
+        // connections -> formats -> uplink_revisions -> max_stream_generations.
         let mut connections = self
             .connections
             .write()
@@ -399,6 +704,14 @@ impl AudioBus {
         let removed_connection = connections.remove(device_id);
         let removed = {
             let mut formats = self.formats.write().unwrap_or_else(|e| e.into_inner());
+            self.uplink_revisions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(device_id);
+            self.max_stream_generations
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(device_id);
             let removed = formats.remove(device_id);
             self.uplink_jobs
                 .write()
@@ -407,6 +720,7 @@ impl AudioBus {
             removed
         };
         drop(connections);
+        self.uplink_notify.notify_waiters();
         if let Some(format) = removed {
             for consumer in self.consumers() {
                 consumer.on_uplink_stop(device_id, format.stream);
@@ -419,51 +733,106 @@ impl AudioBus {
         }
     }
 
-    /// Rebuilds the uplink stream for `connection` from an authoritative backend
-    /// snapshot, for example after the global event broadcast reported `Lagged`.
+    /// Rebuilds the uplink stream for `connection` from an authoritative,
+    /// versioned backend snapshot, for example after the global event broadcast
+    /// reported `Lagged`. Snapshots whose `revision` is older than or equal to
+    /// the last applied lifecycle event are ignored so a stale `active: None`
+    /// snapshot can never delete a newly started stream.
     pub fn reconcile_uplink(
         &self,
         device_id: &str,
         connection: ConnectionId,
-        desired: Option<&xa_backend::UplinkStreamState>,
+        snapshot: &xa_backend::UplinkSnapshot,
     ) {
-        let existing = {
-            let connections = self
-                .connections
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if connections.get(device_id) != Some(&connection) {
-                return;
-            }
-            self.formats
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(device_id)
-                .map(|format| format.stream)
-                .filter(|stream| stream.connection_generation == connection)
-        };
-        match desired.filter(|state| state.connection_generation == connection) {
+        if snapshot.connection_generation != connection {
+            return;
+        }
+        match snapshot
+            .active
+            .as_ref()
+            .filter(|state| state.connection_generation == connection)
+        {
             Some(state) => {
-                if existing.is_some_and(|stream| {
-                    stream.stream_generation == state.stream_generation
-                        && stream.stream_id == state.stream_id
-                }) {
+                let already_current = {
+                    let connections = self
+                        .connections
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if connections.get(device_id) != Some(&connection) {
+                        return;
+                    }
+                    let formats = self.formats.read().unwrap_or_else(|e| e.into_inner());
+                    let revisions = self
+                        .uplink_revisions
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let current_rev = revisions
+                        .get(device_id)
+                        .filter(|(conn, _)| *conn == connection)
+                        .map(|(_, rev)| *rev)
+                        .unwrap_or(0);
+                    let rev_stale = snapshot.revision > 0 && snapshot.revision <= current_rev;
+                    let same_stream = formats
+                        .get(device_id)
+                        .map(|format| format.stream)
+                        .is_some_and(|stream| {
+                            stream.connection_generation == connection
+                                && stream.stream_generation == state.stream_generation
+                                && stream.stream_id == state.stream_id
+                        });
+                    rev_stale || same_stream
+                };
+                if already_current {
                     return;
                 }
-                self.on_uplink_start_with_generation(
+                self.on_uplink_start_with_revision(
                     device_id,
                     connection,
+                    snapshot.revision,
                     state.stream_generation,
                     state.stream_id,
                     state.sample_rate,
                     state.channels,
                     state.format.clone(),
                     state.s32_shift,
+                    state.echo_reference,
                 );
             }
             None => {
-                if let Some(stream) = existing {
-                    self.on_uplink_stop(device_id, connection, stream.stream_id);
+                let removed = {
+                    let connections = self
+                        .connections
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if connections.get(device_id) != Some(&connection) {
+                        return;
+                    }
+                    let mut formats = self.formats.write().unwrap_or_else(|e| e.into_inner());
+                    let mut revisions = self
+                        .uplink_revisions
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let current_rev = revisions
+                        .get(device_id)
+                        .filter(|(conn, _)| *conn == connection)
+                        .map(|(_, rev)| *rev)
+                        .unwrap_or(0);
+                    if snapshot.revision <= current_rev {
+                        return;
+                    }
+                    revisions.insert(device_id.to_string(), (connection, snapshot.revision));
+                    match formats.get(device_id) {
+                        Some(format) if format.stream.connection_generation == connection => {
+                            formats.remove(device_id)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(format) = removed {
+                    self.uplink_notify.notify_waiters();
+                    for consumer in self.consumers() {
+                        consumer.on_uplink_stop(device_id, format.stream);
+                    }
                 }
             }
         }
@@ -590,6 +959,7 @@ impl AudioBus {
                 Some(format) => CurrentUplink::Active {
                     stream: format.stream,
                     next_sequence: format.next_sequence,
+                    aec_degraded: format.mode.is_aec_degraded(),
                 },
                 None => CurrentUplink::WaitingForStream,
             }
@@ -597,6 +967,234 @@ impl AudioBus {
             CurrentUplink::StaleConnection
         };
         activate(current)
+    }
+
+    /// Waits until the target uplink stream for `connection` has confirmed
+    /// server-side AEC3 readiness (or degraded to half-duplex), eliminating the
+    /// startup race where `SessionStart { duplex: Full }` could be sent before
+    /// the AEC3 worker finishes initializing or while an older plain stream is
+    /// still registered.
+    ///
+    /// - When `expected_stream_id` is `Some(id)`, any stream with a different
+    ///   `stream_id` is ignored until the target stream arrives.
+    /// - When `require_echo_reference` is `true`, a `Plain` stream is NEVER
+    ///   treated as `Ready`: if it matches `expected_stream_id` it degrades
+    ///   immediately, otherwise we wait for the echo-referenced stream to arrive
+    ///   (degrading on timeout).
+    pub async fn await_uplink_aec_ready(
+        &self,
+        device_id: &str,
+        connection: ConnectionId,
+        expected_stream_id: Option<u32>,
+        require_echo_reference: bool,
+        timeout: Duration,
+    ) -> AecReadiness {
+        enum Step {
+            Done(AecReadiness),
+            WaitStream,
+            WaitWorker {
+                stream: AudioStreamKey,
+                spec: EchoReferenceSpec,
+                worker: Aec3Worker,
+            },
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.uplink_notify.notified();
+            let step = {
+                let connections = self
+                    .connections
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if connections.get(device_id) != Some(&connection) {
+                    Step::Done(AecReadiness::StaleConnection)
+                } else {
+                    let formats = self.formats.read().unwrap_or_else(|e| e.into_inner());
+                    match formats
+                        .get(device_id)
+                        .filter(|format| format.stream.connection_generation == connection)
+                    {
+                        None => {
+                            if require_echo_reference || expected_stream_id.is_some() {
+                                Step::WaitStream
+                            } else {
+                                Step::Done(AecReadiness::Ready)
+                            }
+                        }
+                        Some(format) => {
+                            if expected_stream_id
+                                .is_some_and(|target| format.stream.stream_id != target)
+                            {
+                                Step::WaitStream
+                            } else {
+                                match &format.mode {
+                                    UplinkProcessingMode::Plain => {
+                                        if require_echo_reference {
+                                            if expected_stream_id.is_some() {
+                                                // The exact stream bound to this capture has no
+                                                // echo reference; degrade immediately.
+                                                Step::Done(AecReadiness::Degraded)
+                                            } else {
+                                                // An older plain stream (e.g. xa-voice) may still
+                                                // be draining before the new echo-ref stream arrives.
+                                                Step::WaitStream
+                                            }
+                                        } else {
+                                            Step::Done(AecReadiness::Ready)
+                                        }
+                                    }
+                                    UplinkProcessingMode::MicOnlyFallback { .. }
+                                    | UplinkProcessingMode::Disabled => {
+                                        Step::Done(AecReadiness::Degraded)
+                                    }
+                                    UplinkProcessingMode::EchoCancel { spec, worker, .. } => {
+                                        Step::WaitWorker {
+                                            stream: format.stream,
+                                            spec: *spec,
+                                            worker: worker.clone(),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            match step {
+                Step::Done(result) => return result,
+                Step::WaitStream => {
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        warn!(
+                            device_id,
+                            connection = %connection,
+                            ?expected_stream_id,
+                            require_echo_reference,
+                            "timed out waiting for target echo-referenced uplink stream; degrading session to half-duplex"
+                        );
+                        return AecReadiness::Degraded;
+                    }
+                }
+                Step::WaitWorker {
+                    stream,
+                    spec,
+                    worker,
+                } => match tokio::time::timeout_at(deadline, worker.wait_ready()).await {
+                    Ok(Ok(())) => {
+                        let current = {
+                            let connections = self
+                                .connections
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if connections.get(device_id) != Some(&connection) {
+                                Some(AecReadiness::StaleConnection)
+                            } else {
+                                let formats =
+                                    self.formats.read().unwrap_or_else(|e| e.into_inner());
+                                match formats.get(device_id) {
+                                    Some(format) if format.stream == stream => {
+                                        if format.mode.is_aec_degraded() {
+                                            Some(AecReadiness::Degraded)
+                                        } else {
+                                            Some(AecReadiness::Ready)
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if let Some(result) = current {
+                            return result;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        self.degrade_stream_to_mic_only(
+                            device_id,
+                            stream,
+                            spec,
+                            &err.to_string(),
+                        );
+                        return AecReadiness::Degraded;
+                    }
+                    Err(_) => {
+                        self.degrade_stream_to_mic_only(
+                            device_id,
+                            stream,
+                            spec,
+                            "timed out waiting for AEC3 worker initialization",
+                        );
+                        return AecReadiness::Degraded;
+                    }
+                },
+            }
+        }
+    }
+
+    fn degrade_stream_to_mic_only(
+        &self,
+        device_id: &str,
+        stream: AudioStreamKey,
+        spec: EchoReferenceSpec,
+        reason: &str,
+    ) {
+        let newly_degraded = {
+            let mut guard = self.formats.write().unwrap_or_else(|e| e.into_inner());
+            let Some(format) = guard.get_mut(device_id) else {
+                return;
+            };
+            if format.stream != stream {
+                return;
+            }
+            let newly = !format.mode.is_aec_degraded();
+            format.mode = UplinkProcessingMode::MicOnlyFallback {
+                mic_channel: ECHO_REF_MIC_CHANNEL,
+                mic_gain_db: spec.mic_gain_db,
+            };
+            newly
+        };
+        if newly_degraded {
+            error!(
+                device_id,
+                stream_id = stream.stream_id,
+                error = %reason,
+                "server AEC3 unavailable; degraded uplink to mic-only half-duplex"
+            );
+            for consumer in self.consumers() {
+                consumer.on_uplink_aec_degraded(device_id, stream);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_echo_cancel_worker_for_test(
+        &self,
+        device_id: &str,
+        stream: AudioStreamKey,
+        spec: EchoReferenceSpec,
+        worker: Aec3Worker,
+        restarts_remaining: u8,
+    ) {
+        self.max_stream_generations
+            .write()
+            .unwrap()
+            .insert(device_id.to_string(), (stream.connection_generation, stream.stream_generation));
+        self.formats.write().unwrap().insert(
+            device_id.to_string(),
+            UplinkFormat {
+                stream,
+                sample_rate: xa_agent_protocol::ECHO_REF_SAMPLE_RATE,
+                channels: xa_agent_protocol::ECHO_REF_CHANNELS,
+                format: xa_agent_protocol::ECHO_REF_FORMAT.to_string(),
+                s32_shift: 0,
+                mode: UplinkProcessingMode::EchoCancel {
+                    spec,
+                    worker,
+                    restarts_remaining,
+                },
+                next_sequence: 0,
+            },
+        );
+        self.uplink_notify.notify_waiters();
     }
 
     #[cfg(test)]
@@ -624,19 +1222,69 @@ impl AudioBus {
         sequence: u64,
         payload: &[u8],
     ) -> Option<AudioFrame> {
-        let normalized = {
+        enum PreparedUplink {
+            Normalized(Vec<u8>),
+            Aec {
+                spec: EchoReferenceSpec,
+                worker: Aec3Worker,
+                mic: Vec<f32>,
+                reference: Vec<f32>,
+            },
+        }
+        let prepared = {
             let guard = self.formats.read().unwrap_or_else(|e| e.into_inner());
             let format = guard.get(device_id)?;
             if format.stream != stream {
                 return None;
             }
-            normalize_to_s16_mono_16k(
-                payload,
-                format.sample_rate,
-                format.channels,
-                &format.format,
-                format.s32_shift,
-            )
+            match &format.mode {
+                UplinkProcessingMode::Plain => PreparedUplink::Normalized(
+                    normalize_to_s16_mono_16k(
+                        payload,
+                        format.sample_rate,
+                        format.channels,
+                        &format.format,
+                        format.s32_shift,
+                    ),
+                ),
+                UplinkProcessingMode::EchoCancel { spec, worker, .. } => {
+                    let (mic, reference) = decode_canonical_echo_ref_pair(payload)?;
+                    PreparedUplink::Aec {
+                        spec: *spec,
+                        worker: worker.clone(),
+                        mic,
+                        reference,
+                    }
+                }
+                UplinkProcessingMode::MicOnlyFallback {
+                    mic_channel,
+                    mic_gain_db,
+                } => PreparedUplink::Normalized(extract_single_channel_s16_16k(
+                    payload,
+                    format.sample_rate,
+                    format.channels,
+                    &format.format,
+                    format.s32_shift,
+                    *mic_channel,
+                    *mic_gain_db,
+                )),
+                UplinkProcessingMode::Disabled => return None,
+            }
+        };
+        let normalized = match prepared {
+            PreparedUplink::Normalized(pcm) => pcm,
+            PreparedUplink::Aec {
+                spec,
+                worker,
+                mic,
+                reference,
+            } => match worker.process(mic, reference).await {
+                Ok(pcm) => pcm,
+                Err(err) => {
+                    self.handle_aec_failure(device_id, stream, spec, err, payload)
+                        .await?
+                }
+            },
         };
         if normalized.is_empty() {
             return None;
@@ -660,6 +1308,118 @@ impl AudioBus {
             consumer.on_uplink_frame(&frame.device_id, stream, sequence, &frame.pcm);
         }
         Some(frame)
+    }
+
+    /// Handles a runtime AEC3 worker failure: attempts one bounded respawn on
+    /// transient processing errors (outside all locks), and otherwise degrades
+    /// the stream to `MicOnlyFallback` (strictly excluding `reference_channel`)
+    /// while notifying consumers to switch active sessions to half-duplex.
+    async fn handle_aec_failure(
+        &self,
+        device_id: &str,
+        stream: AudioStreamKey,
+        spec: EchoReferenceSpec,
+        err: AecWorkerError,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let mut last_err = err;
+        let can_respawn = matches!(last_err, AecWorkerError::ProcessFailed(_)) && {
+            let guard = self.formats.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(device_id).is_some_and(|format| {
+                format.stream == stream
+                    && matches!(
+                        format.mode,
+                        UplinkProcessingMode::EchoCancel {
+                            restarts_remaining,
+                            ..
+                        } if restarts_remaining > 0
+                    )
+            })
+        };
+
+        if can_respawn {
+            match Aec3Worker::spawn(spec) {
+                Ok(new_worker) => {
+                    let retry_inputs = {
+                        let mut guard = self.formats.write().unwrap_or_else(|e| e.into_inner());
+                        match guard.get_mut(device_id) {
+                            Some(format) if format.stream == stream => {
+                                if let UplinkProcessingMode::EchoCancel {
+                                    worker,
+                                    restarts_remaining,
+                                    ..
+                                } = &mut format.mode
+                                {
+                                    if *restarts_remaining > 0 {
+                                        *worker = new_worker.clone();
+                                        *restarts_remaining -= 1;
+                                        decode_canonical_echo_ref_pair(payload)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => return None,
+                        }
+                    };
+                    if let Some((mic, reference)) = retry_inputs {
+                        warn!(
+                            device_id,
+                            stream_id = stream.stream_id,
+                            error = %last_err,
+                            "restarted server AEC3 worker after runtime failure"
+                        );
+                        match new_worker.process(mic, reference).await {
+                            Ok(pcm) => return Some(pcm),
+                            Err(retry_err) => last_err = retry_err,
+                        }
+                    }
+                }
+                Err(spawn_err) => {
+                    last_err = AecWorkerError::ProcessFailed(format!(
+                        "{last_err}; respawn failed: {spawn_err}"
+                    ));
+                }
+            }
+        }
+
+        let (newly_degraded, pcm) = {
+            let mut guard = self.formats.write().unwrap_or_else(|e| e.into_inner());
+            let format = guard.get_mut(device_id)?;
+            if format.stream != stream {
+                return None;
+            }
+            let newly_degraded = !format.mode.is_aec_degraded();
+            format.mode = UplinkProcessingMode::MicOnlyFallback {
+                mic_channel: ECHO_REF_MIC_CHANNEL,
+                mic_gain_db: spec.mic_gain_db,
+            };
+            let pcm = extract_single_channel_s16_16k(
+                payload,
+                format.sample_rate,
+                format.channels,
+                &format.format,
+                format.s32_shift,
+                ECHO_REF_MIC_CHANNEL,
+                spec.mic_gain_db,
+            );
+            (newly_degraded, pcm)
+        };
+
+        if newly_degraded {
+            error!(
+                device_id,
+                stream_id = stream.stream_id,
+                error = %last_err,
+                "server AEC3 unavailable; degraded uplink to mic-only half-duplex"
+            );
+            for consumer in self.consumers() {
+                consumer.on_uplink_aec_degraded(device_id, stream);
+            }
+        }
+        Some(pcm)
     }
 
     pub async fn process_downlink(
@@ -817,6 +1577,7 @@ mod tests {
         frames: std::sync::Mutex<Vec<Vec<u8>>>,
         started: std::sync::atomic::AtomicUsize,
         stopped: std::sync::atomic::AtomicUsize,
+        degraded: std::sync::atomic::AtomicUsize,
     }
 
     impl RecordingConsumer {
@@ -825,6 +1586,7 @@ mod tests {
                 frames: std::sync::Mutex::new(Vec::new()),
                 started: std::sync::atomic::AtomicUsize::new(0),
                 stopped: std::sync::atomic::AtomicUsize::new(0),
+                degraded: std::sync::atomic::AtomicUsize::new(0),
             })
         }
     }
@@ -848,6 +1610,10 @@ mod tests {
         }
         fn on_uplink_stop(&self, _device_id: &str, _stream: AudioStreamKey) {
             self.stopped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn on_uplink_aec_degraded(&self, _device_id: &str, _stream: AudioStreamKey) {
+            self.degraded
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         fn on_device_disconnected(&self, _device_id: &str, _connection: ConnectionId) {
@@ -988,18 +1754,145 @@ mod tests {
             channels: 1,
             format: "S16_LE".into(),
             s32_shift: 0,
+            echo_reference: None,
         };
-        bus.reconcile_uplink("dev", ConnectionId(5), Some(&state));
+        bus.reconcile_uplink(
+            "dev",
+            ConnectionId(5),
+            &xa_backend::UplinkSnapshot {
+                connection_generation: ConnectionId(5),
+                revision: 1,
+                active: Some(state),
+            },
+        );
         let (stream, _) = bus
             .current_uplink_subscription("dev", ConnectionId(5))
             .expect("reconciled stream must be registered");
         assert_eq!(stream.stream_id, 11);
         assert_eq!(consumer.started.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        bus.reconcile_uplink("dev", ConnectionId(5), None);
+        bus.reconcile_uplink(
+            "dev",
+            ConnectionId(5),
+            &xa_backend::UplinkSnapshot {
+                connection_generation: ConnectionId(5),
+                revision: 2,
+                active: None,
+            },
+        );
         assert!(bus
             .current_uplink_subscription("dev", ConnectionId(5))
             .is_none());
+        assert_eq!(consumer.stopped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_empty_snapshot_does_not_delete_newly_started_stream() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(5));
+
+        // T1: Reconcile task observes empty snapshot at revision 0.
+        let stale_empty = xa_backend::UplinkSnapshot {
+            connection_generation: ConnectionId(5),
+            revision: 0,
+            active: None,
+        };
+
+        // T2: Realtime event registers stream generation 42 at revision 1.
+        bus.on_uplink_start_with_revision(
+            "dev",
+            ConnectionId(5),
+            1,
+            42,
+            11,
+            16_000,
+            1,
+            "S16_LE".into(),
+            0,
+            None,
+        );
+
+        // T3: Stale empty snapshot arrives late and must be ignored.
+        bus.reconcile_uplink("dev", ConnectionId(5), &stale_empty);
+
+        // T4: Subsequent reconcile with revision 1 must keep stream 42 usable.
+        let current_snapshot = xa_backend::UplinkSnapshot {
+            connection_generation: ConnectionId(5),
+            revision: 1,
+            active: Some(xa_backend::UplinkStreamState {
+                connection_generation: ConnectionId(5),
+                stream_generation: 42,
+                stream_id: 11,
+                sample_rate: 16_000,
+                channels: 1,
+                format: "S16_LE".into(),
+                s32_shift: 0,
+                echo_reference: None,
+            }),
+        };
+        bus.reconcile_uplink("dev", ConnectionId(5), &current_snapshot);
+
+        let (stream, _) = bus
+            .current_uplink_subscription("dev", ConnectionId(5))
+            .expect("stream 42 must remain active");
+        assert_eq!(stream.stream_generation, 42);
+        assert_eq!(stream.stream_id, 11);
+        assert_eq!(consumer.stopped.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Audio frames for stream 42 must continue flowing to consumers.
+        bus.submit_uplink_frame("dev", ConnectionId(5), 42, 11, vec![7, 0, 8, 0]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if !consumer.frames.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "frame timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(*consumer.frames.lock().unwrap(), vec![vec![7, 0, 8, 0]]);
+    }
+
+    #[tokio::test]
+    async fn newer_revision_stop_clears_ghost_stream_after_dropped_events() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(5));
+
+        // Stream A starts at revision 1, generation 10.
+        bus.on_uplink_start_with_revision(
+            "dev",
+            ConnectionId(5),
+            1,
+            10,
+            100,
+            16_000,
+            1,
+            "S16_LE".into(),
+            0,
+            None,
+        );
+        // Suppose Stop A (rev 2) and Start B (rev 3, gen 20, stream_id 101) were
+        // dropped by broadcast lag, and Stop B (rev 4, gen 20, stream_id 101) arrives.
+        bus.on_uplink_stop_with_revision("dev", ConnectionId(5), 4, 101, 20);
+        // Authoritative snapshot at rev 4 (active: None) arrives next.
+        bus.reconcile_uplink(
+            "dev",
+            ConnectionId(5),
+            &xa_backend::UplinkSnapshot {
+                connection_generation: ConnectionId(5),
+                revision: 4,
+                active: None,
+            },
+        );
+
+        assert!(
+            bus.current_uplink_subscription("dev", ConnectionId(5))
+                .is_none(),
+            "ghost stream A must be removed by newer-revision Stop B"
+        );
         assert_eq!(consumer.stopped.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1032,6 +1925,7 @@ mod tests {
             1,
             "S16_LE".into(),
             0,
+            None,
         );
         let initial = bus
             .current_uplink_subscription("dev", ConnectionId(1))
@@ -1061,6 +1955,7 @@ mod tests {
             2,
             "S16_LE".into(),
             0,
+            None,
         );
         assert_eq!(
             bus.current_uplink_subscription("dev", ConnectionId(1))
@@ -1077,6 +1972,7 @@ mod tests {
             1,
             "S16_LE".into(),
             0,
+            None,
         );
         assert_eq!(
             bus.current_uplink_subscription("dev", ConnectionId(1))
@@ -1115,6 +2011,7 @@ mod tests {
             1,
             "S16_LE".into(),
             0,
+            None,
         );
         bus.on_uplink_start_with_generation(
             "dev",
@@ -1125,6 +2022,7 @@ mod tests {
             1,
             "S16_LE".into(),
             0,
+            None,
         );
         bus.on_uplink_stop_with_generation("dev", ConnectionId(1), 5, 10);
         let (stream, _) = bus
@@ -1176,4 +2074,430 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn echo_referenced_uplink_runs_server_aec3_before_consumers() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(1));
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            1,
+            42,
+            16_000,
+            2,
+            "S16_LE".into(),
+            0,
+            Some(EchoReferenceSpec {
+                mic_gain_db: 24,
+                render_gain_db: 10,
+            }),
+        );
+
+        let mut seed = 1u32;
+        let mut delay = [0i16; 41];
+        let mut energy = [0.0f64; 4];
+        for chunk_idx in 0..200 {
+            let mut reference = [0i16; 320];
+            for sample in &mut reference {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = (seed as i32 >> 19) as i16;
+            }
+            let mut mic = [0i16; 320];
+            mic[..41].copy_from_slice(&delay);
+            mic[41..].copy_from_slice(&reference[..279]);
+            delay.copy_from_slice(&reference[279..]);
+            for sample in &mut mic {
+                *sample /= 4;
+            }
+            if chunk_idx >= 150 {
+                for (i, sample) in mic.iter_mut().enumerate() {
+                    let t = (320 * chunk_idx + i) as f32;
+                    *sample += (500.0 * (0.17 * t).sin()) as i16;
+                }
+            }
+            let mut interleaved = Vec::with_capacity(320 * 4);
+            for (m, r) in mic.iter().zip(reference.iter()) {
+                interleaved.extend_from_slice(&m.to_le_bytes());
+                interleaved.extend_from_slice(&r.to_le_bytes());
+            }
+            let frame = bus
+                .process_uplink_frame("dev", 42, &interleaved)
+                .await
+                .expect("AEC3 frame expected");
+            assert_eq!(frame.format, AudioFormat::canonical_uplink());
+            assert_eq!(frame.pcm.len(), 640);
+            for b in frame.pcm.chunks_exact(2) {
+                energy[chunk_idx / 50] += f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2);
+            }
+        }
+        let rms = energy.map(|e| (e / 16_000.0).sqrt());
+        assert!(rms[2] < 100.0 && rms[3] > 1600.0, "unexpected bus AEC3 RMS: {rms:?}");
+        assert_eq!(consumer.frames.lock().unwrap().len(), 200);
+        bus.on_uplink_stop("dev", ConnectionId(1), 42);
+    }
+
+    #[tokio::test]
+    async fn non_canonical_echo_reference_degrades_without_mixing_reference_channel() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(1));
+
+        // Non-canonical sample rate (48 kHz instead of 16 kHz): must not feed
+        // linear resampling into AEC3, must extract only ch0 (never mixing ch1),
+        // and must flag aec_degraded.
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            1,
+            51,
+            48_000,
+            2,
+            "S16_LE".into(),
+            0,
+            Some(EchoReferenceSpec {
+                mic_gain_db: 0,
+                render_gain_db: 0,
+            }),
+        );
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(matches!(
+            bus.with_current_uplink("dev", ConnectionId(1), |c| c),
+            CurrentUplink::Active {
+                aec_degraded: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            bus.await_uplink_aec_ready(
+                "dev",
+                ConnectionId(1),
+                Some(51),
+                true,
+                Duration::from_secs(1)
+            )
+            .await,
+            AecReadiness::Degraded
+        );
+
+        let mut payload = Vec::new();
+        for _ in 0..480 {
+            payload.extend_from_slice(&120i16.to_le_bytes()); // ch0: mic
+            payload.extend_from_slice(&28_000i16.to_le_bytes()); // ch1: loud reference
+        }
+        let frame = bus
+            .process_uplink_frame("dev", 51, &payload)
+            .await
+            .expect("mic-only fallback frame expected");
+        let sample = i16::from_le_bytes([frame.pcm[0], frame.pcm[1]]);
+        assert!((sample - 120).abs() <= 1, "must not mix ch1: got {sample}");
+
+        // Undecodable format with echo_reference: must drop frames completely.
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            2,
+            52,
+            16_000,
+            2,
+            "UNKNOWN_FMT".into(),
+            0,
+            Some(EchoReferenceSpec::default()),
+        );
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert!(bus.process_uplink_frame("dev", 52, &payload).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn await_uplink_aec_ready_waits_for_delayed_worker_init_failure() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(1));
+
+        let spec = EchoReferenceSpec {
+            mic_gain_db: 6,
+            render_gain_db: 0,
+        };
+        let stream = AudioStreamKey {
+            connection_generation: ConnectionId(1),
+            stream_generation: 1,
+            stream_id: 59,
+        };
+        bus.install_echo_cancel_worker_for_test(
+            "dev",
+            stream,
+            spec,
+            Aec3Worker::spawn_delayed_init_failure_for_test(
+                Duration::from_millis(25),
+                "delayed init error".into(),
+            ),
+            MAX_AEC_RESTARTS,
+        );
+
+        assert_eq!(
+            bus.await_uplink_aec_ready(
+                "dev",
+                ConnectionId(1),
+                Some(59),
+                true,
+                Duration::from_secs(1)
+            )
+            .await,
+            AecReadiness::Degraded
+        );
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(matches!(
+            bus.with_current_uplink("dev", ConnectionId(1), |c| c),
+            CurrentUplink::Active {
+                aec_degraded: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn await_uplink_aec_ready_never_accepts_old_plain_stream_for_echo_ref() {
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            1,
+            100,
+            16_000,
+            1,
+            "S16_LE".into(),
+            0,
+            None,
+        );
+
+        assert_eq!(
+            bus.await_uplink_aec_ready(
+                "dev",
+                ConnectionId(1),
+                Some(100),
+                true,
+                Duration::from_millis(100)
+            )
+            .await,
+            AecReadiness::Degraded
+        );
+
+        let bus_bg = bus.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            bus_bg.on_uplink_start_with_generation(
+                "dev",
+                ConnectionId(1),
+                2,
+                101,
+                16_000,
+                2,
+                "S16_LE".into(),
+                0,
+                Some(EchoReferenceSpec::default()),
+            );
+        });
+        assert_eq!(
+            bus.await_uplink_aec_ready(
+                "dev",
+                ConnectionId(1),
+                Some(101),
+                true,
+                Duration::from_secs(1)
+            )
+            .await,
+            AecReadiness::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_stream_high_water_rejects_stale_reordered_start() {
+        let bus = Arc::new(AudioBus::new());
+        bus.on_device_connected("dev", ConnectionId(1));
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            5,
+            200,
+            16_000,
+            1,
+            "S16_LE".into(),
+            0,
+            None,
+        );
+        bus.on_uplink_stop_with_generation("dev", ConnectionId(1), 200, 5);
+        assert!(bus
+            .current_uplink_subscription("dev", ConnectionId(1))
+            .is_none());
+
+        bus.on_uplink_start_with_generation(
+            "dev",
+            ConnectionId(1),
+            4,
+            199,
+            16_000,
+            1,
+            "S16_LE".into(),
+            0,
+            None,
+        );
+        assert!(bus
+            .current_uplink_subscription("dev", ConnectionId(1))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_aec_init_failure_degrades_to_mic_only_and_notifies_consumers() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(1));
+
+        let spec = EchoReferenceSpec {
+            mic_gain_db: 6,
+            render_gain_db: 0,
+        };
+        let stream = AudioStreamKey {
+            connection_generation: ConnectionId(1),
+            stream_generation: 1,
+            stream_id: 60,
+        };
+        bus.install_echo_cancel_worker_for_test(
+            "dev",
+            stream,
+            spec,
+            Aec3Worker::spawn_failing_for_test(AecWorkerError::InitFailed(
+                "simulated init failure".into(),
+            )),
+            MAX_AEC_RESTARTS,
+        );
+
+        let mut payload = Vec::new();
+        for _ in 0..160 {
+            payload.extend_from_slice(&100i16.to_le_bytes()); // mic
+            payload.extend_from_slice(&30_000i16.to_le_bytes()); // loud playback ref
+        }
+        let frame = bus
+            .process_uplink_frame("dev", 60, &payload)
+            .await
+            .expect("degraded mic-only frame expected");
+        let sample = i16::from_le_bytes([frame.pcm[0], frame.pcm[1]]);
+        assert!(
+            (sample - 200).abs() <= 2,
+            "reference must never leak into mic-only fallback: got {sample}"
+        );
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(matches!(
+            bus.with_current_uplink("dev", ConnectionId(1), |c| c),
+            CurrentUplink::Active {
+                aec_degraded: true,
+                ..
+            }
+        ));
+
+        // Subsequent frames stay on MicOnlyFallback without re-notifying degraded.
+        let frame2 = bus.process_uplink_frame("dev", 60, &payload).await.unwrap();
+        assert_eq!(frame2.pcm.len(), 320);
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_aec_process_failure_respawns_once_before_degrading() {
+        let bus = Arc::new(AudioBus::new());
+        let consumer = RecordingConsumer::new();
+        bus.register_consumer(consumer.clone());
+        bus.on_device_connected("dev", ConnectionId(1));
+
+        let spec = EchoReferenceSpec {
+            mic_gain_db: 0,
+            render_gain_db: 0,
+        };
+        let stream = AudioStreamKey {
+            connection_generation: ConnectionId(1),
+            stream_generation: 1,
+            stream_id: 61,
+        };
+        bus.install_echo_cancel_worker_for_test(
+            "dev",
+            stream,
+            spec,
+            Aec3Worker::spawn_failing_for_test(AecWorkerError::ProcessFailed(
+                "transient dsp error".into(),
+            )),
+            1,
+        );
+
+        let payload = vec![0u8; 160 * 4];
+        // First failure respawns a real healthy AEC3 worker and succeeds without degrading.
+        let frame = bus
+            .process_uplink_frame("dev", 61, &payload)
+            .await
+            .expect("respawned AEC3 worker should produce frame");
+        assert_eq!(frame.pcm.len(), 320);
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(matches!(
+            bus.with_current_uplink("dev", ConnectionId(1), |c| c),
+            CurrentUplink::Active {
+                aec_degraded: false,
+                ..
+            }
+        ));
+
+        // Inject a second ProcessFailed after restart budget is exhausted -> must degrade.
+        {
+            let mut formats = bus.formats.write().unwrap();
+            let fmt = formats.get_mut("dev").unwrap();
+            if let UplinkProcessingMode::EchoCancel {
+                worker,
+                restarts_remaining,
+                ..
+            } = &mut fmt.mode
+            {
+                assert_eq!(*restarts_remaining, 0);
+                *worker = Aec3Worker::spawn_failing_for_test(AecWorkerError::ProcessFailed(
+                    "second failure".into(),
+                ));
+            } else {
+                panic!("expected EchoCancel mode after successful respawn");
+            }
+        }
+        let frame2 = bus
+            .process_uplink_frame("dev", 61, &payload)
+            .await
+            .expect("exhausted restart budget should degrade to mic-only");
+        assert_eq!(frame2.pcm.len(), 320);
+        assert_eq!(
+            consumer.degraded.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(matches!(
+            bus.with_current_uplink("dev", ConnectionId(1), |c| c),
+            CurrentUplink::Active {
+                aec_degraded: true,
+                ..
+            }
+        ));
+    }
 }

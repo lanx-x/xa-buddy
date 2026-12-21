@@ -1993,10 +1993,15 @@ mod tests {
         }
         async fn audio_capture_start(
             &self,
-            _session_id: &str,
-            _duplex: Option<xa_agent_protocol::AudioDuplex>,
-        ) -> BackendResult<()> {
-            Ok(())
+            session_id: &str,
+            duplex: Option<xa_agent_protocol::AudioDuplex>,
+        ) -> BackendResult<xa_agent_protocol::AudioCaptureStarted> {
+            Ok(xa_agent_protocol::AudioCaptureStarted {
+                session_id: session_id.to_string(),
+                stream_id: 1,
+                effective_duplex: duplex.unwrap_or(xa_agent_protocol::AudioDuplex::Half),
+                echo_reference: false,
+            })
         }
         async fn audio_capture_stop(&self, _session_id: &str) -> BackendResult<()> {
             Ok(())

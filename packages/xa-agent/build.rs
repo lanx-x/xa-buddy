@@ -6,11 +6,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=hook/xa_aivs_hook.c");
-    println!("cargo:rerun-if-changed=hook/xa_pns_hook.c");
     watch_dir(&manifest_dir.join("src"));
     watch_dir(&manifest_dir.join("../xa-agent-protocol/src"));
     println!("cargo:rustc-check-cfg=cfg(has_embedded_aivs_hook)");
-    println!("cargo:rustc-check-cfg=cfg(has_embedded_pns_hook)");
 
     let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
     let build_stamp = compute_build_stamp();
@@ -23,11 +21,12 @@ fn main() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
-    // Cross-compile 32-bit ARM glibc 2.25 LD_PRELOAD hooks for LX06
-    let hooks = [
-        ("hook/xa_aivs_hook.c", "xa-aivs-hook.so", "has_embedded_aivs_hook"),
-        ("hook/xa_pns_hook.c", "xa-pns-hook.so", "has_embedded_pns_hook"),
-    ];
+    // Cross-compile 32-bit ARM glibc 2.25 LD_PRELOAD hook for LX06
+    let hooks = [(
+        "hook/xa_aivs_hook.c",
+        "xa-aivs-hook.so",
+        "has_embedded_aivs_hook",
+    )];
 
     for (src_rel, so_name, cfg_flag) in hooks {
         let src = manifest_dir.join(src_rel);

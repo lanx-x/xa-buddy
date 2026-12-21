@@ -1,5 +1,6 @@
 mod agent_dist;
 mod api;
+mod audio_aec;
 mod audio_pcm;
 mod audio_bus;
 mod audio_proxy;
@@ -379,7 +380,7 @@ async fn sync_backend_binding_locked(
     }
     if let Some(snapshot) = snapshot.filter(|s| s.online && s.connection.is_some()) {
         audio_bus.on_device_connected(device_id, snapshot.connection);
-        audio_bus.reconcile_uplink(device_id, snapshot.connection, snapshot.uplink.as_ref());
+        audio_bus.reconcile_uplink(device_id, snapshot.connection, &snapshot.uplink);
         speaker_runtime
             .connection_established(device_id, snapshot.connection)
             .await;
@@ -388,6 +389,18 @@ async fn sync_backend_binding_locked(
     audio_bus.on_device_disconnected(device_id, None);
     speaker_runtime.disconnect_device(device_id).await;
     None
+}
+
+fn refresh_device_status(state: &AppState, device_id: String) {
+    let backend = state.devices.get_backend(&device_id);
+    let _ = state.sse_tx.send(SseEvent::DeviceStatus {
+        change: DeviceChange::Refresh,
+        device_id,
+        online: backend.as_ref().is_some_and(|d| d.is_online()),
+        playback_status: backend
+            .as_ref()
+            .map_or(PlaybackStatus::Idle, |d| d.playback_status()),
+    });
 }
 
 async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<BackendEvent>) {
@@ -441,6 +454,31 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                         .on_connected_lifecycle(&lifecycle_device, source, connection_generation)
                         .await;
                 });
+            }
+            Ok(BackendEvent::CapabilitiesUpdated {
+                device_id,
+                speaker_caps,
+                echo_probe,
+            }) => {
+                info!(
+                    category = "connection",
+                    event_name = "speaker.capabilities_updated",
+                    %device_id,
+                    audio_session = ?speaker_caps.audio_session,
+                    echo_probe = ?echo_probe,
+                    "音箱能力状态已更新"
+                );
+                refresh_device_status(&state, device_id);
+            }
+            Ok(BackendEvent::MicState { device_id, muted }) => {
+                info!(
+                    category = "connection",
+                    event_name = "speaker.mic_state",
+                    %device_id,
+                    muted,
+                    "音箱麦克风状态已更新"
+                );
+                refresh_device_status(&state, device_id);
             }
             Ok(BackendEvent::Disconnected {
                 source,
@@ -641,25 +679,19 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     "speaker voice input mode updated"
                 );
                 state.devices.set_live_input_mode(&device_id, mode);
-                let backend = state.devices.get_backend(&device_id);
-                let _ = state.sse_tx.send(SseEvent::DeviceStatus {
-                    change: DeviceChange::Refresh,
-                    device_id,
-                    online: backend.as_ref().is_some_and(|d| d.is_online()),
-                    playback_status: backend
-                        .as_ref()
-                        .map_or(PlaybackStatus::Idle, |d| d.playback_status()),
-                });
+                refresh_device_status(&state, device_id);
             }
             Ok(BackendEvent::AudioUplinkStart {
                 device_id,
                 connection_generation,
+                uplink_revision,
                 stream_generation,
                 stream_id,
                 sample_rate,
                 channels,
                 format,
                 s32_shift,
+                echo_reference,
             }) => {
                 info!(category="conversation",
                     %device_id,
@@ -667,18 +699,22 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                     sample_rate,
                     channels,
                     %format,
+                    ?echo_reference,
                     "speaker audio uplink started"
                 );
-                state.audio_bus.on_uplink_start_with_generation(
+                state.audio_bus.on_uplink_start_with_revision(
                     &device_id,
                     connection_generation,
+                    uplink_revision,
                     stream_generation,
                     stream_id,
                     sample_rate,
                     channels,
                     format.clone(),
                     s32_shift,
+                    echo_reference,
                 );
+                refresh_device_status(&state, device_id);
             }
             Ok(BackendEvent::AudioUplinkFrame {
                 device_id,
@@ -698,16 +734,19 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
             Ok(BackendEvent::AudioUplinkStop {
                 device_id,
                 connection_generation,
+                uplink_revision,
                 stream_generation,
                 stream_id,
             }) => {
                 info!(category="conversation",%device_id, stream_id, "speaker audio uplink stopped");
-                state.audio_bus.on_uplink_stop_with_generation(
+                state.audio_bus.on_uplink_stop_with_revision(
                     &device_id,
                     connection_generation,
+                    uplink_revision,
                     stream_id,
                     stream_generation,
                 );
+                refresh_device_status(&state, device_id);
             }
             Ok(BackendEvent::PreemptEvent {
                 counts,
@@ -1410,6 +1449,7 @@ mod tests {
                 channels: 1,
                 format: "S16_LE".into(),
                 s32_shift: 0,
+                echo_reference: None,
             });
         }
     }
@@ -1465,10 +1505,15 @@ mod tests {
         }
         async fn audio_capture_start(
             &self,
-            _session_id: &str,
-            _duplex: Option<AudioDuplex>,
-        ) -> BackendResult<()> {
-            Ok(())
+            session_id: &str,
+            duplex: Option<AudioDuplex>,
+        ) -> BackendResult<xa_agent_protocol::AudioCaptureStarted> {
+            Ok(xa_agent_protocol::AudioCaptureStarted {
+                session_id: session_id.to_string(),
+                stream_id: 55,
+                effective_duplex: duplex.unwrap_or(AudioDuplex::Half),
+                echo_reference: false,
+            })
         }
         async fn set_input_mode(&self, _mode: VoiceInputMode) -> BackendResult<()> {
             Ok(())

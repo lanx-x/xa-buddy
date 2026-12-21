@@ -9,10 +9,11 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, warn};
 use xa_agent_protocol::{
-    now_ms, AgentMessage, AudioDuplex, AudioSessionCapability, DeviceInfo, Envelope,
-    IndicatorState, InterruptMode, PlaybackAction, PlaybackStatus, RoutingMeta, ServerMessage,
+    now_ms, AgentMessage, AudioCaptureStarted, AudioDuplex, AudioSessionCapability, DeviceInfo,
+    Envelope, IndicatorState, InterruptMode, PlaybackAction, PlaybackStatus, RoutingMeta,
+    ServerMessage,
 };
-use crate::{BackendBindingSnapshot, UplinkStreamState};
+use crate::{BackendBindingSnapshot, PendingAcks, UplinkSnapshot, UplinkStreamState};
 use xa_speaker_types::BackendKind;
 
 use crate::{
@@ -25,6 +26,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+const STANDBY_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const SPEAK_ACK_TIMEOUT: Duration = Duration::from_secs(45);
 const OUTBOUND_QUEUE_CAP: usize = 128;
 
@@ -37,9 +39,9 @@ struct ActiveSession {
     gen: u64,
     out_tx: mpsc::Sender<OutboundFrame>,
     cancel_tx: watch::Sender<bool>,
-    pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>,
+    pending_acks: PendingAcks,
     device_info: Arc<RwLock<Option<DeviceInfo>>>,
-    uplink: Arc<RwLock<Option<UplinkStreamState>>>,
+    uplink: Arc<RwLock<UplinkSnapshot>>,
 }
 
 struct AgentShared {
@@ -71,14 +73,22 @@ impl AgentShared {
         let connection = ConnectionId(session.gen);
         let online = self.online.load(Ordering::Acquire);
         let uplink = if online {
-            session
+            let mut snap = session
                 .uplink
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .filter(|state| state.connection_generation == connection)
+                .clone();
+            snap.connection_generation = connection;
+            snap.active = snap
+                .active
+                .filter(|state| state.connection_generation == connection);
+            snap
         } else {
-            None
+            UplinkSnapshot {
+                connection_generation: connection,
+                revision: 0,
+                active: None,
+            }
         };
         BackendBindingSnapshot {
             connection,
@@ -88,7 +98,7 @@ impl AgentShared {
     }
 
     fn current_uplink(&self) -> Option<UplinkStreamState> {
-        self.binding_snapshot().uplink
+        self.binding_snapshot().uplink.active
     }
 
     fn install_session(
@@ -103,7 +113,11 @@ impl AgentShared {
             cancel_tx,
             pending_acks: Arc::new(Mutex::new(HashMap::new())),
             device_info: Arc::new(RwLock::new(None)),
-            uplink: Arc::new(RwLock::new(None)),
+            uplink: Arc::new(RwLock::new(UplinkSnapshot {
+                connection_generation: ConnectionId(gen),
+                revision: 0,
+                active: None,
+            })),
         };
         let prev = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,14 +173,25 @@ impl AgentShared {
         }
     }
 
-    fn resolve_ack(sess: &ActiveSession, reply_to: &str, ok: bool, error: Option<String>) {
+    fn resolve_ack(
+        sess: &ActiveSession,
+        reply_to: &str,
+        ok: bool,
+        error: Option<String>,
+        capture_started: Option<AudioCaptureStarted>,
+        recovery_required: bool,
+    ) {
         let waiter = {
             let mut pending = sess.pending_acks.lock().unwrap_or_else(|e| e.into_inner());
             pending.remove(reply_to)
         };
         if let Some(tx) = waiter {
             let res = if ok {
-                Ok(())
+                Ok(capture_started)
+            } else if recovery_required {
+                Err(BackendError::HardwareRecoveryRequired(
+                    error.unwrap_or_else(|| "agent hardware recovery required".into()),
+                ))
             } else {
                 Err(BackendError::CommandFailed(
                     error.unwrap_or_else(|| "unknown agent error".into()),
@@ -176,12 +201,12 @@ impl AgentShared {
         }
     }
 
-    async fn send_command_on_session(
+    async fn send_command_on_session_with_ack(
         &self,
         sess: &ActiveSession,
         body: ServerMessage,
         timeout: Duration,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<Option<AudioCaptureStarted>> {
         let env = Envelope::new(body, now_ms());
         let msg_id = env.msg_id.clone();
         let json = serde_json::to_string(&env)
@@ -202,16 +227,37 @@ impl AgentShared {
         }
 
         match tokio::time::timeout(timeout, ack_rx).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => {
+                if matches!(res, Err(BackendError::HardwareRecoveryRequired(_))) {
+                    warn!(
+                        device_id = %self.device_id,
+                        connection = sess.gen,
+                        "agent reported hardware recovery required; closing bound session to trigger disconnect cleanup and reconnect"
+                    );
+                    let _ = sess.cancel_tx.send(true);
+                }
+                res
+            }
             Ok(Err(_)) => Err(BackendError::Offline(self.device_id.clone())),
             Err(_) => Err(BackendError::Timeout(timeout.as_millis() as u64)),
         }
     }
 
+    async fn send_command_on_session(
+        &self,
+        sess: &ActiveSession,
+        body: ServerMessage,
+        timeout: Duration,
+    ) -> BackendResult<()> {
+        self.send_command_on_session_with_ack(sess, body, timeout)
+            .await
+            .map(|_| ())
+    }
+
 }
 
 struct PendingAckGuard {
-    pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<BackendResult<()>>>>>,
+    pending_acks: PendingAcks,
     msg_id: String,
 }
 
@@ -284,6 +330,32 @@ impl AgentBackend {
             .send_command_on_session(&session, ServerMessage::Activate, DEFAULT_ACK_TIMEOUT)
             .await;
         if result.is_err() {
+            let _ = session.cancel_tx.send(true);
+        }
+        result
+    }
+
+    /// Sends `EnterStandby` with an explicit timeout. When the command times out
+    /// or fails on transport (leaving hardware/standby state unknown), the
+    /// session is actively closed so the agent reconnects cleanly and triggers
+    /// authoritative binding reconciliation instead of remaining desynchronized.
+    pub(crate) async fn enter_standby_with_timeout(&self, timeout: Duration) -> BackendResult<()> {
+        let session = self.target_session()?;
+        let result = self
+            .shared
+            .send_command_on_session(&session, ServerMessage::EnterStandby, timeout)
+            .await;
+        if matches!(
+            result,
+            Err(BackendError::Timeout(_)
+                | BackendError::Transport(_)
+                | BackendError::HardwareRecoveryRequired(_))
+        ) {
+            warn!(
+                device_id = %self.shared.device_id,
+                connection = session.gen,
+                "EnterStandby failed with uncertain/recovery state; closing session to force disconnect cleanup and resync"
+            );
             let _ = session.cancel_tx.send(true);
         }
         result
@@ -538,23 +610,31 @@ impl SpeakerBackend for AgentBackend {
     }
 
     async fn enter_standby(&self) -> BackendResult<()> {
-        self.send_command_wait_ack(ServerMessage::EnterStandby, Duration::from_secs(5))
-            .await
+        self.enter_standby_with_timeout(STANDBY_ACK_TIMEOUT).await
     }
 
     async fn audio_capture_start(
         &self,
         session_id: &str,
         duplex: Option<xa_agent_protocol::AudioDuplex>,
-    ) -> BackendResult<()> {
-        self.send_command_wait_ack(
+    ) -> BackendResult<AudioCaptureStarted> {
+        let sess = self.target_session()?;
+        let started = self
+            .shared
+            .send_command_on_session_with_ack(
+                &sess,
                 ServerMessage::AudioCaptureStart {
                     session_id: session_id.to_string(),
                     duplex,
                 },
                 DEFAULT_ACK_TIMEOUT,
             )
-            .await
+            .await?;
+        started.ok_or_else(|| {
+            BackendError::Transport(
+                "agent acknowledged audio_capture_start without stream metadata".into(),
+            )
+        })
     }
 
     async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
@@ -678,15 +758,24 @@ impl RealtimeAudioEndpoint for AgentRealtimeEndpoint {
         &self,
         session_id: &str,
         duplex: Option<AudioDuplex>,
-    ) -> BackendResult<()> {
-        self.send(
-            ServerMessage::AudioCaptureStart {
-                session_id: session_id.to_string(),
-                duplex,
-            },
-            DEFAULT_ACK_TIMEOUT,
-        )
-        .await
+    ) -> BackendResult<AudioCaptureStarted> {
+        self.ensure_current()?;
+        let started = self
+            .shared
+            .send_command_on_session_with_ack(
+                &self.session,
+                ServerMessage::AudioCaptureStart {
+                    session_id: session_id.to_string(),
+                    duplex,
+                },
+                DEFAULT_ACK_TIMEOUT,
+            )
+            .await?;
+        started.ok_or_else(|| {
+            BackendError::Transport(
+                "agent acknowledged audio_capture_start without stream metadata".into(),
+            )
+        })
     }
 
     async fn audio_capture_stop(&self, session_id: &str) -> BackendResult<()> {
@@ -733,6 +822,18 @@ impl RealtimeAudioEndpoint for AgentRealtimeEndpoint {
     async fn playback_ctrl(&self, action: PlaybackAction) -> BackendResult<()> {
         self.send(ServerMessage::PlaybackCtrl { action }, DEFAULT_ACK_TIMEOUT)
             .await
+    }
+
+    fn force_reconnect(&self, reason: &str) {
+        if self.is_connected() {
+            warn!(
+                device_id = %self.shared.device_id,
+                connection = self.session.gen,
+                reason,
+                "forcing reconnect on bound agent session"
+            );
+            let _ = self.session.cancel_tx.send(true);
+        }
     }
 }
 
@@ -825,6 +926,7 @@ async fn run_session<S, R, M, E, FEncode, FDecode>(
                                         .uplink
                                         .read()
                                         .unwrap_or_else(|e| e.into_inner())
+                                        .active
                                         .as_ref()
                                         .filter(|state| {
                                             state.connection_generation == connection_generation
@@ -914,6 +1016,74 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
                 device_id: shared.device_id.clone(),
                 info,
                 connection_generation: ConnectionId(sess.gen),
+            });
+        }
+        AgentMessage::CapabilitiesUpdated {
+            speaker_caps,
+            echo_probe,
+        } => {
+            {
+                let guard = shared
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !guard.as_ref().is_some_and(|s| s.gen == sess.gen) {
+                    return;
+                }
+                if let Some(info) = sess
+                    .device_info
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    info.speaker_caps = speaker_caps.clone();
+                    info.echo_probe = echo_probe.clone();
+                }
+                if let Some(info) = shared
+                    .device_info
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    info.speaker_caps = speaker_caps.clone();
+                    info.echo_probe = echo_probe.clone();
+                }
+            }
+            let _ = shared.event_tx.send(BackendEvent::CapabilitiesUpdated {
+                device_id: shared.device_id.clone(),
+                speaker_caps,
+                echo_probe,
+            });
+        }
+        AgentMessage::MicState { muted } => {
+            {
+                let guard = shared
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !guard.as_ref().is_some_and(|s| s.gen == sess.gen) {
+                    return;
+                }
+                if let Some(info) = sess
+                    .device_info
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    info.mic_muted = Some(muted);
+                }
+                if let Some(info) = shared
+                    .device_info
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    info.mic_muted = Some(muted);
+                }
+            }
+            let _ = shared.event_tx.send(BackendEvent::MicState {
+                device_id: shared.device_id.clone(),
+                muted,
             });
         }
         AgentMessage::VoiceCommand {
@@ -1006,11 +1176,15 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
             channels,
             format,
             s32_shift,
+            echo_reference,
         } => {
             let connection_generation = ConnectionId(sess.gen);
             let stream_generation = NEXT_UPLINK_STREAM_GENERATION.fetch_add(1, Ordering::Relaxed);
-            *sess.uplink.write().unwrap_or_else(|e| e.into_inner()) =
-                Some(UplinkStreamState {
+            let uplink_revision = {
+                let mut snap = sess.uplink.write().unwrap_or_else(|e| e.into_inner());
+                snap.connection_generation = connection_generation;
+                snap.revision = snap.revision.wrapping_add(1);
+                snap.active = Some(UplinkStreamState {
                     connection_generation,
                     stream_generation,
                     stream_id,
@@ -1018,34 +1192,46 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
                     channels,
                     format: format.clone(),
                     s32_shift,
+                    echo_reference,
                 });
+                snap.revision
+            };
             let _ = shared.event_tx.send(BackendEvent::AudioUplinkStart {
                 device_id: shared.device_id.clone(),
                 connection_generation,
+                uplink_revision,
                 stream_generation,
                 stream_id,
                 sample_rate,
                 channels,
                 format,
                 s32_shift,
+                echo_reference,
             });
         }
         AgentMessage::AudioUplinkStop { stream_id } => {
             let connection_generation = ConnectionId(sess.gen);
-            let stream_generation = {
-                let mut uplink = sess.uplink.write().unwrap_or_else(|e| e.into_inner());
-                if uplink.as_ref().is_some_and(|state| {
+            let (uplink_revision, stream_generation) = {
+                let mut snap = sess.uplink.write().unwrap_or_else(|e| e.into_inner());
+                if snap.active.as_ref().is_some_and(|state| {
                     state.connection_generation == connection_generation
                         && state.stream_id == stream_id
                 }) {
-                    uplink.take().map(|state| state.stream_generation).unwrap_or(0)
+                    snap.revision = snap.revision.wrapping_add(1);
+                    let stream_gen = snap
+                        .active
+                        .take()
+                        .map(|state| state.stream_generation)
+                        .unwrap_or(0);
+                    (snap.revision, stream_gen)
                 } else {
-                    0
+                    (snap.revision, 0)
                 }
             };
             let _ = shared.event_tx.send(BackendEvent::AudioUplinkStop {
                 device_id: shared.device_id.clone(),
                 connection_generation,
+                uplink_revision,
                 stream_generation,
                 stream_id,
             });
@@ -1054,8 +1240,17 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
             reply_to,
             ok,
             error,
+            capture_started,
+            recovery_required,
         } => {
-            AgentShared::resolve_ack(sess, &reply_to, ok, error);
+            AgentShared::resolve_ack(
+                sess,
+                &reply_to,
+                ok,
+                error,
+                capture_started,
+                recovery_required,
+            );
         }
         AgentMessage::Ping => {
             if let Ok(json) = serde_json::to_string(&Envelope::new(ServerMessage::Pong, now_ms())) {
@@ -1172,19 +1367,25 @@ mod tests {
         let (ev_tx, _) = broadcast::channel(8);
         let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
         let (session1, _) = install_test_session(&backend, 1);
-        *session1.uplink.write().unwrap() = Some(UplinkStreamState {
+        *session1.uplink.write().unwrap() = UplinkSnapshot {
             connection_generation: ConnectionId(1),
-            stream_generation: 5,
-            stream_id: 42,
-            sample_rate: 16_000,
-            channels: 1,
-            format: "S16_LE".into(),
-            s32_shift: 0,
-        });
+            revision: 1,
+            active: Some(UplinkStreamState {
+                connection_generation: ConnectionId(1),
+                stream_generation: 5,
+                stream_id: 42,
+                sample_rate: 16_000,
+                channels: 1,
+                format: "S16_LE".into(),
+                s32_shift: 0,
+                echo_reference: None,
+            }),
+        };
         let snapshot = backend.binding_snapshot();
         assert_eq!(snapshot.connection, ConnectionId(1));
         assert!(snapshot.online);
-        assert_eq!(snapshot.uplink.as_ref().unwrap().stream_generation, 5);
+        assert_eq!(snapshot.uplink.revision, 1);
+        assert_eq!(snapshot.uplink.active.as_ref().unwrap().stream_generation, 5);
 
         let (out_tx2, _out_rx2) = mpsc::channel(4);
         let (cancel_tx2, _cancel_rx2) = watch::channel(false);
@@ -1197,9 +1398,97 @@ mod tests {
         assert_eq!(snapshot.connection, ConnectionId(2));
         assert!(snapshot.online);
         assert!(
-            snapshot.uplink.is_none(),
+            snapshot.uplink.active.is_none(),
             "uplink state from the previous connection must not leak into the replacement"
         );
+    }
+
+    #[tokio::test]
+    async fn enter_standby_timeout_cancels_session_to_force_resync() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let session = backend
+            .shared
+            .install_session(1, out_tx, cancel_tx)
+            .unwrap();
+        backend.shared.online.store(true, Ordering::Release);
+        let err = backend
+            .enter_standby_with_timeout(Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Timeout(_)), "{err:?}");
+        assert!(
+            out_rx.try_recv().is_ok(),
+            "EnterStandby frame must have been sent"
+        );
+        assert!(
+            *session.cancel_tx.borrow(),
+            "EnterStandby timeout must cancel the agent session so both sides resync"
+        );
+    }
+
+    #[tokio::test]
+    async fn enter_standby_hardware_recovery_cancels_session_to_force_resync() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let session = backend
+            .shared
+            .install_session(1, out_tx, cancel_tx)
+            .unwrap();
+        backend.shared.online.store(true, Ordering::Release);
+
+        let session_responder = session.clone();
+        let responder = tokio::spawn(async move {
+            let Some(OutboundFrame::Text(raw)) = out_rx.recv().await else {
+                panic!("expected EnterStandby text frame");
+            };
+            let env: Envelope<ServerMessage> = serde_json::from_str(&raw).unwrap();
+            AgentShared::resolve_ack(
+                &session_responder,
+                &env.msg_id,
+                false,
+                Some("loopback restore failed".into()),
+                None,
+                true,
+            );
+        });
+
+        let err = backend
+            .enter_standby_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        responder.await.unwrap();
+        assert!(
+            matches!(err, BackendError::HardwareRecoveryRequired(_)),
+            "{err:?}"
+        );
+        assert!(
+            *session.cancel_tx.borrow(),
+            "EnterStandby HardwareRecoveryRequired must cancel the bound session to force reconnect recovery"
+        );
+    }
+
+    #[test]
+    fn endpoint_force_reconnect_cancels_only_bound_session() {
+        let (ev_tx, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (session1, _cancel_rx1) = install_test_session(&backend, 1);
+        let endpoint1 = backend.acquire_realtime_endpoint().unwrap().unwrap();
+        let (session2, _cancel_rx2) = install_test_session(&backend, 2);
+
+        // Old endpoint is no longer current; calling force_reconnect must NOT cancel session 2.
+        endpoint1.force_reconnect("stale cleanup");
+        assert!(!*session2.cancel_tx.borrow());
+        assert!(*session1.cancel_tx.borrow());
+
+        // Current endpoint force_reconnect cancels session 2.
+        let endpoint2 = backend.acquire_realtime_endpoint().unwrap().unwrap();
+        endpoint2.force_reconnect("cleanup timeout");
+        assert!(*session2.cancel_tx.borrow());
     }
 
     #[test]
@@ -1237,6 +1526,85 @@ mod tests {
             .install_session(2, out_tx2, cancel_tx2)
             .unwrap();
         assert!(backend.acquire_realtime_endpoint().is_err());
+    }
+
+    #[test]
+    fn mic_state_updates_current_session_and_ignores_stale_connection() {
+        let (ev_tx, mut ev_rx) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), ev_tx);
+        let (out_tx, _out_rx) = mpsc::channel(4);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let session1 = backend.shared.install_session(1, out_tx, cancel_tx).unwrap();
+        let hello = serde_json::to_string(&Envelope::new(
+            AgentMessage::Hello(serde_json::from_value(serde_json::json!({
+                "device_id": "rev-1",
+                "model": "LX06",
+                "hostname": "LX06",
+                "agent_version": "0.1.16",
+                "mic_muted": false,
+                "speaker_caps": {}
+            })).unwrap()),
+            1,
+        ))
+        .unwrap();
+        handle_agent_text(&backend.shared, &session1, &hello);
+        assert_eq!(backend.device_info().unwrap().mic_muted, Some(false));
+        let _ = ev_rx.try_recv(); // Connected
+
+        let mute_msg = serde_json::to_string(&Envelope::new(
+            AgentMessage::MicState { muted: true },
+            2,
+        ))
+        .unwrap();
+        handle_agent_text(&backend.shared, &session1, &mute_msg);
+        assert_eq!(backend.device_info().unwrap().mic_muted, Some(true));
+        assert!(matches!(
+            ev_rx.try_recv(),
+            Ok(BackendEvent::MicState {
+                ref device_id,
+                muted: true
+            }) if device_id == "rev-1"
+        ));
+
+        let unmute_msg = serde_json::to_string(&Envelope::new(
+            AgentMessage::MicState { muted: false },
+            3,
+        ))
+        .unwrap();
+        handle_agent_text(&backend.shared, &session1, &unmute_msg);
+        assert_eq!(backend.device_info().unwrap().mic_muted, Some(false));
+        assert!(matches!(ev_rx.try_recv(), Ok(BackendEvent::MicState { muted: false, .. })));
+
+        let (session2, _cancel_rx2) = install_test_session(&backend, 2);
+        assert!(matches!(ev_rx.try_recv(), Ok(BackendEvent::Disconnected { .. })));
+        handle_agent_text(&backend.shared, &session1, &mute_msg);
+        assert!(ev_rx.try_recv().is_err());
+        assert_eq!(session2.device_info.read().unwrap().as_ref().unwrap().mic_muted, None);
+    }
+
+    #[test]
+    fn recording_follows_only_the_current_uplink() {
+        let (events, _) = broadcast::channel(8);
+        let backend = AgentBackend::new_reverse("rev-1".into(), events);
+        let (session, _) = install_test_session(&backend, 1);
+        let send = |msg| {
+            let raw = serde_json::to_string(&Envelope::new(msg, 1)).unwrap();
+            handle_agent_text(&backend.shared, &session, &raw);
+        };
+        assert!(backend.current_uplink().is_none());
+        send(AgentMessage::AudioUplinkStart {
+            stream_id: 7,
+            sample_rate: 16_000,
+            channels: 1,
+            format: "S16_LE".into(),
+            s32_shift: 0,
+            echo_reference: None,
+        });
+        assert!(backend.current_uplink().is_some());
+        send(AgentMessage::AudioUplinkStop { stream_id: 6 });
+        assert!(backend.current_uplink().is_some());
+        send(AgentMessage::AudioUplinkStop { stream_id: 7 });
+        assert!(backend.current_uplink().is_none());
     }
 
 }

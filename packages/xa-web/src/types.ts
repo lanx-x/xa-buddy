@@ -51,6 +51,7 @@ export interface DeviceSummary {
   agent_version?: string | null
   firmware_version?: string | null
   mic_muted?: boolean | null
+  mic_recording?: boolean
   sn?: string | null
   mac?: string | null
   vendor?: string
