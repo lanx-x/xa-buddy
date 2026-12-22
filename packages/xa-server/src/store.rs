@@ -328,7 +328,7 @@ impl Default for VoiceInteractionConfig {
     fn default() -> Self {
         Self {
             wake_sound: true,
-            wake_reply: false,
+            wake_reply: true,
             wake_reply_text: "我在".to_string(),
             wake_led: true,
             continuous_dialog: false,
