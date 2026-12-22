@@ -1,6 +1,16 @@
 export type OutputCapability = 'pcm_stream' | 'media_url' | 'native_tts'
 export type VoiceInputMode = 'local' | 'audio_stream'
 
+export type VoiceInteractionState =
+  | 'idle'
+  | 'monitoring'
+  | 'listening'
+  | 'processing'
+  | 'speaking'
+  | 'recording'
+  | 'muted'
+  | 'unavailable'
+
 export interface NativeTtsVoice {
   id: string
   label: string
@@ -52,6 +62,8 @@ export interface DeviceSummary {
   firmware_version?: string | null
   mic_muted?: boolean | null
   mic_recording?: boolean
+  voice_interaction_state?: VoiceInteractionState | null
+  voice_audio_uploading?: boolean | null
   sn?: string | null
   mac?: string | null
   vendor?: string

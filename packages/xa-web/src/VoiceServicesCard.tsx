@@ -245,17 +245,17 @@ export default function VoiceServicesCard({
       </div>
 
       {/* Section 1: Voice Input */}
-      <fieldset aria-label="语音输入" disabled={saving} className="xa-card min-w-0 border bg-white space-y-3 [&_input]:scroll-mb-28 [&_select]:scroll-mb-28">
+      <fieldset aria-label="语音识别方案" disabled={saving} className="xa-card min-w-0 border bg-white space-y-3 [&_input]:scroll-mb-28 [&_select]:scroll-mb-28">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-base font-semibold text-slate-900">语音输入</h3>
+            <h3 className="text-base font-semibold text-slate-900">语音识别方案</h3>
             <p className="mt-1 text-xs text-slate-600">选择音箱如何唤醒、断句和识别语音。</p>
           </div>
-          <div role="group" aria-label="输入模式" className="inline-flex flex-wrap rounded-md border border-slate-200 bg-slate-100 p-0.5">
+          <div className="inline-flex flex-wrap rounded-md border border-slate-200 bg-slate-100 p-0.5">
             {(
               [
-                ['factory', '原厂输入'],
-                ['custom', '自定义输入'],
+                ['factory', '原厂识别'],
+                ['custom', '独立识别'],
               ] as const
             ).map(([mode, label]) => (
               <button
@@ -283,7 +283,7 @@ export default function VoiceServicesCard({
               devices.length === 0
                 ? '尚未添加音箱'
                 : form.input_mode === 'factory'
-                  ? `全部 ${devices.length} 台音箱保持小爱原厂语音输入`
+                  ? `全部 ${devices.length} 台音箱使用原厂识别`
                   : applicableCount === 0
                     ? '当前没有音箱正在上传语音'
                     : `${applicableCount} / ${devices.length} 台音箱正在上传语音`
@@ -300,7 +300,7 @@ export default function VoiceServicesCard({
               ) : undefined
             }
           >
-            {custom ? '保存后，支持音频采集的在线音箱助手将切换到自定义输入，其他音箱保留原厂输入。' : '使用小爱原厂唤醒词和语音识别，可单独更改语音输出。'}
+            {custom ? '保存后，支持音频采集的在线音箱助手将上传麦克风音频，由服务器负责唤醒和语音识别。其他音箱继续使用原厂识别。' : '由小爱同学负责唤醒和语音识别，可单独更改语音输出。'}
             {custom && snap?.settings.input_mode === 'custom' && (
               <span className="block">已保存的唤醒服务：{snap.connected ? 'KWS 已连接' : '等待 KWS 连接'}</span>
             )}
@@ -977,7 +977,7 @@ export default function VoiceServicesCard({
       <fieldset aria-label="交互设置" disabled={saving} className="xa-card min-w-0 border bg-white space-y-3 [&_input]:scroll-mb-28 [&_select]:scroll-mb-28">
         <div>
           <h3 className="text-base font-semibold text-slate-900">交互设置</h3>
-          <p className="mt-1 text-xs text-slate-600">设置自定义语音输入的唤醒反馈和对话方式。</p>
+          <p className="mt-1 text-xs text-slate-600">设置使用独立识别时的唤醒反馈和对话方式。</p>
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1.5fr)_repeat(3,minmax(0,1fr))] items-end text-xs text-slate-700">

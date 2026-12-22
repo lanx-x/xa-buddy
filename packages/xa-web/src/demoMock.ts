@@ -123,6 +123,8 @@ export function installDemoMock() {
       firmware_version: '1.94.13',
       mic_muted: false,
       mic_recording: false,
+      voice_interaction_state: 'idle',
+      voice_audio_uploading: false,
       sn: 'DEMO/00001',
       vendor: 'xiaomi',
       has_agent: true,
@@ -818,6 +820,16 @@ export function installDemoMock() {
             ...voiceEngineSnap.settings,
             ...body,
           },
+        }
+        const customMode = voiceEngineSnap.settings.input_mode === 'custom'
+        for (const dev of devices) {
+          if (dev.mode === 'agent' && dev.online) {
+            dev.voice_input_mode = customMode ? 'audio_stream' : 'local'
+            dev.mic_recording = customMode && dev.mic_muted !== true
+            dev.voice_audio_uploading = dev.mic_recording
+            dev.voice_interaction_state =
+              dev.mic_muted === true ? 'muted' : customMode ? 'monitoring' : 'idle'
+          }
         }
       }
       return jsonResp(voiceEngineSnap)

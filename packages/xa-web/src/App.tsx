@@ -237,6 +237,122 @@ function RuntimeHint({ message }: { message?: string | null }) {
   return <p className="text-xs leading-relaxed mt-2 p-2 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200 break-words">{message}</p>
 }
 
+function MicStatusBadge({ dev }: { dev: DeviceSummary }) {
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const open = hovered || focused || pinned
+  const state = dev.voice_interaction_state ?? (
+    dev.mic_muted === true
+      ? 'muted'
+      : dev.mic_recording
+        ? (dev.voice_input_mode === 'audio_stream' ? 'monitoring' : 'recording')
+        : dev.mic_muted === false
+          ? 'idle'
+          : null
+  )
+
+  const meta = (() => {
+    switch (state) {
+      case 'idle':
+        return { label: '监听唤醒词', stage: '待机', color: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500', pulse: false }
+      case 'monitoring':
+        return { label: '监听唤醒词', stage: '等待唤醒', color: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500', pulse: false }
+      case 'listening':
+        return { label: '聆听中', stage: '聆听中', color: 'text-accent-600 dark:text-accent-400', dot: 'bg-accent-500', pulse: true }
+      case 'processing':
+        return { label: '处理中', stage: '处理中', color: 'text-accent-600 dark:text-accent-400', dot: 'bg-accent-500', pulse: false }
+      case 'speaking':
+        return { label: '回答中', stage: '回答中', color: 'text-accent-600 dark:text-accent-400', dot: 'bg-accent-500', pulse: false }
+      case 'recording':
+        return { label: '录音中', stage: '主动录音', color: 'text-rose-600 dark:text-rose-400', dot: 'bg-rose-500', pulse: true }
+      case 'muted':
+        return { label: '已禁用', stage: '已禁用', color: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-500', pulse: false }
+      case 'unavailable':
+        return { label: '不可用', stage: '不可用', color: 'text-slate-500 dark:text-slate-400', dot: 'bg-slate-400', pulse: false }
+      default:
+        return { label: '未上报', stage: '未上报', color: 'text-slate-400 dark:text-slate-500', dot: '', pulse: false }
+    }
+  })()
+
+  const isCustom = dev.voice_input_mode === 'audio_stream'
+  const uploading = dev.voice_audio_uploading ?? (dev.mic_recording && dev.mic_muted !== true)
+  const showDetails = dev.mode === 'agent' && state !== null
+
+  if (!showDetails) {
+    return (
+      <div className={`text-sm font-semibold mt-0.5 ${meta.color}`}>
+        {meta.label}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="relative inline-block mt-0.5"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      <button
+        type="button"
+        onClick={() => setPinned((v) => !v)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => {
+          setFocused(false)
+          setPinned(false)
+        }}
+        aria-expanded={open}
+        aria-label={`麦克风状态：${meta.label}`}
+        className={`text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 ${meta.color}`}
+      >
+        {meta.dot && (
+          <span
+            className={`h-2 w-2 rounded-full shrink-0 ${meta.dot} ${meta.pulse ? 'animate-pulse' : ''}`}
+          />
+        )}
+        <span>{meta.label}</span>
+      </button>
+      {open && (
+        <div
+          role="tooltip"
+          className="absolute left-0 top-full z-30 mt-1.5 w-60 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-2.5 text-xs text-slate-700 dark:text-slate-200 shadow-lg space-y-1"
+        >
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">识别方案</span>
+            <span className="font-medium">{isCustom ? '独立识别' : '原厂识别'}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">当前阶段</span>
+            <span className="font-medium">{meta.stage}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">麦克风</span>
+            <span className="font-medium">
+              {dev.mic_muted === true ? '已禁用' : dev.mic_muted === false ? '已开启' : '未上报'}
+            </span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">音频采集</span>
+            <span className="font-medium">
+              {dev.mic_muted === true
+                ? '未采集'
+                : isCustom && uploading
+                  ? '持续采集'
+                  : dev.mic_recording
+                    ? '正在采集'
+                    : '未采集'}
+            </span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">音频传输</span>
+            <span className="font-medium">{uploading ? '正在发送至语音服务器' : '未传输'}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>(() => readCurrentRoute())
   const activeTab = tab.startsWith('voice/') ? 'voice' : tab
@@ -2064,29 +2180,7 @@ export default function App() {
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         麦克风状态
                                       </div>
-                                      <div
-                                        className={`text-sm font-semibold mt-0.5 ${dev.mic_muted === true
-                                          ? 'text-amber-600'
-                                          : dev.mic_recording
-                                            ? 'text-rose-600 inline-flex items-center gap-1.5'
-                                            : dev.mic_muted === false
-                                              ? 'text-emerald-600'
-                                              : 'text-slate-400'
-                                          }`}
-                                      >
-                                        {dev.mic_muted === true ? (
-                                          '禁用'
-                                        ) : dev.mic_recording ? (
-                                          <>
-                                            <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
-                                            <span>录音中</span>
-                                          </>
-                                        ) : dev.mic_muted === false ? (
-                                          '待机'
-                                        ) : (
-                                          '未上报'
-                                        )}
-                                      </div>
+                                      <MicStatusBadge dev={dev} />
                                     </div>
                                     <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
