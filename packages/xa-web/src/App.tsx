@@ -11,6 +11,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SkillFrame from './SkillFrame'
 import SchemaForm, { type JsonSchemaProperty } from './SchemaForm'
 import SpeakerArt, { getSpeakerProductName } from './SpeakerArt'
+import VoiceServicesCard from './VoiceServicesCard'
+import XaVoiceAdminModal from './XaVoiceAdminModal'
+import { defaultVoiceEngineSettings } from './types'
 import type {
   ActivityEntry,
   DeviceSummary,
@@ -26,6 +29,8 @@ import type {
   ServerSettings,
   VoiceEngineSettings,
   VoiceEngineSnapshot,
+  WakeTestHitEvent,
+  XaVoiceAdminConfig,
   XiaomiCloudStatus,
 } from './types'
 
@@ -389,29 +394,15 @@ export default function App() {
   const [triggerWakeWordsText, setTriggerWakeWordsText] = useState('')
   const [triggerEvents, setTriggerEvents] = useState<string[]>([])
 
-  // Independent xa-voice engine settings & status
+  // Global Voice Services settings & xa-voice admin modal state
   const [voiceEngineSnap, setVoiceEngineSnap] = useState<VoiceEngineSnapshot | null>(null)
-  const [voiceEngineForm, setVoiceEngineForm] = useState<VoiceEngineSettings>({
-    enabled: false,
-    url: 'ws://xa-voice:37900/ws',
-    token: '',
-    wake_mode: 'pretrained',
-    global_wake_words: ['贾维斯'],
-    oww_models: ['hey_jarvis'],
-    oww_threshold: 0.5,
-    asr_mode: 'local_hotwords',
-    asr_extra_hotwords: [],
-    asr_remote_url: '',
-    asr_remote_api_key: '',
-    asr_remote_model: 'FunAudioLLM/SenseVoiceSmall',
-    default_tts_voice: '',
-    default_tts_speed: 1.0,
-  })
+  const [voiceEngineForm, setVoiceEngineForm] = useState<VoiceEngineSettings>(defaultVoiceEngineSettings)
+  const [showVoiceAdminModal, setShowVoiceAdminModal] = useState(false)
+  const [voiceAdminRefreshKey, setVoiceAdminRefreshKey] = useState(0)
+  const [wakeTestHits, setWakeTestHits] = useState<WakeTestHitEvent[]>([])
   const [serverSettings, setServerSettings] = useState<ServerSettings>({ speaker_server_url: '' })
   const speakerServerUrl = serverSettings.speaker_server_url ?? ''
   const agentServerUrl = speakerServerUrl.trim() || window.location.origin
-  const [voiceGlobalWakeText, setVoiceGlobalWakeText] = useState('贾维斯')
-  const [voiceExtraHotwordsText, setVoiceExtraHotwordsText] = useState('')
 
   const showToast = useCallback((level: string, message: string) => {
     setToast({ level, message })
@@ -469,8 +460,6 @@ export default function App() {
       const snap: VoiceEngineSnapshot = await vRes.json()
       setVoiceEngineSnap(snap)
       setVoiceEngineForm(snap.settings)
-      setVoiceGlobalWakeText((snap.settings.global_wake_words ?? []).join(', '))
-      setVoiceExtraHotwordsText((snap.settings.asr_extra_hotwords ?? []).join(', '))
     }
   }, [])
 
@@ -650,6 +639,34 @@ export default function App() {
             : '语音拦截异常'
       const detail = data.stage === 'wake_detected' && data.detail ? `（${data.detail}）` : ''
       push('preempt_event', `[${data.device_id}] ${label}${detail}`, data)
+    })
+
+    es.addEventListener('wake_test_hit', (e) => {
+      const data = JSON.parse((e as MessageEvent).data)
+      const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      setWakeTestHits((prev) => [
+        {
+          ts,
+          device_id: data.device_id,
+          wake_word: data.wake_word,
+          timestamp_ms: data.timestamp_ms ?? null,
+          score: data.score ?? null,
+        },
+        ...prev.slice(0, 49),
+      ])
+    })
+
+    es.addEventListener('voice_status', (e) => {
+      const data = JSON.parse((e as MessageEvent).data)
+      setVoiceEngineSnap((prev) =>
+        prev
+          ? {
+              ...prev,
+              connected: !!data.kws_connected,
+              last_error: data.last_error ?? null,
+            }
+          : prev,
+      )
     })
 
     return () => es.close()
@@ -1335,25 +1352,9 @@ export default function App() {
     }
   }
 
-  const saveVoiceEngine = async () => {
-    const global_wake_words = voiceGlobalWakeText
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const asr_extra_hotwords = voiceExtraHotwordsText
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const payload: VoiceEngineSettings = {
-      ...voiceEngineForm,
-      token: voiceEngineForm.token?.trim() ? voiceEngineForm.token.trim() : null,
-      asr_remote_api_key: voiceEngineForm.asr_remote_api_key?.trim()
-        ? voiceEngineForm.asr_remote_api_key.trim()
-        : null,
-      global_wake_words,
-      asr_extra_hotwords,
-    }
-    const res = await fetch('/api/v1/system/voice-engine', {
+  const saveVoiceEngine = async (overrideSettings?: VoiceEngineSettings): Promise<boolean> => {
+    const payload = overrideSettings ?? voiceEngineForm
+    const res = await fetch('/api/v1/voice/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1362,13 +1363,22 @@ export default function App() {
       const snap: VoiceEngineSnapshot = await res.json()
       setVoiceEngineSnap(snap)
       setVoiceEngineForm(snap.settings)
-      setVoiceGlobalWakeText((snap.settings.global_wake_words ?? []).join(', '))
-      setVoiceExtraHotwordsText((snap.settings.asr_extra_hotwords ?? []).join(', '))
-      showToast('success', '系统配置已保存')
+      showToast('success', '语音服务配置已保存并应用')
+      return true
     } else {
       const err = await res.json().catch(() => ({}))
       showToast('error', `保存失败: ${err.error ?? res.status}`)
+      return false
     }
+  }
+
+  const saveVoiceAdminConfig = async (nextAdmin: XaVoiceAdminConfig): Promise<boolean> => {
+    const nextSettings: VoiceEngineSettings = {
+      ...voiceEngineForm,
+      xa_voice_admin: nextAdmin,
+    }
+    setVoiceEngineForm(nextSettings)
+    return saveVoiceEngine(nextSettings)
   }
 
   const saveServerSettings = async () => {
@@ -2588,355 +2598,26 @@ export default function App() {
                         <button type="button" className="xa-action primary" onClick={saveServerSettings}>保存地址</button>
                       </div>
                     </section>
-                    {/* Independent xa-voice Engine Card */}
-                    <div className="xa-card border bg-white space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h3 className="text-base font-semibold text-slate-900">
-                            独立语音引擎
-                          </h3>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            仅适用于音箱助手模式下的独立语音识别方案
-                          </p>
-                        </div>
-                        <span
-                          className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full font-semibold ${!voiceEngineForm.enabled
-                            ? 'bg-slate-100 text-slate-500'
-                            : voiceEngineSnap?.connected
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-amber-100 text-amber-700'
-                            }`}
-                        >
-                          <span
-                            className={`w-2 h-2 rounded-full ${!voiceEngineForm.enabled
-                              ? 'bg-slate-400'
-                              : voiceEngineSnap?.connected
-                                ? 'bg-emerald-500'
-                                : 'bg-amber-500'
-                              }`}
-                          />
-                          {!voiceEngineForm.enabled
-                            ? '未启用'
-                            : voiceEngineSnap?.connected
-                              ? '已连接'
-                              : '等待连接'}
-                        </span>
-                      </div>
-
-                      {devicesLoaded && (voiceEngineDevices.applicable !== voiceEngineDevices.total || voiceEngineDevices.total === 0) && (
-                        <Notice
-                          tone={voiceEngineDevices.applicable === 0 ? 'warning' : 'muted'}
-                          title={
-                            voiceEngineDevices.total === 0
-                              ? '尚未添加音箱，配置暂不生效'
-                              : voiceEngineDevices.applicable === 0
-                                ? '当前没有在线音箱使用独立语音识别，配置暂不生效'
-                                : `当前配置仅适用于 ${voiceEngineDevices.applicable} / ${voiceEngineDevices.total} 台音箱`
-                          }
-                          action={
-                            <button type="button" className="xa-action secondary shrink-0 w-full sm:w-auto" onClick={() => navigate('devices')}>
-                              前往设备
-                            </button>
-                          }
-                        >
-                          请确认音箱在线并启用「音箱助手」；启用后会自动切换音频上行，异常时自动回退。仍可提前保存配置。
-                        </Notice>
-                      )}
-
-                      <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={voiceEngineForm.enabled}
-                          onChange={(e) =>
-                            setVoiceEngineForm({ ...voiceEngineForm, enabled: e.target.checked })
-                          }
-                          className="w-4 h-4 accent-accent-600"
-                        />
-                        启用 xa-voice 语音网关转发
-                      </label>
-
-                      <div className="grid sm:grid-cols-2 gap-4">
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                            xa-voice WebSocket 地址
-                          </label>
-                          <input
-                            type="text"
-                            value={voiceEngineForm.url}
-                            onChange={(e) =>
-                              setVoiceEngineForm({ ...voiceEngineForm, url: e.target.value })
-                            }
-                            placeholder="ws://xa-voice:37900/ws"
-                            className="w-full font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                            鉴权 Token（可选）
-                          </label>
-                          <input
-                            type="password"
-                            value={voiceEngineForm.token ?? ''}
-                            onChange={(e) =>
-                              setVoiceEngineForm({ ...voiceEngineForm, token: e.target.value })
-                            }
-                            placeholder="留空不鉴权"
-                            className="w-full"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Exclusive Wake-Word Mode Switcher: Custom vs Pre-trained */}
-                      <div className="space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-semibold text-slate-700">唤醒词模式(唤醒成功率: 小爱同学&gt;预训练专词&gt;自定义唤醒词)</label>
-                          <div className="inline-flex rounded-md bg-slate-100 p-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'pretrained' })
-                              }
-                              aria-pressed={(voiceEngineForm.wake_mode ?? 'pretrained') === 'pretrained'}
-                              className="xa-option"
-                            >
-                              预训练专词
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'custom' })
-                              }
-                              aria-pressed={voiceEngineForm.wake_mode === 'custom'}
-                              className="xa-option"
-                            >
-                              自定义唤醒词
-                            </button>
-                          </div>
-                        </div>
-
-                        {voiceEngineForm.wake_mode === 'custom' ? (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
-                            <label className="block text-xs font-semibold text-slate-600">
-                              全局自定义唤醒词
-                            </label>
-                            <input
-                              type="text"
-                              value={voiceGlobalWakeText}
-                              onChange={(e) => setVoiceGlobalWakeText(e.target.value)}
-                              placeholder="豆包同学"
-                              className="w-full"
-                            />
-                          </div>
-                        ) : (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div>
-                                <div className="text-xs font-semibold text-slate-700">
-                                  选择预训练专词模型（openWakeWord）
-                                </div>
-                                <div className="text-[11px] text-slate-500 mt-0.5">
-                                  社区 `.onnx` 模型
-                                </div>
-                              </div>
-                              <span className="text-[11px] font-mono text-accent-700 bg-accent-50 px-2 py-0.5 rounded-md">
-                                已选 {(voiceEngineForm.oww_models ?? []).length} 个
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              {Array.from(
-                                new Set([
-                                  ...(voiceEngineSnap?.available_oww_models ?? []),
-                                  'hey_jarvis',
-                                  'alexa',
-                                  ...(voiceEngineForm.oww_models ?? []),
-                                ]),
-                              ).map((m) => {
-                                const active = (voiceEngineForm.oww_models ?? []).includes(m)
-                                const pretty = m.replace(/_/g, ' ')
-                                return (
-                                  <button
-                                    key={m}
-                                    type="button"
-                                    onClick={() => {
-                                      const cur = voiceEngineForm.oww_models ?? []
-                                      const next = active ? cur.filter((x) => x !== m) : [...cur, m]
-                                      setVoiceEngineForm({ ...voiceEngineForm, oww_models: next })
-                                    }}
-                                    aria-pressed={active}
-                                    className="xa-option xa-filter"
-                                  >
-                                    <span>{active ? '✓' : '+'}</span>
-                                    <span>{pretty}</span>
-                                  </button>
-                                )
-                              })}
-                            </div>
-                            <div className="space-y-1.5 pt-1">
-                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                                <span className="text-xs font-semibold text-slate-600">
-                                  触发阈值：{(voiceEngineForm.oww_threshold ?? 0.5).toFixed(2)}
-                                </span>
-                                <span className="text-[11px] text-slate-400">
-                                  越低越灵敏（推荐 0.40~0.55）
-                                </span>
-                              </div>
-                              <input
-                                type="range"
-                                min={0.15}
-                                max={0.85}
-                                step={0.05}
-                                value={voiceEngineForm.oww_threshold ?? 0.5}
-                                onChange={(e) =>
-                                  setVoiceEngineForm({
-                                    ...voiceEngineForm,
-                                    oww_threshold: Number(e.target.value),
-                                  })
-                                }
-                                className="w-full min-w-0 accent-accent-600 cursor-pointer"
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {voiceEngineSnap?.last_error && voiceEngineForm.enabled && (
-                        <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200/70 rounded-md px-3.5 py-2">
-                          连接提示：{voiceEngineSnap.last_error}
-                        </div>
-                      )}
-
-                      {voiceEngineSnap && voiceEngineSnap.active_uplinks.length > 0 && (
-                        <div className="rounded-md bg-slate-50 border border-slate-200/70 p-3 space-y-1.5">
-                          <div className="text-[11px] font-semibold text-slate-500">
-                            活跃音频上行流（{voiceEngineSnap.active_uplinks.length}）
-                          </div>
-                          {voiceEngineSnap.active_uplinks.map((u) => (
-                            <div
-                              key={u.device_id}
-                              className="flex items-center justify-between text-xs font-mono text-slate-700"
-                            >
-                              <span>
-                                {u.device_id} · {u.sample_rate}Hz {u.channels}ch {u.format}
-                              </span>
-                              <span className="text-accent-600 font-semibold">
-                                {u.frames_forwarded} frames
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* ASR Engine Selector: Local Hotwords vs SenseVoice FP32 vs Remote OpenAI-compatible API */}
-                      <div className="space-y-3 pt-4 border-t border-slate-100">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-semibold text-slate-700">语音转文字引擎 (ASR)</label>
-                          <div className="inline-flex flex-wrap rounded-md bg-slate-100 p-1 gap-0.5">
-                            {(
-                              [
-                                { id: 'local_hotwords', label: '本地热词增强 (Zipformer-zh)' },
-                                { id: 'local_sensevoice', label: '本地 SenseVoice (FP32)' },
-                                { id: 'remote', label: '远端 ASR API' },
-                              ] as const
-                            ).map((opt) => (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                onClick={() =>
-                                  setVoiceEngineForm({ ...voiceEngineForm, asr_mode: opt.id })
-                                }
-                                aria-pressed={(voiceEngineForm.asr_mode ?? 'local_hotwords') === opt.id}
-                                className="xa-option"
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {(voiceEngineForm.asr_mode ?? 'local_hotwords') === 'remote' ? (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
-                            <div className="text-[11px] text-slate-500">
-                              支持使用 OpenAI <code className="font-mono">/v1/audio/transcriptions</code> 格式的接口（如 SiliconFlow、OpenAI Whisper、Groq 或自建 Faster-Whisper / FunASR 服务）；请求失败时自动回退本地 ASR。
-                            </div>
-                            <div className="grid sm:grid-cols-2 gap-3">
-                              <div className="sm:col-span-2">
-                                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                  远端 ASR 接口地址
-                                </label>
-                                <input
-                                  type="text"
-                                  value={voiceEngineForm.asr_remote_url ?? ''}
-                                  onChange={(e) =>
-                                    setVoiceEngineForm({
-                                      ...voiceEngineForm,
-                                      asr_remote_url: e.target.value,
-                                    })
-                                  }
-                                  placeholder="https://api.siliconflow.cn/v1/audio/transcriptions"
-                                  className="w-full font-mono"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                  API Key（Bearer Token）
-                                </label>
-                                <input
-                                  type="password"
-                                  value={voiceEngineForm.asr_remote_api_key ?? ''}
-                                  onChange={(e) =>
-                                    setVoiceEngineForm({
-                                      ...voiceEngineForm,
-                                      asr_remote_api_key: e.target.value,
-                                    })
-                                  }
-                                  placeholder="sk-..."
-                                  className="w-full font-mono"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                  模型名称
-                                </label>
-                                <input
-                                  type="text"
-                                  value={voiceEngineForm.asr_remote_model ?? ''}
-                                  onChange={(e) =>
-                                    setVoiceEngineForm({
-                                      ...voiceEngineForm,
-                                      asr_remote_model: e.target.value,
-                                    })
-                                  }
-                                  placeholder="FunAudioLLM/SenseVoiceSmall"
-                                  className="w-full font-mono"
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
-                            <label className="block text-xs font-semibold text-slate-600">
-                              额外 ASR 热词（逗号分隔；已启用技能的关键词会自动同步加权，无需重复填写）
-                            </label>
-                            <input
-                              type="text"
-                              value={voiceExtraHotwordsText}
-                              onChange={(e) => setVoiceExtraHotwordsText(e.target.value)}
-                              placeholder="日程, 台式机, 播放, 哈基米"
-                              className="w-full"
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="xa-actions">
-                        <button
-                          onClick={saveVoiceEngine}
-                          className="xa-action"
-                        >
-                          保存语音引擎配置
-                        </button>
-                      </div>
-                    </div>
+                    {/* Global Voice Services Card */}
+                    <VoiceServicesCard
+                      snap={voiceEngineSnap}
+                      form={voiceEngineForm}
+                      onChange={setVoiceEngineForm}
+                      onSave={async () => {
+                        await saveVoiceEngine()
+                      }}
+                      onReset={() => {
+                        if (voiceEngineSnap) setVoiceEngineForm(voiceEngineSnap.settings)
+                      }}
+                      onOpenAdmin={() => setShowVoiceAdminModal(true)}
+                      devices={devices}
+                      devicesLoaded={devicesLoaded}
+                      applicableCount={voiceEngineDevices.applicable}
+                      onNavigateDevices={() => navigate('devices')}
+                      speakerServerUrl={speakerServerUrl}
+                      toast={showToast}
+                      adminRefreshKey={voiceAdminRefreshKey}
+                    />
 
                     <div className="xa-card border bg-white space-y-4">
                       <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
@@ -3441,7 +3122,20 @@ export default function App() {
           })}
         </nav>
 
-        {updates.prompt && <UpdateDialog model={updates} voice={!!voiceEngineSnap?.settings?.enabled} host={setDialogHost} copy={copyCommand} serverUrl={agentServerUrl} toast={showToast} />}
+        {updates.prompt && <UpdateDialog model={updates} voice={voiceEngineSnap?.settings?.input_mode === 'custom'} host={setDialogHost} copy={copyCommand} serverUrl={agentServerUrl} toast={showToast} />}
+        {showVoiceAdminModal && (
+          <XaVoiceAdminModal
+            adminConfig={voiceEngineForm.xa_voice_admin}
+            onAdminConfigChange={saveVoiceAdminConfig}
+            devices={devices}
+            wakeTestHits={wakeTestHits}
+            onClearWakeTestHits={() => setWakeTestHits([])}
+            onMutated={() => setVoiceAdminRefreshKey((k) => k + 1)}
+            onDismiss={() => setShowVoiceAdminModal(false)}
+            onHostChange={setDialogHost}
+            toast={showToast}
+          />
+        )}
         {/* Add Speaker Modal (Cloud Accounts & Agent Setup) */}
         {showAddModal && (() => {
           const scriptUrl = buildInstallScriptUrl()
