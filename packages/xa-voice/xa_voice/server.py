@@ -1,20 +1,31 @@
-"""Async WebSocket server for xa-voice matching xa-server VoiceEngineBridge."""
+"""xa-voice main entrypoint: 4 dedicated Wyoming TCP servers + HTTP Management API.
+
+Starts with ZERO models loaded and ZERO heavy ML libraries imported.
+Ports:
+- XA_VOICE_HTTP_PORT (default 37900): HTTP/1.1 Management API
+- XA_VOICE_KWS_PORT  (default 10400): Wyoming Wake Word (KWS)
+- XA_VOICE_VAD_PORT  (default 10700): Wyoming VAD (Silero)
+- XA_VOICE_ASR_PORT  (default 10300): Wyoming ASR
+- XA_VOICE_TTS_PORT  (default 10200): Wyoming TTS
+"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import uuid
+import signal
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-import websockets
-from websockets.asyncio.server import ServerConnection
-
-from .pipeline import DeviceVoiceSession, ModelPaths, PipelineEvent, SherpaBackend
-from .protocol import UplinkFormat, decode_uplink_frame
+from .http_api import HttpManagementServer
+from .model_manager import ModelManager
+from .wyoming_server import (
+    AsrWyomingServer,
+    KwsWyomingServer,
+    TtsWyomingServer,
+    VadWyomingServer,
+)
 
 logging.basicConfig(
     level=os.getenv("XA_VOICE_LOG_LEVEL", "INFO"),
@@ -23,221 +34,150 @@ logging.basicConfig(
 logger = logging.getLogger("xa_voice.server")
 
 
-class XaVoiceServer:
+@dataclass
+class XaVoiceConfig:
+    host: str = "0.0.0.0"
+    http_port: int = 37900
+    kws_port: int = 10400
+    vad_port: int = 10700
+    asr_port: int = 10300
+    tts_port: int = 10200
+    models_dir: Path = Path("./models")
+    builtin_dir: Path = Path("/opt/xa-voice/builtin")
+    threads: int = 2
+    token: str | None = None
+    build_flavor: str = "oss"
+    preload_models: tuple[str, ...] = ()
+
+    @classmethod
+    def from_env(cls) -> XaVoiceConfig:
+        raw_preload = os.getenv("XA_VOICE_PRELOAD_MODELS", "kws-wenetspeech-3.3m,vad-silero")
+        preload_models = tuple(m.strip() for m in raw_preload.split(",") if m.strip())
+        return cls(
+            host=os.getenv("XA_VOICE_HOST", "0.0.0.0"),
+            http_port=int(os.getenv("XA_VOICE_HTTP_PORT", os.getenv("XA_VOICE_PORT", "37900"))),
+            kws_port=int(os.getenv("XA_VOICE_KWS_PORT", "10400")),
+            vad_port=int(os.getenv("XA_VOICE_VAD_PORT", "10700")),
+            asr_port=int(os.getenv("XA_VOICE_ASR_PORT", "10300")),
+            tts_port=int(os.getenv("XA_VOICE_TTS_PORT", "10200")),
+            models_dir=Path(os.getenv("XA_VOICE_MODELS_DIR", "./models")),
+            builtin_dir=Path(os.getenv("XA_VOICE_BUILTIN_DIR", "/opt/xa-voice/builtin")),
+            threads=max(1, int(os.getenv("XA_VOICE_THREADS", "2"))),
+            token=(os.getenv("XA_VOICE_TOKEN") or "").strip() or None,
+            build_flavor=os.getenv("XA_VOICE_BUILD_FLAVOR", "oss").strip() or "oss",
+            preload_models=preload_models,
+        )
+
+
+class XaVoiceApp:
+    """Supervises all 4 Wyoming capability servers and the HTTP Management API."""
+
     def __init__(
         self,
-        backend: SherpaBackend,
-        token: str | None = None,
+        config: XaVoiceConfig | None = None,
+        *,
+        manager: ModelManager | None = None,
     ) -> None:
-        self.backend = backend
-        self.token = (token or "").strip() or None
-        self.sessions: dict[str, DeviceVoiceSession] = {}
+        self.config = config or XaVoiceConfig.from_env()
+        self.manager = manager or ModelManager(
+            models_root=self.config.models_dir,
+            builtin_root=self.config.builtin_dir,
+            num_threads=self.config.threads,
+            build_flavor=self.config.build_flavor,
+        )
+        self.kws = KwsWyomingServer(self.manager, host=self.config.host, port=self.config.kws_port)
+        self.vad = VadWyomingServer(self.manager, host=self.config.host, port=self.config.vad_port)
+        self.asr = AsrWyomingServer(self.manager, host=self.config.host, port=self.config.asr_port)
+        self.tts = TtsWyomingServer(self.manager, host=self.config.host, port=self.config.tts_port)
+        self.http: HttpManagementServer | None = None
 
-    def _check_auth(self, conn: ServerConnection) -> bool:
-        if not self.token:
-            return True
-        auth = conn.request.headers.get("Authorization", "") if conn.request else ""
-        return auth == f"Bearer {self.token}"
+    @property
+    def ports(self) -> dict[str, int]:
+        return {
+            "http": self.http.port if self.http else self.config.http_port,
+            "kws": self.kws.port,
+            "vad": self.vad.port,
+            "asr": self.asr.port,
+            "tts": self.tts.port,
+        }
 
-    async def handle_connection(self, conn: ServerConnection) -> None:
-        if not self._check_auth(conn):
-            logger.warning("rejecting unauthorized xa-server connection")
-            await conn.close(code=4001, reason="unauthorized")
-            return
+    async def start(self) -> dict[str, int]:
+        await self.kws.start()
+        await self.vad.start()
+        await self.asr.start()
+        await self.tts.start()
+        wyoming_ports = {
+            "kws": self.kws.port,
+            "vad": self.vad.port,
+            "asr": self.asr.port,
+            "tts": self.tts.port,
+        }
+        self.http = HttpManagementServer(
+            self.manager,
+            host=self.config.host,
+            port=self.config.http_port,
+            token=self.config.token,
+            wyoming_ports=wyoming_ports,
+        )
+        await self.http.start()
+        for mid in self.config.preload_models:
+            if not self.manager.resolve_active_version(mid):
+                logger.info("skip preload %s (not installed)", mid)
+                continue
+            try:
+                await self.manager.load_model(mid)
+                logger.info("preloaded model: %s", mid)
+            except Exception as exc:
+                logger.warning("failed to preload model %s: %s", mid, exc)
+        loaded = self.manager.loaded_model_ids()
+        logger.info(
+            "xa-voice ready (%d models loaded: %s): http=%d kws=%d vad=%d asr=%d tts=%d",
+            len(loaded),
+            ",".join(loaded) or "none",
+            self.http.port,
+            self.kws.port,
+            self.vad.port,
+            self.asr.port,
+            self.tts.port,
+        )
+        return self.ports
 
-        peer = conn.remote_address
-        logger.info("xa-server connected from %s", peer)
+    async def stop(self) -> None:
+        if self.http is not None:
+            await self.http.stop()
+        await asyncio.gather(
+            self.kws.stop(),
+            self.vad.stop(),
+            self.asr.stop(),
+            self.tts.stop(),
+        )
+        # Release any loaded models cleanly on shutdown
+        for mid in list(self.manager.loaded_model_ids()):
+            try:
+                await self.manager.unload_model(mid, wait_timeout=2.0)
+            except Exception:
+                pass
+
+
+async def _run_forever() -> None:
+    app = XaVoiceApp()
+    await app.start()
+    stop_evt = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            await conn.send(
-                json.dumps(
-                    {
-                        "type": "engine_info",
-                        "available_oww_models": self.backend.available_oww_models(),
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            async for message in conn:
-                if isinstance(message, str):
-                    await self._handle_text(conn, message)
-                elif isinstance(message, bytes):
-                    await self._handle_binary(conn, message)
-        except websockets.exceptions.ConnectionClosed:
+            loop.add_signal_handler(sig, stop_evt.set)
+        except NotImplementedError:
             pass
-        finally:
-            logger.info("xa-server disconnected from %s", peer)
-            self.sessions.clear()
-
-    async def _handle_text(self, conn: ServerConnection, raw: str) -> None:
-        try:
-            msg = json.loads(raw)
-        except json.JSONDecodeError:
-            logger.warning("ignoring malformed JSON from xa-server")
-            return
-
-        msg_type = msg.get("type")
-        if msg_type == "sync_wake_words":
-            global_words = [str(w) for w in msg.get("global", [])]
-            skill_routes: list[tuple[str, list[str]]] = []
-            for item in msg.get("skills", []):
-                sid = str(item.get("skill_id", "")).strip()
-                words = [str(w) for w in item.get("wake_words", [])]
-                if sid and words:
-                    skill_routes.append((sid, words))
-            if "wake_mode" in msg and msg.get("wake_mode"):
-                self.backend.set_wake_mode(str(msg["wake_mode"]))
-            if any(
-                k in msg
-                for k in (
-                    "asr_mode",
-                    "asr_hotwords",
-                    "asr_remote_url",
-                    "asr_remote_api_key",
-                    "asr_remote_model",
-                )
-            ):
-                await asyncio.to_thread(
-                    self.backend.configure_asr,
-                    msg.get("asr_mode"),
-                    msg.get("asr_hotwords"),
-                    msg.get("asr_remote_url"),
-                    msg.get("asr_remote_api_key"),
-                    msg.get("asr_remote_model"),
-                )
-            count = await asyncio.to_thread(
-                self.backend.reload_keywords, global_words, skill_routes
-            )
-            if "oww_models" in msg or "oww_threshold" in msg:
-                oww_models = msg.get("oww_models")
-                if oww_models is not None:
-                    oww_models = [str(m) for m in oww_models]
-                oww_threshold = msg.get("oww_threshold")
-                if oww_threshold is not None:
-                    oww_threshold = float(oww_threshold)
-                await asyncio.to_thread(self.backend.configure_oww, oww_models, oww_threshold)
-                await conn.send(
-                    json.dumps(
-                        {
-                            "type": "engine_info",
-                            "available_oww_models": self.backend.available_oww_models(),
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            for sess in self.sessions.values():
-                sess.reset_kws()
-            logger.info("synced %d wake word(s) across %d active session(s)", count, len(self.sessions))
-
-        elif msg_type == "uplink_start":
-            device_id = str(msg.get("device_id", "")).strip()
-            if not device_id:
-                return
-            fmt = UplinkFormat(
-                sample_rate=int(msg.get("sample_rate", 16000)),
-                channels=int(msg.get("channels", 1)),
-                fmt=str(msg.get("format", "S16_LE")),
-                s32_shift=int(msg.get("s32_shift", 0)),
-            )
-            self.sessions[device_id] = DeviceVoiceSession(
-                device_id=device_id,
-                fmt=fmt,
-                backend=self.backend,
-            )
-            logger.info(
-                "started voice pipeline for device=%s (%dHz %dch %s shift=%d)",
-                device_id,
-                fmt.sample_rate,
-                fmt.channels,
-                fmt.fmt,
-                fmt.s32_shift,
-            )
-
-        elif msg_type == "uplink_stop":
-            device_id = str(msg.get("device_id", "")).strip()
-            if device_id in self.sessions:
-                del self.sessions[device_id]
-                logger.info("stopped voice pipeline for device=%s", device_id)
-
-    async def _handle_binary(self, conn: ServerConnection, raw: bytes) -> None:
-        try:
-            frame = decode_uplink_frame(raw)
-        except ValueError as err:
-            logger.debug("dropping invalid uplink binary frame: %s", err)
-            return
-
-        sess = self.sessions.get(frame.device_id)
-        if sess is None:
-            return
-
-        events = await asyncio.to_thread(sess.feed_pcm_bytes, frame.payload)
-        for evt in events:
-            await self._send_event(conn, evt)
-
-    async def _send_event(self, conn: ServerConnection, evt: PipelineEvent) -> None:
-        if evt.kind == "wake_detected":
-            payload: dict[str, Any] = {
-                "type": "wake_detected",
-                "device_id": evt.device_id,
-                "wake_word": evt.wake_word,
-                "target_skill": evt.target_skill,
-            }
-            logger.info(
-                "wake_detected device=%s wake_word=%s target_skill=%s",
-                evt.device_id,
-                evt.wake_word,
-                evt.target_skill,
-            )
-            await conn.send(json.dumps(payload, ensure_ascii=False))
-        elif evt.kind == "listen_ended":
-            payload = {
-                "type": "listen_ended",
-                "device_id": evt.device_id,
-                "reason": evt.text or "timeout",
-                "wake_word": evt.wake_word,
-            }
-            logger.info(
-                "listen_ended device=%s reason=%s wake_word=%s",
-                evt.device_id,
-                payload["reason"],
-                evt.wake_word,
-            )
-            await conn.send(json.dumps(payload, ensure_ascii=False))
-        elif evt.kind == "transcript":
-            payload = {
-                "type": "transcript",
-                "device_id": evt.device_id,
-                "dialog_id": f"xv-{uuid.uuid4()}",
-                "text": evt.text,
-                "wake_word": evt.wake_word,
-                "target_skill": evt.target_skill,
-            }
-            logger.info(
-                "transcript device=%s wake_word=%s target_skill=%s text=%s",
-                evt.device_id,
-                evt.wake_word,
-                evt.target_skill,
-                evt.text,
-            )
-            await conn.send(json.dumps(payload, ensure_ascii=False))
-
-
-async def run_server() -> None:
-    host = os.getenv("XA_VOICE_HOST", "0.0.0.0")
-    port = int(os.getenv("XA_VOICE_PORT", "37900"))
-    models_root = Path(os.getenv("XA_VOICE_MODELS_DIR", "./models"))
-    threads = int(os.getenv("XA_VOICE_THREADS", "2"))
-    token = os.getenv("XA_VOICE_TOKEN", "")
-
-    backend = SherpaBackend(ModelPaths.from_root(models_root), num_threads=threads)
-    server = XaVoiceServer(backend=backend, token=token)
-
-    logger.info("xa-voice WebSocket server listening on ws://%s:%d/ws", host, port)
-    async with websockets.serve(server.handle_connection, host, port, max_size=2 * 1024 * 1024):
-        await asyncio.Future()
+    try:
+        await stop_evt.wait()
+    finally:
+        logger.info("shutting down xa-voice...")
+        await app.stop()
 
 
 def main() -> None:
-    asyncio.run(run_server())
+    asyncio.run(_run_forever())
 
 
 if __name__ == "__main__":

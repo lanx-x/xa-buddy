@@ -27,21 +27,27 @@ services:
       context: ./packages/xa-voice
       target: voice-runtime
     ports:
-      - "127.0.0.1:${XA_VOICE_PORT:-37900}:37900"
+      - "127.0.0.1:${XA_VOICE_HTTP_PORT:-37900}:37900"
+      - "127.0.0.1:${XA_VOICE_KWS_PORT:-10400}:10400"
+      - "127.0.0.1:${XA_VOICE_VAD_PORT:-10700}:10700"
+      - "127.0.0.1:${XA_VOICE_ASR_PORT:-10300}:10300"
+      - "127.0.0.1:${XA_VOICE_TTS_PORT:-10200}:10200"
     volumes:
       - ./packages/xa-voice/xa_voice:/app/xa_voice:ro
+      - ./packages/xa-voice/catalog.json:/app/catalog.json:ro
       - ./packages/xa-voice/download_models.py:/app/download_models.py:ro
       - ./packages/xa-voice/models:/models
     environment:
       - PYTHONDONTWRITEBYTECODE=1
       - PYTHONUNBUFFERED=1
+      - XA_VOICE_HTTP_PORT=37900
+      - XA_VOICE_KWS_PORT=10400
+      - XA_VOICE_VAD_PORT=10700
+      - XA_VOICE_ASR_PORT=10300
+      - XA_VOICE_TTS_PORT=10200
+      - XA_VOICE_MODELS_DIR=/models
+      - XA_VOICE_BUILTIN_DIR=/opt/xa-voice/builtin
       - XA_VOICE_TOKEN
       - XA_VOICE_THREADS=${XA_VOICE_THREADS:-2}
-      - XA_VOICE_GAIN_DB
-      - XA_VOICE_KWS_SCORE
-      - XA_VOICE_KWS_THRESHOLD
-      - XA_VOICE_OWW_MODELS
-      - XA_VOICE_OWW_THRESHOLD
-      - XA_VOICE_ASR_LANGUAGE
       - XA_VOICE_LOG_LEVEL
       - TZ=Asia/Shanghai

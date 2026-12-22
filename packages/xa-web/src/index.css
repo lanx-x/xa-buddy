@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 /* DSM-inspired neutral panels and blue controls. */
 @theme {
@@ -386,6 +387,15 @@ aside.xa-sidebar > div { border-color: var(--divider); }
   box-shadow: none;
 }
 .xa-content .xa-card:not(.border-l-4) { padding: 14px 16px; }
+.xa-model-downloading {
+  --voice-fill: color-mix(in srgb, var(--field-ring) 14%, transparent);
+  background-image: linear-gradient(var(--voice-fill), var(--voice-fill));
+  background-repeat: no-repeat;
+  color: var(--field-label);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .xa-model-downloading { transition: background-size 450ms linear; }
+}
 .xa-content .xa-policy > .xa-card {
   border-radius: 4px;
   padding: 16px;

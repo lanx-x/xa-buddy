@@ -345,6 +345,7 @@ impl AlsaUplinkInput {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_observer(mut self, observer: Arc<dyn AlsaCaptureObserver>) -> Self {
         self.observer = Some(observer);
         self
@@ -1063,6 +1064,7 @@ impl SpeakerPlatform for GenericLinuxPlatform {
             sn: None,
             firmware_version: None,
             mic_muted: None,
+            volume: None,
             echo_probe: None,
         }
     }

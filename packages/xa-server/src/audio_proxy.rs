@@ -180,8 +180,26 @@ impl AudioProxy {
         })
     }
     pub fn register(&self, source: Source, media: bool) -> Result<(String, Option<Lease>)> {
+        let ttl = (!media).then_some(TTL);
+        self.register_with_ttl(source, ttl)
+    }
+
+    /// Registers a server-bound audio source with an explicit TTL (used for Cloud TTS
+    /// `Source::Bytes` clips so audio stays reachable across estimated playback duration
+    /// + grace window, then is automatically swept by the background reaper).
+    pub fn register_with_ttl(
+        &self,
+        source: Source,
+        ttl: Option<Duration>,
+    ) -> Result<(String, Option<Lease>)> {
         if let Source::Remote(url, true) = &source {
             return Ok((url.to_string(), None));
+        }
+        if let Source::Bytes { content_type, .. } = &source {
+            ensure!(
+                content_type.to_ascii_lowercase().starts_with("audio/"),
+                "invalid audio bytes content-type: {content_type}"
+            );
         }
         let configured = self.base.read().unwrap_or_else(|e| e.into_inner()).clone();
         let base = configured
@@ -198,7 +216,7 @@ impl AudioProxy {
             token.clone(),
             Route {
                 source,
-                expires: (!media).then(|| Instant::now() + TTL),
+                expires: ttl.map(|d| Instant::now() + d),
                 context: xa_log::current(),
             },
         );
@@ -212,6 +230,39 @@ impl AudioProxy {
                 token,
             }),
         ))
+    }
+
+    /// Purges all expired routes immediately and returns the number removed.
+    pub fn sweep_expired(&self) -> usize {
+        let mut routes = self.routes.lock().unwrap();
+        let before = routes.len();
+        routes.retain(|_, r| r.expires.is_none_or(|end| end > Instant::now()));
+        before.saturating_sub(routes.len())
+    }
+
+    /// Spawns a periodic background task that sweeps expired `Source::Bytes` / reply routes
+    /// even when the server is idle.
+    pub fn spawn_expiry_reaper(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let swept = proxy.sweep_expired();
+                        if swept > 0 {
+                            tracing::debug!(swept, "swept expired audio proxy routes");
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn set_base(&self, base: Option<String>) -> Result<()> {
@@ -600,6 +651,40 @@ mod tests {
             "bcd"
         );
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn bytes_content_type_validated_and_expired_routes_swept() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let proxy = AudioProxy::new(addr, Some(test_base(addr))).unwrap();
+        // Non-audio content-type rejected
+        assert!(proxy
+            .register_with_ttl(
+                Source::Bytes {
+                    bytes: Bytes::from_static(b"<html></html>"),
+                    content_type: "text/html".into(),
+                },
+                Some(Duration::from_secs(10)),
+            )
+            .is_err());
+
+        // Short TTL audio/wav route is automatically reclaimed by sweep_expired
+        let (url, _lease) = proxy
+            .register_with_ttl(
+                Source::Bytes {
+                    bytes: Bytes::from_static(b"RIFF....WAVE"),
+                    content_type: "audio/wav".into(),
+                },
+                Some(Duration::from_millis(20)),
+            )
+            .unwrap();
+        let token = url.rsplit('/').next().unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(proxy.sweep_expired(), 1);
+        assert_eq!(
+            proxy.serve(token, Method::GET, HeaderMap::new()).await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     fn test_base(addr: SocketAddr) -> String {

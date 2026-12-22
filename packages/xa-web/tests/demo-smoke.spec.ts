@@ -15,7 +15,7 @@ for (const theme of ['light', 'dark']) {
     await page.goto('./')
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     const status = page.getByText('麦克风状态', { exact: true }).first().locator('..')
-    await expect(status).toContainText('待机')
+    await expect(status).toContainText('监听唤醒词')
     await page.evaluate(() => {
       const fetch = window.fetch.bind(window)
       window.fetch = async (input, init) => {
@@ -23,12 +23,13 @@ for (const theme of ['light', 'dark']) {
         if (input !== '/api/v1/devices') return response
         const devices = await response.json()
         const state = document.body.dataset.mic
-        devices[0].mic_recording = state === 'recording' || state === 'muted'
-        devices[0].mic_muted = state === 'muted'
+        devices[0].mic_recording = state === 'recording'
+        devices[0].mic_muted = state === 'muted' ? true : false
+        devices[0].voice_interaction_state = state
         return Response.json(devices)
       }
     })
-    for (const [state, label] of [['recording', '录音中'], ['muted', '禁用'], ['idle', '待机']]) {
+    for (const [state, label] of [['recording', '录音中'], ['muted', '已禁用'], ['idle', '监听唤醒词']]) {
       await page.evaluate(s => { document.body.dataset.mic = s }, state)
       await expect(status).toContainText(label)
     }

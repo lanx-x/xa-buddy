@@ -123,6 +123,8 @@ export function installDemoMock() {
       firmware_version: '1.94.13',
       mic_muted: false,
       mic_recording: false,
+      voice_interaction_state: 'idle',
+      voice_audio_uploading: false,
       sn: 'DEMO/00001',
       vendor: 'xiaomi',
       has_agent: true,
@@ -216,28 +218,391 @@ export function installDemoMock() {
     default_device_id: 'lx06-demo001',
   }
   let serverSettings: ServerSettings = { speaker_server_url: 'http://192.168.1.10:37890' }
+  let wakeTestEndsAt = 0
+  let wakeHitTimer: number | undefined
+  const demoSpeakerCounts: Record<string, number> = {
+    'tts-vits-zh-aishell3': 174,
+    'tts-kokoro-multi-lang-v1_1': 103,
+    'tts-vits-zh-hf-fanchen-c': 187,
+    'tts-vits-zh-ll': 5,
+  }
   let voiceEngineSnap: VoiceEngineSnapshot = {
     settings: {
-      enabled: false,
-      url: 'ws://xa-voice:37900/ws',
-      token: null,
-      wake_mode: 'pretrained',
-      global_wake_words: ['你好小伴'],
-      oww_models: ['hey_jarvis'],
-      oww_threshold: 0.5,
-      asr_mode: 'local_sensevoice',
-      asr_extra_hotwords: ['小爱搭子', '打开书房灯'],
-      asr_remote_url: '',
-      asr_remote_api_key: null,
-      asr_remote_model: '',
-      default_tts_voice: 'zh-CN-XiaoxiaoNeural',
-      default_tts_speed: 1.0,
+      schema_version: 2,
+      input_mode: 'factory',
+      kws: {
+        endpoint: 'tcp://xa-voice:10400',
+        enabled_wake_words: ['text:demo0001'],
+        wake_word_skills: {},
+      },
+      vad: {
+        provider: 'xa_voice',
+        endpoint: 'tcp://xa-voice:10700',
+        wait_speech_timeout_sec: 5,
+        max_record_sec: 30,
+      },
+      asr: {
+        provider: 'wyoming',
+        endpoint: 'tcp://xa-voice:10300',
+        api_key: null,
+        model: 'asr-sensevoice-small',
+        language: 'zh',
+        requires_external_vad: true,
+      },
+      tts: {
+        provider: 'factory',
+        endpoint: 'tcp://xa-voice:10200',
+        api_key: null,
+        model: 'tts-1',
+        voice: 'tts-vits-zh-aishell3',
+        speaker: '0',
+        speed: 1.0,
+        fallback_to_factory: true,
+        send_speed_extension: false,
+      },
+      xa_voice_admin: {
+        url: 'http://xa-voice:37900',
+        token: null,
+      },
+      interaction: {
+        wake_sound: true,
+        wake_reply: true,
+        wake_reply_text: '我在',
+        wake_led: true,
+        continuous_dialog: false,
+        allow_barge_in: true,
+      },
     },
     connected: false,
     last_error: null,
+    legacy_config_reset: false,
     active_uplinks: [],
-    available_oww_models: ['alexa', 'hey_jarvis'],
+    wake_conflicts: [],
+    wake_test: null,
   }
+
+  let demoXaVoiceModels = [
+    {
+      id: 'kws-wenetspeech-3.3m',
+      kind: 'kws',
+      name: 'Sherpa-ONNX WenetSpeech 3.3M',
+      description: '中文自定义文本唤醒词（INT8，CPU 实时推理）',
+      catalog_version: '2024-01-01',
+      languages: ['zh'],
+      delivery: 'builtin_oss_only',
+      download_bytes: 16500000,
+      disk_bytes: 5025604,
+      license: 'Apache-2.0 (model metadata)',
+      commercial_use: 'gated',
+      notice: '镜像唯一预置模型，默认不加载。',
+      compatible: true,
+      disk_state: 'update_available',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: true,
+      active_version: '2024-01-01',
+      active_source: 'builtin',
+      previous_version: null as string | null,
+      has_builtin: true,
+      latest_version: '2025-03-15',
+      update_available: true,
+      actual_disk_bytes: 5025604,
+      is_active_for_kind: true,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'kws-zh-en-3m',
+      kind: 'kws',
+      name: 'Sherpa-ONNX Zipformer zh-en 3M',
+      description: '中英双语自定义文本唤醒词（chunk-16 INT8）',
+      catalog_version: '2025-12-20',
+      languages: ['zh', 'en'],
+      delivery: 'on_demand',
+      download_bytes: 32885699,
+      disk_bytes: 8900000,
+      license: 'Upstream unspecified',
+      commercial_use: 'gated',
+      notice: '按需下载',
+      compatible: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2025-12-20',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: false,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'vad-silero',
+      kind: 'vad',
+      name: 'Silero VAD',
+      description: '轻量级 CPU 语音活动检测模型',
+      catalog_version: '5.0',
+      languages: ['mul'],
+      delivery: 'on_demand',
+      download_bytes: 643854,
+      disk_bytes: 643854,
+      license: 'MIT',
+      commercial_use: 'allowed',
+      notice: 'MIT',
+      compatible: true,
+      disk_state: 'installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: true,
+      active_version: '5.0',
+      active_source: 'downloaded',
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '5.0',
+      update_available: false,
+      actual_disk_bytes: 643854,
+      is_active_for_kind: true,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'asr-sensevoice-small',
+      kind: 'asr',
+      name: 'SenseVoice Small INT8',
+      description: '中英日韩粤多语言离线语音识别',
+      catalog_version: '2024-07-17',
+      languages: ['zh', 'en'],
+      delivery: 'on_demand',
+      download_bytes: 240000000,
+      disk_bytes: 239549735,
+      license: 'FunASR v1.1',
+      commercial_use: 'conditional_attribution',
+      notice: 'FunASR v1.1',
+      compatible: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2024-07-17',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: true,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'asr-zipformer-zh',
+      kind: 'asr',
+      name: 'Zipformer-zh INT8（支持热词）',
+      description: '中文离线语音识别，支持动态热词增强',
+      catalog_version: '2023-06-15',
+      languages: ['zh'],
+      delivery: 'on_demand',
+      download_bytes: 120000000,
+      disk_bytes: 116146425,
+      license: 'Apache-2.0 code',
+      commercial_use: 'gated',
+      notice: '支持热词增强',
+      compatible: true,
+      recommended: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2023-06-15',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: false,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'tts-vits-zh-aishell3',
+      kind: 'tts',
+      name: 'VITS AISHELL-3（轻量多音色中文）',
+      description: '174 说话人轻量中文 CPU TTS',
+      catalog_version: '2024-04-08',
+      languages: ['zh'],
+      delivery: 'on_demand',
+      download_bytes: 31559701,
+      disk_bytes: 32500000,
+      license: 'AISHELL-3 Apache-2.0',
+      commercial_use: 'gated_pending_package_license',
+      notice: '按需下载',
+      compatible: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2024-04-08',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: true,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'tts-matcha-zh-baker',
+      kind: 'tts',
+      name: 'Matcha zh-baker（仅非商用个人）',
+      description: '自然女声中文 CPU TTS（仅非商用）',
+      catalog_version: '2024-05-02',
+      languages: ['zh'],
+      delivery: 'on_demand_non_commercial',
+      download_bytes: 129331988,
+      disk_bytes: 155000000,
+      license: 'DataBaker Non-Commercial',
+      commercial_use: 'prohibited',
+      notice: '仅限非商用个人使用',
+      compatible: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2024-05-02',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: false,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'tts-kokoro-multi-lang-v1_1',
+      kind: 'tts',
+      name: 'Kokoro v1.1-zh (INT8 · 103 音色)',
+      description: '高质量中英双语多音色 CPU TTS（103 个说话人，24kHz 自然音质）',
+      catalog_version: '1.1',
+      languages: ['zh', 'en'],
+      delivery: 'on_demand',
+      download_bytes: 147052523,
+      disk_bytes: 220000000,
+      license: 'Apache-2.0',
+      commercial_use: 'allowed',
+      notice: '103 个中英双语说话人（sid 0..102），INT8 量化版适合 CPU 实时合成。',
+      compatible: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '1.1',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: false,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'tts-vits-zh-hf-fanchen-c',
+      kind: 'tts',
+      name: 'VITS-ZH-HF-Fanchen-C (187 音色)',
+      description: '超多中文音色 VITS CPU TTS（187 个说话人，推理极快）',
+      catalog_version: '2024-05-02',
+      languages: ['zh'],
+      delivery: 'on_demand',
+      download_bytes: 119326431,
+      disk_bytes: 165000000,
+      license: 'Apache-2.0',
+      commercial_use: 'allowed',
+      notice: '187 个中文说话人（sid 0..186），兼顾音质与低 CPU 延迟。',
+      compatible: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2024-05-02',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: false,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+    {
+      id: 'tts-vits-zh-ll',
+      kind: 'tts',
+      name: 'VITS-ZH-LL (5 音色)',
+      description: '精选 5 音色中文 VITS CPU TTS（音质稳定）',
+      catalog_version: '2024-05-02',
+      languages: ['zh'],
+      delivery: 'on_demand',
+      download_bytes: 118810709,
+      disk_bytes: 165000000,
+      license: 'Apache-2.0',
+      commercial_use: 'allowed',
+      notice: '5 个精选中文说话人（sid 0..4）。',
+      compatible: true,
+      recommended: true,
+      disk_state: 'not_installed',
+      runtime_state: 'unloaded',
+      error: null as string | null,
+      installed: false,
+      active_version: null as string | null,
+      active_source: null as string | null,
+      previous_version: null as string | null,
+      has_builtin: false,
+      latest_version: '2024-05-02',
+      update_available: false,
+      actual_disk_bytes: 0,
+      is_active_for_kind: false,
+      ref_count: 0,
+      occupants: [] as string[],
+    },
+  ]
+  let demoWakeWords: Array<{
+    id: string
+    phrase: string
+    boosting_score: number
+    trigger_threshold: number
+    builtin?: boolean
+  }> = [
+    { id: 'text:demo0001', phrase: '小爱搭子', boosting_score: 1.5, trigger_threshold: 0.25, builtin: true },
+    { id: 'text:demo0002', phrase: '你好小智', boosting_score: 1.5, trigger_threshold: 0.25, builtin: true },
+  ]
+  let demoOwwModels: Array<{
+    id: string
+    name: string
+    filename: string
+    size_bytes: number
+    sha256: string
+    uploaded_at: number
+    available: boolean
+    source: string
+  }> = []
+  let demoHotwords = {
+    user_hotwords: ['小爱搭子', '客厅灯'],
+    skill_hotwords: ['播放音乐', '早安播报'],
+    effective_hotwords: ['小爱搭子', '客厅灯', '播放音乐', '早安播报'],
+    active_asr_model: 'asr-sensevoice-small',
+    supported_by_active_asr: false,
+  }
+  let demoLoadPolicy: 'on_demand' | 'manual' | 'resident' = 'on_demand'
 
   let nextLogId = 1
   const serverLogs: ServerLogEntry[] = []
@@ -256,7 +621,7 @@ export function installDemoMock() {
   const mediaTurn = { device_id:'lx06-demo001',backend:'agent',session_id:'demo-music',dialog_id:'demo-music-1' }
   const mediaTrack = { ...mediaTurn,skill_id:'music',playback_id:'demo-track',media_session_id:'demo-queue' }
   pushLog('conversation','xa_server','收到语音指令','INFO',{
-    ...mediaTurn,event:'dialog.started',ts_ms:now-120000,fields:{text:'本地播放音乐'},
+    ...mediaTurn,event:'dialog.started',ts_ms:now-120000,fields:{text:'本地播放音乐',wake_word:'text:小智小智'},
   })
   pushLog('playback','xa_server::playback','请求播放媒体','INFO',{
     ...mediaTrack,event:'media.requested',ts_ms:now-119900,fields:{title:'夏夜微风',duration_sec:218,url:'https://example.local/song.mp3'},
@@ -439,18 +804,321 @@ export function installDemoMock() {
       }
       return jsonResp(snap)
     }
-    if (path === '/api/v1/system/voice-engine') {
+    if (path === '/api/v1/system/voice-engine' || path === '/api/v1/voice/config') {
+      if (voiceEngineSnap.wake_test) {
+        const seconds = Math.ceil((wakeTestEndsAt - Date.now()) / 1000)
+        if (seconds > 0) voiceEngineSnap.wake_test.remaining_sec = seconds
+        else voiceEngineSnap.wake_test = null
+      }
       if (method === 'PUT') {
-        const body = await readJsonBody(init)
+        const body = (await readJsonBody(init)) as Partial<VoiceEngineSnapshot['settings']>
         voiceEngineSnap = {
           ...voiceEngineSnap,
+          connected: body.input_mode === 'custom',
+          legacy_config_reset: false,
           settings: {
             ...voiceEngineSnap.settings,
-            ...(body as Partial<VoiceEngineSnapshot['settings']>),
+            ...body,
           },
+        }
+        const customMode = voiceEngineSnap.settings.input_mode === 'custom'
+        for (const dev of devices) {
+          if (dev.mode === 'agent' && dev.online) {
+            dev.voice_input_mode = customMode ? 'audio_stream' : 'local'
+            dev.mic_recording = customMode && dev.mic_muted !== true
+            dev.voice_audio_uploading = dev.mic_recording
+            dev.voice_interaction_state =
+              dev.mic_muted === true ? 'muted' : customMode ? 'monitoring' : 'idle'
+          }
         }
       }
       return jsonResp(voiceEngineSnap)
+    }
+    if (path === '/api/v1/voice/probe' && method === 'POST') {
+      const body = await readJsonBody(init)
+      if (body.provider === 'openai') {
+        return jsonResp({ ok: true, provider: 'openai', models: ['whisper-1', 'FunAudioLLM/SenseVoiceSmall'] })
+      }
+      return jsonResp({
+        ok: true,
+        provider: 'wyoming',
+        info: {
+          wake: [
+            {
+              name: 'xa-voice-kws',
+              installed: true,
+              version: '0.3.0',
+              models: [
+                ...demoWakeWords.map((w) => ({
+                  name: w.id,
+                  description: w.phrase,
+                  phrase: w.phrase,
+                  installed: true,
+                  version: '2024-01-01',
+                  languages: ['zh'],
+                })),
+                ...demoOwwModels.map((o) => ({
+                  name: o.id,
+                  description: o.name,
+                  phrase: o.name,
+                  installed: true,
+                  version: '0.5.1',
+                  languages: ['mul'],
+                })),
+              ],
+            },
+          ],
+          asr: [
+            {
+              name: 'xa-voice-asr',
+              installed: true,
+              version: '0.3.0',
+              requires_external_vad: true,
+              supports_transcript_streaming: false,
+              models: demoXaVoiceModels
+                .filter((m) => m.kind === 'asr')
+                .map((m) => ({
+                  name: m.id,
+                  description: m.description,
+                  installed: m.installed,
+                  version: m.active_version ?? m.catalog_version,
+                  languages: m.languages,
+                })),
+            },
+          ],
+          tts: [
+            {
+              name: 'xa-voice-tts',
+              installed: true,
+              version: '0.3.0',
+              supports_synthesize_streaming: false,
+              voices: demoXaVoiceModels
+                .filter((m) => m.kind === 'tts')
+                .map((m) => ({
+                  name: m.id,
+                  description: m.description,
+                  installed: m.installed,
+                  version: m.active_version ?? m.catalog_version,
+                  languages: m.languages,
+                  speakers: Array.from({ length: demoSpeakerCounts[m.id] ?? 0 }, (_, id) => ({ name: String(id) })),
+                })),
+            },
+          ],
+        },
+      })
+    }
+    if (path === '/api/v1/voice/tts/preview' && method === 'POST') {
+      return jsonResp({ ok: true })
+    }
+    if (path === '/api/v1/voice/wake-test/start' && method === 'POST') {
+      const body = await readJsonBody(init)
+      const test = {
+        device_id: String(body.device_id ?? 'lx06-demo001'),
+        wake_words: Array.isArray(body.wake_words) ? body.wake_words.map(String) : [],
+        remaining_sec: 30,
+      }
+      if (!test.wake_words.length) return jsonResp({ error: '请选择至少一个测试唤醒词' }, 400)
+      voiceEngineSnap.wake_test = test
+      wakeTestEndsAt = Date.now() + test.remaining_sec * 1000
+      window.clearTimeout(wakeHitTimer)
+      wakeHitTimer = window.setTimeout(() => {
+        if (Date.now() >= wakeTestEndsAt) return
+        const id = test.wake_words[0]
+        const phrase = demoWakeWords.find(w => w.id === id)?.phrase ?? demoOwwModels.find(m => m.id === id)?.name
+        if (!phrase) return
+        const data = JSON.stringify({ device_id: test.device_id, wake_word: phrase, score: 0.95, timestamp_ms: 1500 })
+        for (const stream of streams) {
+          if (stream instanceof DemoEventSource && stream.url === '/api/v1/events') {
+            stream.dispatchEvent(new MessageEvent('wake_test_hit', { data }))
+          }
+        }
+      }, 1500)
+      return jsonResp({ ok: true, wake_test: test })
+    }
+    if (path === '/api/v1/voice/wake-test/stop' && method === 'POST') {
+      window.clearTimeout(wakeHitTimer)
+      voiceEngineSnap.wake_test = null
+      return jsonResp({ ok: true })
+    }
+    if (path.startsWith('/api/v1/voice/admin/')) {
+      const sub = path.slice('/api/v1/voice/admin/'.length)
+      if (sub === 'status' && method === 'GET') {
+        const loaded = demoXaVoiceModels.filter((m) => m.runtime_state === 'ready').map((m) => m.id)
+        return jsonResp({
+          version: '0.3.0',
+          build_flavor: 'oss',
+          status: 'ok',
+          cpu_threads: 2,
+          load_policy: demoLoadPolicy,
+          rss_mb: 28.4 + loaded.length * 48,
+          loaded_models_count: loaded.length,
+          loaded_models: loaded,
+          active_models: { kws: 'kws-wenetspeech-3.3m', vad: 'vad-silero', asr: 'asr-sensevoice-small', tts: 'tts-vits-zh-aishell3' },
+          wake_words_count: demoWakeWords.length,
+          custom_oww_count: demoOwwModels.length,
+        })
+      }
+      if (sub === 'settings' && method === 'PUT') {
+        const body = await readJsonBody(init)
+        if (body.load_policy === 'on_demand' || body.load_policy === 'manual' || body.load_policy === 'resident') {
+          demoLoadPolicy = body.load_policy
+        }
+        return jsonResp({ load_policy: demoLoadPolicy })
+      }
+      if (sub === 'models' && method === 'GET') {
+        return jsonResp({ models: demoXaVoiceModels })
+      }
+      if (sub === 'models/check-updates' && method === 'POST') {
+        return jsonResp({ models: demoXaVoiceModels })
+      }
+      if (sub.startsWith('models/')) {
+        const parts = sub.slice('models/'.length).split('/')
+        const mid = decodeURIComponent(parts[0])
+        const act = parts[1] ?? ''
+        const m = demoXaVoiceModels.find((x) => x.id === mid)
+        if (!m) return jsonResp({ error: 'model not found' }, 404)
+        if (method === 'DELETE') {
+          m.installed = false
+          m.disk_state = 'not_installed'
+          m.runtime_state = 'unloaded'
+          m.active_version = null
+          m.active_source = null
+          return jsonResp(m)
+        }
+        if (act === 'install' || act === 'update') {
+          if (m.active_version) m.previous_version = m.active_version
+          m.installed = true
+          m.active_version = m.latest_version
+          m.active_source = 'downloaded'
+          m.disk_state = 'installed'
+          m.update_available = false
+          m.actual_disk_bytes = m.disk_bytes
+          return jsonResp(m)
+        }
+        if (act === 'load') {
+          // Unload other models of same kind
+          for (const other of demoXaVoiceModels) {
+            if (other.kind === m.kind && other.id !== m.id) other.runtime_state = 'unloaded'
+          }
+          m.runtime_state = 'ready'
+          return jsonResp(m)
+        }
+        if (act === 'unload') {
+          m.runtime_state = 'unloaded'
+          return jsonResp(m)
+        }
+        if (act === 'rollback' && m.previous_version) {
+          const cur = m.active_version
+          m.active_version = m.previous_version
+          m.previous_version = cur
+          return jsonResp(m)
+        }
+        if (act === 'restore-builtin' && m.has_builtin) {
+          m.active_version = m.catalog_version
+          m.active_source = 'builtin'
+          return jsonResp(m)
+        }
+      }
+      if (sub === 'wake-words') {
+        if (method === 'GET') return jsonResp({ wake_words: demoWakeWords })
+        if (method === 'POST') {
+          const body = await readJsonBody(init)
+          const phrase = String(body.phrase ?? '').trim()
+          const item = {
+            id: `text:demo${Date.now().toString(16).slice(-4)}`,
+            phrase,
+            boosting_score: Number(body.boosting_score ?? 1.5),
+            trigger_threshold: Number(body.trigger_threshold ?? (phrase.length <= 2 ? 0.35 : 0.25)),
+          }
+          demoWakeWords = [...demoWakeWords, item]
+          return jsonResp(item, 201)
+        }
+      }
+      if (sub.startsWith('wake-words/') && method === 'DELETE') {
+        const wid = decodeURIComponent(sub.slice('wake-words/'.length))
+        if (demoWakeWords.some((w) => w.id === wid && w.builtin)) {
+          return jsonResp({ error: '内置默认唤醒词不可删除', code: 'builtin_wake_word_protected' }, 400)
+        }
+        demoWakeWords = demoWakeWords.filter((w) => w.id !== wid)
+        return jsonResp({ deleted: wid })
+      }
+      if (sub === 'wake-models/online' && method === 'GET') {
+        const installedIds = new Set(demoOwwModels.map((o) => o.id))
+        const catalog = [
+          { slug: 'hey_jarvis', name: 'Hey Jarvis', filename: 'hey_jarvis_v0.1.onnx', size_bytes: 203667 },
+          { slug: 'alexa', name: 'Alexa', filename: 'alexa_v0.1.onnx', size_bytes: 203667 },
+          { slug: 'hey_mycroft', name: 'Hey Mycroft', filename: 'hey_mycroft_v0.1.onnx', size_bytes: 203667 },
+          { slug: 'hey_rhasspy', name: 'Hey Rhasspy', filename: 'hey_rhasspy_v0.1.onnx', size_bytes: 203667 },
+        ]
+        return jsonResp({
+          source: 'builtin_fallback',
+          wake_models: catalog.map((c) => ({
+            ...c,
+            id: `oww:${c.slug}`,
+            download_url: `https://example.local/openWakeWord/${c.filename}`,
+            license: 'CC BY-NC-SA 4.0（仅非商用个人）',
+            installed: installedIds.has(`oww:${c.slug}`),
+          })),
+        })
+      }
+      if (sub === 'wake-models/install' && method === 'POST') {
+        const body = await readJsonBody(init)
+        const slug = String(body.slug || 'hey_jarvis').replace(/^oww:/, '')
+        const oid = `oww:${slug}`
+        if (demoOwwModels.some((o) => o.id === oid)) {
+          return jsonResp({ error: `专词模型 ${oid} 已存在` }, 409)
+        }
+        const item = {
+          id: oid,
+          name: String(body.display_name || slug),
+          filename: `${slug}.onnx`,
+          size_bytes: 203667,
+          sha256: '0000demo',
+          uploaded_at: Math.floor(Date.now() / 1000),
+          available: true,
+          source: 'online',
+        }
+        demoOwwModels = [...demoOwwModels, item]
+        return jsonResp(item, 201)
+      }
+      if (sub === 'wake-models') {
+        if (method === 'GET') return jsonResp({ wake_models: demoOwwModels })
+        if (method === 'POST') {
+          const filename = parsed.searchParams.get('filename') || 'custom.onnx'
+          const name = filename.replace(/\.onnx$/i, '')
+          if (demoOwwModels.some(o => o.id === `oww:${name}`)) return jsonResp({ error: '专词模型已存在' }, 409)
+          const item = {
+            id: `oww:${name}`,
+            name,
+            filename,
+            size_bytes: init?.body instanceof Blob ? init.body.size : 0,
+            sha256: '0000demo',
+            uploaded_at: Math.floor(Date.now() / 1000),
+            available: true,
+            source: 'uploaded',
+          }
+          demoOwwModels = [...demoOwwModels, item]
+          return jsonResp(item, 201)
+        }
+      }
+      if (sub.startsWith('wake-models/') && method === 'DELETE') {
+        const oid = decodeURIComponent(sub.slice('wake-models/'.length))
+        demoOwwModels = demoOwwModels.filter((o) => o.id !== oid)
+        return jsonResp({ deleted: oid })
+      }
+      if (sub === 'asr-hotwords') {
+        if (method === 'GET') return jsonResp(demoHotwords)
+        if (method === 'PUT') {
+          const body = await readJsonBody(init)
+          const user = Array.isArray(body.user_hotwords) ? body.user_hotwords.map(String) : demoHotwords.user_hotwords
+          demoHotwords = {
+            ...demoHotwords,
+            user_hotwords: user,
+            effective_hotwords: Array.from(new Set([...user, ...demoHotwords.skill_hotwords])),
+          }
+          return jsonResp(demoHotwords)
+        }
+      }
     }
     if (path === '/api/v1/system/http-api') {
       if (method === 'PUT') {

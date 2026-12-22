@@ -59,6 +59,8 @@ pub struct DeviceInfo {
     #[serde(default)]
     pub mic_muted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo_probe: Option<EchoProbeSummary>,
 }
 

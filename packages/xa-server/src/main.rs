@@ -13,9 +13,11 @@ mod playback;
 mod skills;
 mod speaker;
 mod store;
+mod tts;
 mod voice_engine;
 mod voice_plan;
 mod web;
+mod wyoming;
 mod xiaomi_cloud;
 
 use std::net::{IpAddr, SocketAddr};
@@ -105,21 +107,31 @@ async fn main() -> Result<()> {
     let playback = PlaybackCoordinator::new(skills.clone());
     let audio_sessions = Arc::new(crate::audio_session::AudioSessionRouter::new());
     audio_bus.register_consumer(audio_sessions.clone());
-    audio_bus.register_consumer(voice_engine.clone());
+    audio_bus.register_consumer(Arc::new(crate::voice_engine::VoiceEngineBusConsumer(
+        voice_engine.clone(),
+    )));
+    let audio_proxy = audio_proxy::AudioProxy::new(
+        local_addr,
+        store
+            .load_server_settings()
+            .ok()
+            .map(|s| s.speaker_server_url)
+            .filter(|v| !v.trim().is_empty()),
+    )?;
     let speaker_runtime = Arc::new(
         SpeakerRuntime::with_playback(store.clone(), Some(playback.clone()))?
-            .with_realtime_audio(audio_bus.clone(), audio_sessions.clone()),
+            .with_realtime_audio(audio_bus.clone(), audio_sessions.clone())
+            .with_voice_tts(voice_engine.clone(), audio_proxy.clone()),
     );
+    voice_engine.set_audio_proxy(audio_proxy.clone());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    audio_proxy.spawn_expiry_reaper(shutdown_rx.clone());
 
     let state = AppState {
         agent_dist: Arc::new(agent_dist::Distribution::new(&config.data_dir)?),
         updates: Arc::new(api::updates::Updates::new(&store, &config.data_dir)),
-        audio_proxy: audio_proxy::AudioProxy::new(
-            local_addr,
-            store.load_server_settings().ok().map(|s| s.speaker_server_url).filter(|v| !v.trim().is_empty()),
-        )?,
+        audio_proxy,
         config: config.clone(),
         store: Arc::new(store),
         devices: devices.clone(),
@@ -642,7 +654,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                 dialog_id,
                 text,
                 voiceprint_name,
-                wake_word: _,
+                wake_word,
                 target_skill,
             }) => {
                 let st = state.clone();
@@ -659,6 +671,7 @@ async fn run_backend_event_loop(state: AppState, mut rx: broadcast::Receiver<Bac
                                     dialog_id,
                                     text,
                                     voiceprint_name,
+                                    wake_word,
                                     target_skill,
                                 ),
                             )
@@ -828,6 +841,7 @@ async fn handle_voice_command(
     dialog_id: String,
     text: String,
     voiceprint_name: String,
+    wake_word: Option<String>,
     target_skill: Option<String>,
 ) {
     let speaker = state.speaker_runtime.speaker(&device_id);
@@ -836,6 +850,9 @@ async fn handle_voice_command(
     let started = Instant::now();
     xa_log::set("device_id", device_id.clone());
     xa_log::set("dialog_id", dialog_id.clone());
+    if let Some(ww) = wake_word.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        xa_log::set("wake_word", ww.to_string());
+    }
     let backend = state.devices.get_backend(&device_id);
     if let Some(drv) = &backend {
         xa_log::set("backend", drv.mode().as_str());

@@ -816,6 +816,7 @@ impl XiaomiCloudBackend {
             },
             firmware_version: self.cloud_dev.rom_version.clone(),
             mic_muted: None,
+            volume: None,
             echo_probe: None,
         }
     }
@@ -1345,5 +1346,24 @@ mod tests {
 
         let tok = extract_cookie_value("serviceToken=abc+123==; Path=/; HttpOnly", "serviceToken");
         assert_eq!(tok.as_deref(), Some("abc+123=="));
+    }
+
+    #[test]
+    fn ubus_play_url_escapes_ampersand_as_unicode_escape() {
+        let message = serde_json::json!({
+            "url": "http://192.168.1.10:37890/audio/reply/tok123?fmt=wav&sig=abc",
+            "type": 1,
+            "media": "app_ios",
+        });
+        let encoded = serde_json::to_string(&message)
+            .unwrap()
+            .replace('&', "\\u0026");
+        assert!(!encoded.contains('&'), "raw & must not appear on MiNA wire: {encoded}");
+        assert!(encoded.contains("\\u0026sig=abc"));
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded["url"].as_str(),
+            Some("http://192.168.1.10:37890/audio/reply/tok123?fmt=wav&sig=abc")
+        );
     }
 }

@@ -101,6 +101,7 @@ impl SpeakerExecutor {
 
         let firmware_version = read_firmware_version().await;
         let mic_muted = read_mic_muted().await;
+        let volume = self.get_volume_pct().await;
 
         // Embed a discoverable marker in the binary so xa-server can read exact hosted build version
         const VERSION_MARKER: &str = concat!("XA_AGENT_VER=", env!("XA_AGENT_VERSION"), "\0");
@@ -122,6 +123,7 @@ impl SpeakerExecutor {
             sn,
             firmware_version,
             mic_muted,
+            volume,
             echo_probe: None,
         }
     }
@@ -284,6 +286,28 @@ impl SpeakerExecutor {
         );
         let f4 = run_capture("mphelper", &["pause"], Duration::from_secs(2));
         let _ = tokio::join!(f1, f2, f3, f4);
+    }
+
+    /// Reads current speaker volume percentage (0..=100) for UI/status reporting.
+    /// Prefers `ubus mediaplayer player_get_play_status` (native 0..=100 scale) and
+    /// falls back to scaling ALSA `mysoftvol` (0..=255 -> 0..=100).
+    pub async fn get_volume_pct(&self) -> Option<u8> {
+        if let Ok(out) = run_capture(
+            "ubus",
+            &["-t2", "call", "mediaplayer", "player_get_play_status", "{}"],
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            if let Some(v) = parse_volume_from_ubus(&out) {
+                return Some(v.min(100));
+            }
+        }
+        let out = run_capture("amixer", &["get", "mysoftvol"], Duration::from_secs(2))
+            .await
+            .ok()?;
+        let raw = parse_amixer_volume(&out)?;
+        Some((((raw as u16) * 100 + 127) / 255).min(100) as u8)
     }
 
     /// Reads current ALSA master software volume (`mysoftvol`, 0..=255) for instant silent mute/restore.

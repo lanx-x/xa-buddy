@@ -11,6 +11,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SkillFrame from './SkillFrame'
 import SchemaForm, { type JsonSchemaProperty } from './SchemaForm'
 import SpeakerArt, { getSpeakerProductName } from './SpeakerArt'
+import VoiceServicesCard from './VoiceServicesCard'
+import VoiceAdmin from './VoiceAdmin'
+import { defaultVoiceEngineSettings } from './types'
 import type {
   ActivityEntry,
   DeviceSummary,
@@ -26,10 +29,19 @@ import type {
   ServerSettings,
   VoiceEngineSettings,
   VoiceEngineSnapshot,
+  WakeTestHitEvent,
+  XaVoiceAdminConfig,
   XiaomiCloudStatus,
 } from './types'
 
-type NavTab = 'devices' | 'skills' | 'system' | 'activity' | `panel:${string}`
+const voiceViews = [
+  ['voice', '语音配置'],
+  ['voice/models', '模型管理'],
+  ['voice/wake', '唤醒词'],
+  ['voice/hotwords', '识别热词'],
+] as const
+type VoiceRoute = typeof voiceViews[number][0]
+type NavTab = 'devices' | 'skills' | 'system' | 'activity' | VoiceRoute | `panel:${string}`
 type ThemeMode = 'light' | 'dark' | 'system'
 
 const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true'
@@ -42,6 +54,7 @@ function parseRoute(pathname: string): NavTab {
   }
   clean = clean.replace(/\/+$/, '') || '/'
   if (clean === '/skills') return 'skills'
+  for (const [route] of voiceViews) if (clean === `/${route}`) return route
   if (clean === '/system') return 'system'
   if (clean === '/activity') return 'activity'
   if (clean.startsWith('/panel/')) {
@@ -224,8 +237,129 @@ function RuntimeHint({ message }: { message?: string | null }) {
   return <p className="text-xs leading-relaxed mt-2 p-2 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200 break-words">{message}</p>
 }
 
+function MicStatusBadge({ dev }: { dev: DeviceSummary }) {
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const open = hovered || focused || pinned
+  const state = dev.voice_interaction_state ?? (
+    dev.mic_muted === true
+      ? 'muted'
+      : dev.mic_recording
+        ? (dev.voice_input_mode === 'audio_stream' ? 'monitoring' : 'recording')
+        : dev.mic_muted === false
+          ? 'idle'
+          : null
+  )
+
+  const meta = (() => {
+    switch (state) {
+      case 'idle':
+        return { label: '监听唤醒词', stage: '待机', color: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500', pulse: false }
+      case 'monitoring':
+        return { label: '监听唤醒词', stage: '等待唤醒', color: 'text-emerald-600 dark:text-emerald-400', dot: 'bg-emerald-500', pulse: false }
+      case 'listening':
+        return { label: '聆听中', stage: '聆听中', color: 'text-accent-600 dark:text-accent-400', dot: 'bg-accent-500', pulse: true }
+      case 'processing':
+        return { label: '处理中', stage: '处理中', color: 'text-accent-600 dark:text-accent-400', dot: 'bg-accent-500', pulse: false }
+      case 'speaking':
+        return { label: '回答中', stage: '回答中', color: 'text-accent-600 dark:text-accent-400', dot: 'bg-accent-500', pulse: false }
+      case 'recording':
+        return { label: '录音中', stage: '主动录音', color: 'text-rose-600 dark:text-rose-400', dot: 'bg-rose-500', pulse: true }
+      case 'muted':
+        return { label: '已禁用', stage: '已禁用', color: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-500', pulse: false }
+      case 'unavailable':
+        return { label: '不可用', stage: '不可用', color: 'text-slate-500 dark:text-slate-400', dot: 'bg-slate-400', pulse: false }
+      default:
+        return { label: '未上报', stage: '未上报', color: 'text-slate-400 dark:text-slate-500', dot: '', pulse: false }
+    }
+  })()
+
+  const isCustom = dev.voice_input_mode === 'audio_stream'
+  const uploading = dev.voice_audio_uploading ?? (dev.mic_recording && dev.mic_muted !== true)
+  const showDetails = dev.mode === 'agent' && state !== null
+
+  if (!showDetails) {
+    return (
+      <div className={`text-sm font-semibold mt-0.5 ${meta.color}`}>
+        {meta.label}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className="relative inline-block mt-0.5"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      <button
+        type="button"
+        onClick={() => setPinned((v) => !v)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => {
+          setFocused(false)
+          setPinned(false)
+        }}
+        aria-expanded={open}
+        aria-label={`麦克风状态：${meta.label}`}
+        className={`text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 ${meta.color}`}
+      >
+        {meta.dot && (
+          <span
+            className={`h-2 w-2 rounded-full shrink-0 ${meta.dot} ${meta.pulse ? 'animate-pulse' : ''}`}
+          />
+        )}
+        <span>{meta.label}</span>
+      </button>
+      {open && (
+        <div
+          role="tooltip"
+          className="absolute left-0 top-full z-30 mt-1.5 w-60 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-2.5 text-xs text-slate-700 dark:text-slate-200 shadow-lg space-y-1"
+        >
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">识别方案</span>
+            <span className="font-medium">{isCustom ? '独立识别' : '原厂识别'}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">当前阶段</span>
+            <span className="font-medium">{meta.stage}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">麦克风</span>
+            <span className="font-medium">
+              {dev.mic_muted === true ? '已禁用' : dev.mic_muted === false ? '已开启' : '未上报'}
+            </span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">音频采集</span>
+            <span className="font-medium">
+              {dev.mic_muted === true
+                ? '未采集'
+                : isCustom && uploading
+                  ? '持续采集'
+                  : dev.mic_recording
+                    ? '正在采集'
+                    : '未采集'}
+            </span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 dark:text-slate-400">音频传输</span>
+            <span className="font-medium">{uploading ? '正在发送至语音服务器' : '未传输'}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>(() => readCurrentRoute())
+  const activeTab = tab.startsWith('voice/') ? 'voice' : tab
+  const workspaceMain = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (activeTab === 'voice') workspaceMain.current?.scrollTo(0, 0)
+  }, [tab, activeTab])
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('xa-theme')
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
@@ -389,29 +523,16 @@ export default function App() {
   const [triggerWakeWordsText, setTriggerWakeWordsText] = useState('')
   const [triggerEvents, setTriggerEvents] = useState<string[]>([])
 
-  // Independent xa-voice engine settings & status
+  // Keep the draft across view changes, separate from the last applied snapshot.
   const [voiceEngineSnap, setVoiceEngineSnap] = useState<VoiceEngineSnapshot | null>(null)
-  const [voiceEngineForm, setVoiceEngineForm] = useState<VoiceEngineSettings>({
-    enabled: false,
-    url: 'ws://xa-voice:37900/ws',
-    token: '',
-    wake_mode: 'pretrained',
-    global_wake_words: ['贾维斯'],
-    oww_models: ['hey_jarvis'],
-    oww_threshold: 0.5,
-    asr_mode: 'local_hotwords',
-    asr_extra_hotwords: [],
-    asr_remote_url: '',
-    asr_remote_api_key: '',
-    asr_remote_model: 'FunAudioLLM/SenseVoiceSmall',
-    default_tts_voice: '',
-    default_tts_speed: 1.0,
-  })
+  const [voiceEngineForm, setVoiceEngineForm] = useState<VoiceEngineSettings>(defaultVoiceEngineSettings)
+  const [voiceLoadError, setVoiceLoadError] = useState(false)
+  const voiceSavePending = useRef(false)
+  const [voiceAdminRefreshKey, setVoiceAdminRefreshKey] = useState(0)
+  const [wakeTestHits, setWakeTestHits] = useState<WakeTestHitEvent[]>([])
   const [serverSettings, setServerSettings] = useState<ServerSettings>({ speaker_server_url: '' })
   const speakerServerUrl = serverSettings.speaker_server_url ?? ''
   const agentServerUrl = speakerServerUrl.trim() || window.location.origin
-  const [voiceGlobalWakeText, setVoiceGlobalWakeText] = useState('贾维斯')
-  const [voiceExtraHotwordsText, setVoiceExtraHotwordsText] = useState('')
 
   const showToast = useCallback((level: string, message: string) => {
     setToast({ level, message })
@@ -437,13 +558,13 @@ export default function App() {
 
   // Media ownership may change without a hardware playback-status transition.
   useEffect(() => {
-    if (tab !== 'devices' && tab !== 'system') return
+    if (activeTab !== 'devices' && activeTab !== 'system' && activeTab !== 'voice') return
     const refresh = () => { void loadDevices().catch(() => { }) }
     refresh()
-    if (tab !== 'devices') return
+    if (activeTab === 'system') return
     const timer = window.setInterval(refresh, 2000)
     return () => window.clearInterval(timer)
-  }, [tab, loadDevices])
+  }, [activeTab, loadDevices])
 
   const loadSkills = useCallback(async () => {
     const res = await fetch('/api/v1/skills')
@@ -451,10 +572,9 @@ export default function App() {
   }, [])
 
   const loadSystem = useCallback(async () => {
-    const [dRes, qRes, vRes, hRes, sRes] = await Promise.all([
+    const [dRes, qRes, hRes, sRes] = await Promise.all([
       fetch('/api/v1/system/dnd'),
       fetch('/api/v1/system/queue'),
-      fetch('/api/v1/system/voice-engine'),
       fetch('/api/v1/system/http-api'),
       fetch('/api/v1/system/server'),
     ])
@@ -465,12 +585,18 @@ export default function App() {
       const data = (await sRes.json()) as Partial<ServerSettings>
       setServerSettings({ speaker_server_url: typeof data.speaker_server_url === 'string' ? data.speaker_server_url : '' })
     }
-    if (vRes.ok) {
-      const snap: VoiceEngineSnapshot = await vRes.json()
+  }, [])
+
+  const loadVoice = useCallback(async () => {
+    setVoiceLoadError(false)
+    try {
+      const res = await fetch('/api/v1/voice/config')
+      if (!res.ok) throw new Error(String(res.status))
+      const snap: VoiceEngineSnapshot = await res.json()
       setVoiceEngineSnap(snap)
       setVoiceEngineForm(snap.settings)
-      setVoiceGlobalWakeText((snap.settings.global_wake_words ?? []).join(', '))
-      setVoiceExtraHotwordsText((snap.settings.asr_extra_hotwords ?? []).join(', '))
+    } catch {
+      setVoiceLoadError(true)
     }
   }, [])
 
@@ -547,9 +673,10 @@ export default function App() {
     loadDevices()
     loadSkills()
     loadSystem()
+    void loadVoice()
     reloadUpdates()
     loadXiaomiCloud()
-  }, [loadDevices, loadSkills, loadSystem, reloadUpdates, loadXiaomiCloud])
+  }, [loadDevices, loadSkills, loadSystem, loadVoice, reloadUpdates, loadXiaomiCloud])
 
   useEffect(() => {
     return () => {
@@ -650,6 +777,34 @@ export default function App() {
             : '语音拦截异常'
       const detail = data.stage === 'wake_detected' && data.detail ? `（${data.detail}）` : ''
       push('preempt_event', `[${data.device_id}] ${label}${detail}`, data)
+    })
+
+    es.addEventListener('wake_test_hit', (e) => {
+      const data = JSON.parse((e as MessageEvent).data)
+      const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      setWakeTestHits((prev) => [
+        {
+          ts,
+          device_id: data.device_id,
+          wake_word: data.wake_word,
+          timestamp_ms: data.timestamp_ms ?? null,
+          score: data.score ?? null,
+        },
+        ...prev.slice(0, 49),
+      ])
+    })
+
+    es.addEventListener('voice_status', (e) => {
+      const data = JSON.parse((e as MessageEvent).data)
+      setVoiceEngineSnap((prev) =>
+        prev
+          ? {
+              ...prev,
+              connected: !!data.kws_connected,
+              last_error: data.last_error ?? null,
+            }
+          : prev,
+      )
     })
 
     return () => es.close()
@@ -1335,39 +1490,37 @@ export default function App() {
     }
   }
 
-  const saveVoiceEngine = async () => {
-    const global_wake_words = voiceGlobalWakeText
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const asr_extra_hotwords = voiceExtraHotwordsText
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const payload: VoiceEngineSettings = {
-      ...voiceEngineForm,
-      token: voiceEngineForm.token?.trim() ? voiceEngineForm.token.trim() : null,
-      asr_remote_api_key: voiceEngineForm.asr_remote_api_key?.trim()
-        ? voiceEngineForm.asr_remote_api_key.trim()
-        : null,
-      global_wake_words,
-      asr_extra_hotwords,
+  const saveVoiceEngine = async (admin?: XaVoiceAdminConfig): Promise<boolean> => {
+    if (!voiceEngineSnap || voiceSavePending.current) {
+      showToast('info', '正在同步语音配置，请稍后重试')
+      return false
     }
-    const res = await fetch('/api/v1/system/voice-engine', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    if (res.ok) {
+    // The API replaces all settings. Never send unrelated draft edits with a connection change.
+    const payload = admin ? { ...voiceEngineSnap.settings, xa_voice_admin: admin } : voiceEngineForm
+    voiceSavePending.current = true
+    try {
+      const res = await fetch('/api/v1/voice/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        showToast('error', `保存失败：${err.error ?? res.status}`)
+        return false
+      }
       const snap: VoiceEngineSnapshot = await res.json()
       setVoiceEngineSnap(snap)
-      setVoiceEngineForm(snap.settings)
-      setVoiceGlobalWakeText((snap.settings.global_wake_words ?? []).join(', '))
-      setVoiceExtraHotwordsText((snap.settings.asr_extra_hotwords ?? []).join(', '))
-      showToast('success', '系统配置已保存')
-    } else {
-      const err = await res.json().catch(() => ({}))
-      showToast('error', `保存失败: ${err.error ?? res.status}`)
+      setVoiceEngineForm(current => admin
+        ? { ...current, xa_voice_admin: snap.settings.xa_voice_admin }
+        : current === payload ? snap.settings : current)
+      showToast('success', admin ? '连接设置已保存' : '语音服务配置已保存并应用')
+      return true
+    } catch {
+      showToast('error', '无法保存语音配置，请检查网络后重试')
+      return false
+    } finally {
+      voiceSavePending.current = false
     }
   }
 
@@ -1383,7 +1536,7 @@ export default function App() {
   const runningSkillsCount = skills.filter((s) => s.status === 'running').length
   const panelSkills = skills.filter(s => s.ui_mount)
   const activePanelSkillId = tab.startsWith('panel:') ? tab.slice('panel:'.length) : null
-  const mobileTab = drawerSkill || activePanelSkillId ? 'skills' : tab
+  const mobileTab = drawerSkill || activePanelSkillId ? 'skills' : activeTab
   const activePanelSkill = activePanelSkillId
     ? panelSkills.find((s) => s.id === activePanelSkillId) ?? null
     : null
@@ -1457,10 +1610,11 @@ export default function App() {
           {[
             { key: 'devices' as const, label: '音箱管理', badge: `${onlineCount}/${devices.length}` },
             { key: 'skills' as const, label: '技能中心', badge: `${runningSkillsCount}` },
+            { key: 'voice' as const, label: '语音服务' },
             { key: 'system' as const, label: '设置', badge: dnd.enabled ? '勿扰已启用' : undefined },
             { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
-            const active = tab === item.key
+            const active = activeTab === item.key
             return (
               <button
                 key={item.key}
@@ -1557,6 +1711,7 @@ export default function App() {
         <div ref={workspaceRef} className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
           {/* Main Content */}
           <main
+            ref={workspaceMain}
             className={`xa-workspace flex-1 min-w-0 min-h-0 flex flex-col transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${drawerSkill
               ? '-translate-x-1/3 opacity-75 md:translate-x-0 md:opacity-100'
               : 'translate-x-0 opacity-100'
@@ -1582,8 +1737,8 @@ export default function App() {
             {!activePanelSkillId && (
               <div className="xa-toolbar">
                 <h2 className="xa-toolbar-title">
-                  <NavIcon name={tab} />
-                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '设置' : '运行日志'}</span>
+                  <NavIcon name={activeTab} />
+                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : activeTab === 'voice' ? '语音服务' : tab === 'system' ? '设置' : '运行日志'}</span>
                 </h2>
                 <span className="xa-toolbar-status">在线音箱 {onlineCount} / {devices.length}</span>
               </div>
@@ -2025,29 +2180,7 @@ export default function App() {
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
                                         麦克风状态
                                       </div>
-                                      <div
-                                        className={`text-sm font-semibold mt-0.5 ${dev.mic_muted === true
-                                          ? 'text-amber-600'
-                                          : dev.mic_recording
-                                            ? 'text-rose-600 inline-flex items-center gap-1.5'
-                                            : dev.mic_muted === false
-                                              ? 'text-emerald-600'
-                                              : 'text-slate-400'
-                                          }`}
-                                      >
-                                        {dev.mic_muted === true ? (
-                                          '禁用'
-                                        ) : dev.mic_recording ? (
-                                          <>
-                                            <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
-                                            <span>录音中</span>
-                                          </>
-                                        ) : dev.mic_muted === false ? (
-                                          '待机'
-                                        ) : (
-                                          '未上报'
-                                        )}
-                                      </div>
+                                      <MicStatusBadge dev={dev} />
                                     </div>
                                     <div className="min-w-0">
                                       <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wide">
@@ -2568,12 +2701,62 @@ export default function App() {
                   </div>
                 )}
 
+                {activeTab === 'voice' && (
+                  <section className="xa-voice space-y-4 min-w-0" aria-label="语音服务">
+                    <nav aria-label="语音服务视图" className="flex border-b border-slate-200">
+                      {voiceViews.map(([route, label]) => (
+                        <button key={route} type="button" aria-current={tab === route ? 'page' : undefined}
+                          onClick={() => navigate(route)}
+                          className={`flex-1 sm:flex-none sm:px-5 py-2.5 -mb-px border-b-2 text-xs sm:text-sm cursor-pointer ${
+                            tab === route ? 'border-accent-600 text-accent-700 font-semibold'
+                              : 'border-transparent text-slate-600 hover:text-accent-700'
+                          }`}>
+                          {label}
+                        </button>
+                      ))}
+                    </nav>
+                    {!voiceEngineSnap ? (
+                      <div className="flex items-center gap-3 text-sm text-slate-600" role="status">
+                        {voiceLoadError ? <>语音配置加载失败<button className="xa-action secondary" onClick={loadVoice}>重试</button></> : '正在读取语音配置…'}
+                      </div>
+                    ) : tab === 'voice' ? (
+                      <VoiceServicesCard
+                        snap={voiceEngineSnap}
+                        form={voiceEngineForm}
+                        onChange={setVoiceEngineForm}
+                        onSave={async () => { await saveVoiceEngine() }}
+                        onReset={() => setVoiceEngineForm(voiceEngineSnap.settings)}
+                        onOpenAdmin={() => navigate('voice/models')}
+                        devices={devices}
+                        devicesLoaded={devicesLoaded}
+                        applicableCount={voiceEngineDevices.applicable}
+                        onNavigateDevices={() => navigate('devices')}
+                        speakerServerUrl={speakerServerUrl}
+                        toast={showToast}
+                        adminRefreshKey={voiceAdminRefreshKey}
+                      />
+                    ) : (
+                      <VoiceAdmin
+                        tab={tab === 'voice/wake' ? 'wake' : tab === 'voice/hotwords' ? 'hotwords' : 'models'}
+                        adminConfig={voiceEngineSnap.settings.xa_voice_admin}
+                        onAdminConfigChange={saveVoiceEngine}
+                        devices={devices}
+                        wakeTestHits={wakeTestHits}
+                        onClearWakeTestHits={() => setWakeTestHits([])}
+                        onMutated={() => setVoiceAdminRefreshKey(k => k + 1)}
+                        onHostChange={setDialogHost}
+                        toast={showToast}
+                      />
+                    )}
+                  </section>
+                )}
+
                 {/* System Policy Tab */}
                 {tab === 'system' && (
                   <div className="xa-policy space-y-4 min-w-0 overflow-x-hidden">
                     <div>
                       <p className="text-sm text-slate-500 mt-1">
-                        配置独立语音引擎（xa-voice）、入站 HTTP 接口、勿扰模式并监控实时播报队列
+                        管理系统更新、服务器地址、入站 HTTP 接口和勿扰模式，查看实时播报队列
                       </p>
                     </div>
 
@@ -2588,356 +2771,6 @@ export default function App() {
                         <button type="button" className="xa-action primary" onClick={saveServerSettings}>保存地址</button>
                       </div>
                     </section>
-                    {/* Independent xa-voice Engine Card */}
-                    <div className="xa-card border bg-white space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h3 className="text-base font-semibold text-slate-900">
-                            独立语音引擎
-                          </h3>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            仅适用于音箱助手模式下的独立语音识别方案
-                          </p>
-                        </div>
-                        <span
-                          className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full font-semibold ${!voiceEngineForm.enabled
-                            ? 'bg-slate-100 text-slate-500'
-                            : voiceEngineSnap?.connected
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-amber-100 text-amber-700'
-                            }`}
-                        >
-                          <span
-                            className={`w-2 h-2 rounded-full ${!voiceEngineForm.enabled
-                              ? 'bg-slate-400'
-                              : voiceEngineSnap?.connected
-                                ? 'bg-emerald-500'
-                                : 'bg-amber-500'
-                              }`}
-                          />
-                          {!voiceEngineForm.enabled
-                            ? '未启用'
-                            : voiceEngineSnap?.connected
-                              ? '已连接'
-                              : '等待连接'}
-                        </span>
-                      </div>
-
-                      {devicesLoaded && (voiceEngineDevices.applicable !== voiceEngineDevices.total || voiceEngineDevices.total === 0) && (
-                        <Notice
-                          tone={voiceEngineDevices.applicable === 0 ? 'warning' : 'muted'}
-                          title={
-                            voiceEngineDevices.total === 0
-                              ? '尚未添加音箱，配置暂不生效'
-                              : voiceEngineDevices.applicable === 0
-                                ? '当前没有在线音箱使用独立语音识别，配置暂不生效'
-                                : `当前配置仅适用于 ${voiceEngineDevices.applicable} / ${voiceEngineDevices.total} 台音箱`
-                          }
-                          action={
-                            <button type="button" className="xa-action secondary shrink-0 w-full sm:w-auto" onClick={() => navigate('devices')}>
-                              前往设备
-                            </button>
-                          }
-                        >
-                          请确认音箱在线并启用「音箱助手」；启用后会自动切换音频上行，异常时自动回退。仍可提前保存配置。
-                        </Notice>
-                      )}
-
-                      <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={voiceEngineForm.enabled}
-                          onChange={(e) =>
-                            setVoiceEngineForm({ ...voiceEngineForm, enabled: e.target.checked })
-                          }
-                          className="w-4 h-4 accent-accent-600"
-                        />
-                        启用 xa-voice 语音网关转发
-                      </label>
-
-                      <div className="grid sm:grid-cols-2 gap-4">
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                            xa-voice WebSocket 地址
-                          </label>
-                          <input
-                            type="text"
-                            value={voiceEngineForm.url}
-                            onChange={(e) =>
-                              setVoiceEngineForm({ ...voiceEngineForm, url: e.target.value })
-                            }
-                            placeholder="ws://xa-voice:37900/ws"
-                            className="w-full font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                            鉴权 Token（可选）
-                          </label>
-                          <input
-                            type="password"
-                            value={voiceEngineForm.token ?? ''}
-                            onChange={(e) =>
-                              setVoiceEngineForm({ ...voiceEngineForm, token: e.target.value })
-                            }
-                            placeholder="留空不鉴权"
-                            className="w-full"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Exclusive Wake-Word Mode Switcher: Custom vs Pre-trained */}
-                      <div className="space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-semibold text-slate-700">唤醒词模式(唤醒成功率: 小爱同学&gt;预训练专词&gt;自定义唤醒词)</label>
-                          <div className="inline-flex rounded-md bg-slate-100 p-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'pretrained' })
-                              }
-                              aria-pressed={(voiceEngineForm.wake_mode ?? 'pretrained') === 'pretrained'}
-                              className="xa-option"
-                            >
-                              预训练专词
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVoiceEngineForm({ ...voiceEngineForm, wake_mode: 'custom' })
-                              }
-                              aria-pressed={voiceEngineForm.wake_mode === 'custom'}
-                              className="xa-option"
-                            >
-                              自定义唤醒词
-                            </button>
-                          </div>
-                        </div>
-
-                        {voiceEngineForm.wake_mode === 'custom' ? (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
-                            <label className="block text-xs font-semibold text-slate-600">
-                              全局自定义唤醒词
-                            </label>
-                            <input
-                              type="text"
-                              value={voiceGlobalWakeText}
-                              onChange={(e) => setVoiceGlobalWakeText(e.target.value)}
-                              placeholder="豆包同学"
-                              className="w-full"
-                            />
-                          </div>
-                        ) : (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div>
-                                <div className="text-xs font-semibold text-slate-700">
-                                  选择预训练专词模型（openWakeWord）
-                                </div>
-                                <div className="text-[11px] text-slate-500 mt-0.5">
-                                  社区 `.onnx` 模型
-                                </div>
-                              </div>
-                              <span className="text-[11px] font-mono text-accent-700 bg-accent-50 px-2 py-0.5 rounded-md">
-                                已选 {(voiceEngineForm.oww_models ?? []).length} 个
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              {Array.from(
-                                new Set([
-                                  ...(voiceEngineSnap?.available_oww_models ?? []),
-                                  'hey_jarvis',
-                                  'alexa',
-                                  ...(voiceEngineForm.oww_models ?? []),
-                                ]),
-                              ).map((m) => {
-                                const active = (voiceEngineForm.oww_models ?? []).includes(m)
-                                const pretty = m.replace(/_/g, ' ')
-                                return (
-                                  <button
-                                    key={m}
-                                    type="button"
-                                    onClick={() => {
-                                      const cur = voiceEngineForm.oww_models ?? []
-                                      const next = active ? cur.filter((x) => x !== m) : [...cur, m]
-                                      setVoiceEngineForm({ ...voiceEngineForm, oww_models: next })
-                                    }}
-                                    aria-pressed={active}
-                                    className="xa-option xa-filter"
-                                  >
-                                    <span>{active ? '✓' : '+'}</span>
-                                    <span>{pretty}</span>
-                                  </button>
-                                )
-                              })}
-                            </div>
-                            <div className="space-y-1.5 pt-1">
-                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                                <span className="text-xs font-semibold text-slate-600">
-                                  触发阈值：{(voiceEngineForm.oww_threshold ?? 0.5).toFixed(2)}
-                                </span>
-                                <span className="text-[11px] text-slate-400">
-                                  越低越灵敏（推荐 0.40~0.55）
-                                </span>
-                              </div>
-                              <input
-                                type="range"
-                                min={0.15}
-                                max={0.85}
-                                step={0.05}
-                                value={voiceEngineForm.oww_threshold ?? 0.5}
-                                onChange={(e) =>
-                                  setVoiceEngineForm({
-                                    ...voiceEngineForm,
-                                    oww_threshold: Number(e.target.value),
-                                  })
-                                }
-                                className="w-full min-w-0 accent-accent-600 cursor-pointer"
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {voiceEngineSnap?.last_error && voiceEngineForm.enabled && (
-                        <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200/70 rounded-md px-3.5 py-2">
-                          连接提示：{voiceEngineSnap.last_error}
-                        </div>
-                      )}
-
-                      {voiceEngineSnap && voiceEngineSnap.active_uplinks.length > 0 && (
-                        <div className="rounded-md bg-slate-50 border border-slate-200/70 p-3 space-y-1.5">
-                          <div className="text-[11px] font-semibold text-slate-500">
-                            活跃音频上行流（{voiceEngineSnap.active_uplinks.length}）
-                          </div>
-                          {voiceEngineSnap.active_uplinks.map((u) => (
-                            <div
-                              key={u.device_id}
-                              className="flex items-center justify-between text-xs font-mono text-slate-700"
-                            >
-                              <span>
-                                {u.device_id} · {u.sample_rate}Hz {u.channels}ch {u.format}
-                              </span>
-                              <span className="text-accent-600 font-semibold">
-                                {u.frames_forwarded} frames
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* ASR Engine Selector: Local Hotwords vs SenseVoice FP32 vs Remote OpenAI-compatible API */}
-                      <div className="space-y-3 pt-4 border-t border-slate-100">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-semibold text-slate-700">语音转文字引擎 (ASR)</label>
-                          <div className="inline-flex flex-wrap rounded-md bg-slate-100 p-1 gap-0.5">
-                            {(
-                              [
-                                { id: 'local_hotwords', label: '本地热词增强 (Zipformer-zh)' },
-                                { id: 'local_sensevoice', label: '本地 SenseVoice (FP32)' },
-                                { id: 'remote', label: '远端 ASR API' },
-                              ] as const
-                            ).map((opt) => (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                onClick={() =>
-                                  setVoiceEngineForm({ ...voiceEngineForm, asr_mode: opt.id })
-                                }
-                                aria-pressed={(voiceEngineForm.asr_mode ?? 'local_hotwords') === opt.id}
-                                className="xa-option"
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {(voiceEngineForm.asr_mode ?? 'local_hotwords') === 'remote' ? (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-3">
-                            <div className="text-[11px] text-slate-500">
-                              支持使用 OpenAI <code className="font-mono">/v1/audio/transcriptions</code> 格式的接口（如 SiliconFlow、OpenAI Whisper、Groq 或自建 Faster-Whisper / FunASR 服务）；请求失败时自动回退本地 ASR。
-                            </div>
-                            <div className="grid sm:grid-cols-2 gap-3">
-                              <div className="sm:col-span-2">
-                                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                  远端 ASR 接口地址
-                                </label>
-                                <input
-                                  type="text"
-                                  value={voiceEngineForm.asr_remote_url ?? ''}
-                                  onChange={(e) =>
-                                    setVoiceEngineForm({
-                                      ...voiceEngineForm,
-                                      asr_remote_url: e.target.value,
-                                    })
-                                  }
-                                  placeholder="https://api.siliconflow.cn/v1/audio/transcriptions"
-                                  className="w-full font-mono"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                  API Key（Bearer Token）
-                                </label>
-                                <input
-                                  type="password"
-                                  value={voiceEngineForm.asr_remote_api_key ?? ''}
-                                  onChange={(e) =>
-                                    setVoiceEngineForm({
-                                      ...voiceEngineForm,
-                                      asr_remote_api_key: e.target.value,
-                                    })
-                                  }
-                                  placeholder="sk-..."
-                                  className="w-full font-mono"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                  模型名称
-                                </label>
-                                <input
-                                  type="text"
-                                  value={voiceEngineForm.asr_remote_model ?? ''}
-                                  onChange={(e) =>
-                                    setVoiceEngineForm({
-                                      ...voiceEngineForm,
-                                      asr_remote_model: e.target.value,
-                                    })
-                                  }
-                                  placeholder="FunAudioLLM/SenseVoiceSmall"
-                                  className="w-full font-mono"
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="rounded-lg bg-slate-50/90 border border-slate-200/70 p-4 space-y-2">
-                            <label className="block text-xs font-semibold text-slate-600">
-                              额外 ASR 热词（逗号分隔；已启用技能的关键词会自动同步加权，无需重复填写）
-                            </label>
-                            <input
-                              type="text"
-                              value={voiceExtraHotwordsText}
-                              onChange={(e) => setVoiceExtraHotwordsText(e.target.value)}
-                              placeholder="日程, 台式机, 播放, 哈基米"
-                              className="w-full"
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="xa-actions">
-                        <button
-                          onClick={saveVoiceEngine}
-                          className="xa-action"
-                        >
-                          保存语音引擎配置
-                        </button>
-                      </div>
-                    </div>
-
                     <div className="xa-card border bg-white space-y-4">
                       <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
                         <input
@@ -3413,10 +3246,11 @@ export default function App() {
         </div>
 
         {/* Mobile Bottom Navigation Bar */}
-        <nav className="xa-sidebar md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-4 gap-1">
+        <nav className="xa-sidebar md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1">
           {[
             { key: 'devices' as const, label: '设备' },
             { key: 'skills' as const, label: '技能' },
+            { key: 'voice' as const, label: '语音' },
             { key: 'system' as const, label: '设置' },
             { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
@@ -3441,7 +3275,7 @@ export default function App() {
           })}
         </nav>
 
-        {updates.prompt && <UpdateDialog model={updates} voice={!!voiceEngineSnap?.settings?.enabled} host={setDialogHost} copy={copyCommand} serverUrl={agentServerUrl} toast={showToast} />}
+        {updates.prompt && <UpdateDialog model={updates} voice={voiceEngineSnap?.settings?.input_mode === 'custom'} host={setDialogHost} copy={copyCommand} serverUrl={agentServerUrl} toast={showToast} />}
         {/* Add Speaker Modal (Cloud Accounts & Agent Setup) */}
         {showAddModal && (() => {
           const scriptUrl = buildInstallScriptUrl()

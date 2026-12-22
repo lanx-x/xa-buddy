@@ -249,7 +249,7 @@ impl XiaomiAecUplinkInput {
         profile_initialized: Arc<AtomicBool>,
         available: Arc<AtomicBool>,
         profile: Arc<RwLock<AudioProfile>>,
-        led: Arc<XiaomiLed>,
+        _led: Arc<XiaomiLed>,
     ) -> Self {
         Self {
             profile_initialized,
@@ -258,15 +258,17 @@ impl XiaomiAecUplinkInput {
                 "xiaomi_aec_uplink",
                 profile.clone(),
                 AlsaCaptureRole::FullDuplexEchoReference,
-            )
-            .with_observer(Arc::new(XiaomiCaptureLed { led })),
+            ),
             profile,
         }
     }
 }
 
+const INDICATOR_LED_TIMEOUT: Duration = Duration::from_secs(90);
+
 struct XiaomiLedState {
     indicator: xa_agent_protocol::IndicatorState,
+    indicator_since: Option<tokio::time::Instant>,
     capture_active: bool,
     l1_on: bool,
     l2_on: bool,
@@ -299,6 +301,7 @@ impl XiaomiLed {
         Self {
             state: Mutex::new(XiaomiLedState {
                 indicator: xa_agent_protocol::IndicatorState::Idle,
+                indicator_since: None,
                 capture_active: false,
                 l1_on: false,
                 l2_on: false,
@@ -311,12 +314,18 @@ impl XiaomiLed {
         let stop_handle = {
             let mut st = self.state.lock().await;
             st.indicator = state;
+            st.indicator_since = if matches!(state, xa_agent_protocol::IndicatorState::Idle) {
+                None
+            } else {
+                Some(tokio::time::Instant::now())
+            };
             self.apply_locked(&mut st).await;
             self.reconcile_refresher_locked(&mut st)
         };
         Self::stop_refresher_handle(stop_handle).await;
     }
 
+    #[allow(dead_code)]
     async fn set_capture_active(self: &Arc<Self>, active: bool) {
         let stop_handle = {
             let mut st = self.state.lock().await;
@@ -336,6 +345,7 @@ impl XiaomiLed {
         let stop_handle = {
             let mut st = self.state.lock().await;
             st.indicator = xa_agent_protocol::IndicatorState::Idle;
+            st.indicator_since = None;
             st.capture_active = false;
             st.refresher.take()
         };
@@ -343,9 +353,9 @@ impl XiaomiLed {
         let mut st = self.state.lock().await;
         let mut errors = Vec::new();
         if st.l1_on {
-            match run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await {
+            match run_ubus_quiet(&["call", "led", "shut", r#"{"L":6}"#]).await {
                 Ok(()) => st.l1_on = false,
-                Err(err) => errors.push(format!("L1 shut: {err}")),
+                Err(err) => errors.push(format!("L6 shut: {err}")),
             }
         }
         if st.l2_on {
@@ -391,6 +401,19 @@ impl XiaomiLed {
                         if *stop_rx.borrow() || !st.is_active() {
                             break;
                         }
+                        // Timeout guard: extinguish stale interaction LEDs if the server
+                        // stops updating (e.g. crash or dropped Idle command).
+                        if !st.capture_active
+                            && st
+                                .indicator_since
+                                .is_some_and(|since| since.elapsed() >= INDICATOR_LED_TIMEOUT)
+                        {
+                            st.indicator = xa_agent_protocol::IndicatorState::Idle;
+                            st.indicator_since = None;
+                            led.apply_locked(&mut st).await;
+                            st.refresher = None;
+                            break;
+                        }
                         // Only sync tracked on/off when `ubus call led status`
                         // succeeded; query timeouts/errors must not overwrite
                         // tracked state as extinguished.
@@ -432,9 +455,9 @@ impl XiaomiLed {
             !want_l2 && (matches!(st.indicator, IndicatorState::Listening) || st.capture_active);
         if want_l2 {
             if st.l1_on {
-                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await {
+                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":6}"#]).await {
                     Ok(()) => st.l1_on = false,
-                    Err(err) => warn!(error = %err, "failed to shut LED L1"),
+                    Err(err) => warn!(error = %err, "failed to shut LED L6"),
                 }
             }
             if !st.l2_on {
@@ -451,16 +474,16 @@ impl XiaomiLed {
                 }
             }
             if !st.l1_on {
-                match run_ubus_quiet(&["call", "led", "show", r#"{"L":1}"#]).await {
+                match run_ubus_quiet(&["call", "led", "show", r#"{"L":6}"#]).await {
                     Ok(()) => st.l1_on = true,
-                    Err(err) => warn!(error = %err, "failed to show LED L1"),
+                    Err(err) => warn!(error = %err, "failed to show LED L6"),
                 }
             }
         } else {
             if st.l1_on {
-                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":1}"#]).await {
+                match run_ubus_quiet(&["call", "led", "shut", r#"{"L":6}"#]).await {
                     Ok(()) => st.l1_on = false,
-                    Err(err) => warn!(error = %err, "failed to shut LED L1"),
+                    Err(err) => warn!(error = %err, "failed to shut LED L6"),
                 }
             }
             if st.l2_on {
@@ -485,11 +508,12 @@ async fn led_status_effects() -> Option<(bool, bool)> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     Some((
-        text.contains("\"type\": 1") || text.contains("\"type\":1"),
+        text.contains("\"type\": 6") || text.contains("\"type\":6"),
         text.contains("\"type\": 2") || text.contains("\"type\":2"),
     ))
 }
 
+#[allow(dead_code)]
 struct XiaomiCaptureLed {
     led: Arc<XiaomiLed>,
 }
@@ -1006,10 +1030,11 @@ impl XiaomiPlatform {
             playback_alsa_device: config.playback.alsa_device.clone(),
             hook_input: Arc::new(XiaomiAivsHookInput::new(config.watcher.enable_aivs_hook)),
             log_poll_input: Arc::new(XiaomiLogPollInput::new(config, executor.clone())),
-            uplink_input: Arc::new(
-                AlsaUplinkInput::with_profile("pcm_uplink", profile, AlsaCaptureRole::HalfDuplex)
-                    .with_observer(Arc::new(XiaomiCaptureLed { led: led.clone() })),
-            ),
+            uplink_input: Arc::new(AlsaUplinkInput::with_profile(
+                "pcm_uplink",
+                profile,
+                AlsaCaptureRole::HalfDuplex,
+            )),
             output: Arc::new(XiaomiAudioOutput {
                 executor: executor.clone(),
                 pcm_streams,

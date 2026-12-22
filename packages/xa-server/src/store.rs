@@ -165,45 +165,321 @@ fn default_true() -> bool {
     true
 }
 
+pub const VOICE_SETTINGS_SCHEMA_VERSION: u32 = 2;
+pub const SECRET_MASK: &str = "••••••••";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceInputModeConfig {
+    #[default]
+    Factory,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VadProviderConfig {
+    #[default]
+    XaVoice,
+    AsrBuiltin,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrProviderConfig {
+    #[default]
+    Wyoming,
+    OpenAi,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsProviderConfig {
+    #[default]
+    Factory,
+    Wyoming,
+    OpenAi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct KwsServiceConfig {
+    pub endpoint: String,
+    pub enabled_wake_words: Vec<String>,
+    /// Optional explicit mapping `wake_word_id -> skill_id` overriding global routing.
+    pub wake_word_skills: HashMap<String, String>,
+}
+
+impl Default for KwsServiceConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "tcp://xa-voice:10400".to_string(),
+            enabled_wake_words: Vec::new(),
+            wake_word_skills: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VadServiceConfig {
+    pub provider: VadProviderConfig,
+    pub endpoint: String,
+    pub wait_speech_timeout_sec: u32,
+    pub max_record_sec: u32,
+}
+
+impl Default for VadServiceConfig {
+    fn default() -> Self {
+        Self {
+            provider: VadProviderConfig::XaVoice,
+            endpoint: "tcp://xa-voice:10700".to_string(),
+            wait_speech_timeout_sec: 5,
+            max_record_sec: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AsrServiceConfig {
+    pub provider: AsrProviderConfig,
+    pub endpoint: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub language: String,
+    /// Conservative default `true`: file-based / offline ASR requires external `xa-voice` VAD.
+    #[serde(default = "default_true")]
+    pub requires_external_vad: bool,
+}
+
+impl Default for AsrServiceConfig {
+    fn default() -> Self {
+        Self {
+            provider: AsrProviderConfig::Wyoming,
+            endpoint: "tcp://xa-voice:10300".to_string(),
+            api_key: None,
+            model: "asr-sensevoice-small".to_string(),
+            language: "zh".to_string(),
+            requires_external_vad: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TtsServiceConfig {
+    pub provider: TtsProviderConfig,
+    pub endpoint: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub voice: String,
+    pub speaker: Option<String>,
+    pub speed: f32,
+    pub fallback_to_factory: bool,
+    /// Only sent to `xa-voice` (non-standard Wyoming `context.speed` extension).
+    pub send_speed_extension: bool,
+}
+
+impl Default for TtsServiceConfig {
+    fn default() -> Self {
+        Self {
+            provider: TtsProviderConfig::Factory,
+            endpoint: "tcp://xa-voice:10200".to_string(),
+            api_key: None,
+            model: "tts-1".to_string(),
+            voice: "tts-vits-zh-aishell3".to_string(),
+            speaker: Some("0".to_string()),
+            speed: 1.0,
+            fallback_to_factory: true,
+            send_speed_extension: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct XaVoiceAdminConfig {
+    pub url: String,
+    pub token: Option<String>,
+}
+
+impl Default for XaVoiceAdminConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://xa-voice:37900".to_string(),
+            token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VoiceInteractionConfig {
+    pub wake_sound: bool,
+    pub wake_reply: bool,
+    pub wake_reply_text: String,
+    pub wake_led: bool,
+    pub continuous_dialog: bool,
+    pub allow_barge_in: bool,
+}
+
+impl Default for VoiceInteractionConfig {
+    fn default() -> Self {
+        Self {
+            wake_sound: true,
+            wake_reply: true,
+            wake_reply_text: "我在".to_string(),
+            wake_led: true,
+            continuous_dialog: false,
+            allow_barge_in: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VoiceEngineSettings {
-    pub enabled: bool,
-    pub url: String,
-    pub token: Option<String>,
-    /// "custom" (Sherpa KWS + SenseVoice) | "pretrained" (openWakeWord ONNX)
-    pub wake_mode: String,
-    pub global_wake_words: Vec<String>,
-    pub oww_models: Vec<String>,
-    pub oww_threshold: f32,
-    /// "local_hotwords" (Zipformer-zh + Skill hotwords) | "local_sensevoice" (FP32) | "remote" (OpenAI-compatible HTTP ASR)
-    pub asr_mode: String,
-    pub asr_extra_hotwords: Vec<String>,
-    pub asr_remote_url: String,
-    pub asr_remote_api_key: Option<String>,
-    pub asr_remote_model: String,
-    pub default_tts_voice: String,
-    pub default_tts_speed: f32,
+    pub schema_version: u32,
+    pub input_mode: VoiceInputModeConfig,
+    pub kws: KwsServiceConfig,
+    pub vad: VadServiceConfig,
+    pub asr: AsrServiceConfig,
+    pub tts: TtsServiceConfig,
+    pub xa_voice_admin: XaVoiceAdminConfig,
+    pub interaction: VoiceInteractionConfig,
 }
 
 impl Default for VoiceEngineSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
-            url: "ws://xa-voice:37900/ws".to_string(),
-            token: None,
-            wake_mode: "pretrained".to_string(),
-            global_wake_words: vec!["贾维斯".to_string()],
-            oww_models: vec!["hey_jarvis".to_string()],
-            oww_threshold: 0.50,
-            asr_mode: "local_hotwords".to_string(),
-            asr_extra_hotwords: Vec::new(),
-            asr_remote_url: String::new(),
-            asr_remote_api_key: None,
-            asr_remote_model: "FunAudioLLM/SenseVoiceSmall".to_string(),
-            default_tts_voice: String::new(),
-            default_tts_speed: 1.0,
+            schema_version: VOICE_SETTINGS_SCHEMA_VERSION,
+            input_mode: VoiceInputModeConfig::Factory,
+            kws: KwsServiceConfig::default(),
+            vad: VadServiceConfig::default(),
+            asr: AsrServiceConfig::default(),
+            tts: TtsServiceConfig::default(),
+            xa_voice_admin: XaVoiceAdminConfig::default(),
+            interaction: VoiceInteractionConfig::default(),
         }
+    }
+}
+
+impl VoiceEngineSettings {
+    pub fn custom_input_enabled(&self) -> bool {
+        self.input_mode == VoiceInputModeConfig::Custom
+    }
+
+    pub fn normalize_and_validate(&mut self) -> Result<()> {
+        self.schema_version = VOICE_SETTINGS_SCHEMA_VERSION;
+        self.kws.endpoint = self.kws.endpoint.trim().to_string();
+        self.kws.enabled_wake_words = self
+            .kws
+            .enabled_wake_words
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.vad.endpoint = self.vad.endpoint.trim().to_string();
+        self.vad.wait_speech_timeout_sec = self.vad.wait_speech_timeout_sec.clamp(2, 30);
+        self.vad.max_record_sec = self.vad.max_record_sec.clamp(5, 60);
+        self.asr.endpoint = self.asr.endpoint.trim().to_string();
+        self.asr.model = self.asr.model.trim().to_string();
+        self.asr.language = self.asr.language.trim().to_string();
+        self.tts.endpoint = self.tts.endpoint.trim().to_string();
+        self.tts.model = self.tts.model.trim().to_string();
+        self.tts.voice = self.tts.voice.trim().to_string();
+        self.tts.speed = if self.tts.speed.is_finite() {
+            self.tts.speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        self.xa_voice_admin.url = self.xa_voice_admin.url.trim().trim_end_matches('/').to_string();
+
+        if self.input_mode == VoiceInputModeConfig::Custom {
+            crate::wyoming::parse_wyoming_addr(&self.kws.endpoint)
+                .context("唤醒词服务地址无效")?;
+            anyhow::ensure!(
+                !self.kws.enabled_wake_words.is_empty(),
+                "自定义语音输入至少需要勾选一个已安装的唤醒词"
+            );
+
+            // Hard rule (P0/P3): file-based ASR (OpenAI or Wyoming with requires_external_vad)
+            // MUST have `xa-voice` VAD enabled with a valid endpoint.
+            let needs_external_vad = self.asr.provider == AsrProviderConfig::OpenAi
+                || (self.asr.provider == AsrProviderConfig::Wyoming
+                    && self.asr.requires_external_vad);
+            if needs_external_vad {
+                anyhow::ensure!(
+                    self.vad.provider == VadProviderConfig::XaVoice,
+                    "当前所选 ASR 不支持自行断句，必须启用 xa-voice VAD"
+                );
+                crate::wyoming::parse_wyoming_addr(&self.vad.endpoint)
+                    .context("xa-voice VAD 服务地址无效")?;
+            } else if self.vad.provider == VadProviderConfig::XaVoice {
+                crate::wyoming::parse_wyoming_addr(&self.vad.endpoint)
+                    .context("xa-voice VAD 服务地址无效")?;
+            }
+
+            match self.asr.provider {
+                AsrProviderConfig::Wyoming => {
+                    crate::wyoming::parse_wyoming_addr(&self.asr.endpoint)
+                        .context("Wyoming ASR 服务地址无效")?;
+                }
+                AsrProviderConfig::OpenAi => {
+                    anyhow::ensure!(
+                        self.asr.endpoint.starts_with("http://")
+                            || self.asr.endpoint.starts_with("https://"),
+                        "OpenAI 兼容 ASR 地址必须以 http:// 或 https:// 开头"
+                    );
+                    anyhow::ensure!(!self.asr.model.is_empty(), "请填写 OpenAI 兼容 ASR 模型名称");
+                }
+            }
+        }
+
+        match self.tts.provider {
+            TtsProviderConfig::Factory => {}
+            TtsProviderConfig::Wyoming => {
+                crate::wyoming::parse_wyoming_addr(&self.tts.endpoint)
+                    .context("Wyoming TTS 服务地址无效")?;
+            }
+            TtsProviderConfig::OpenAi => {
+                anyhow::ensure!(
+                    self.tts.endpoint.starts_with("http://")
+                        || self.tts.endpoint.starts_with("https://"),
+                    "OpenAI 兼容 TTS 地址必须以 http:// 或 https:// 开头"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Preserves stored secrets when the client echoes `SECRET_MASK` or omits a previously set key.
+    pub fn merge_secrets_from(&mut self, previous: &Self) {
+        if self.asr.api_key.as_deref() == Some(SECRET_MASK) {
+            self.asr.api_key = previous.asr.api_key.clone();
+        }
+        if self.tts.api_key.as_deref() == Some(SECRET_MASK) {
+            self.tts.api_key = previous.tts.api_key.clone();
+        }
+        if self.xa_voice_admin.token.as_deref() == Some(SECRET_MASK) {
+            self.xa_voice_admin.token = previous.xa_voice_admin.token.clone();
+        }
+    }
+
+    /// Returns a copy safe for API responses (never leaks API keys or admin tokens).
+    pub fn masked(&self) -> Self {
+        let mut out = self.clone();
+        if out.asr.api_key.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.asr.api_key = Some(SECRET_MASK.to_string());
+        }
+        if out.tts.api_key.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.tts.api_key = Some(SECRET_MASK.to_string());
+        }
+        if out.xa_voice_admin.token.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.xa_voice_admin.token = Some(SECRET_MASK.to_string());
+        }
+        out
     }
 }
 
@@ -355,8 +631,49 @@ impl PersistentStore {
         Ok(())
     }
 
-    pub fn load_voice_engine(&self) -> Result<VoiceEngineSettings> {
-        self.load_json_or_default(&self.root.join("voice_engine.json"))
+    /// Loads v2 voice services settings. If an incompatible legacy v1 `voice_engine.json`
+    /// is encountered, safely falls back to default factory settings and returns `legacy_reset = true`.
+    pub fn load_voice_engine(&self) -> Result<(VoiceEngineSettings, bool)> {
+        let path = self.root.join("voice_engine.json");
+        if !path.exists() {
+            return Ok((VoiceEngineSettings::default(), false));
+        }
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("failed to read {path:?}"))?;
+        if raw.trim().is_empty() {
+            return Ok((VoiceEngineSettings::default(), false));
+        }
+        let parsed_val: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(error = %err, "voice_engine.json parse error, resetting to factory defaults");
+                return Ok((VoiceEngineSettings::default(), true));
+            }
+        };
+        let ver = parsed_val
+            .get("schema_version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if ver != u64::from(VOICE_SETTINGS_SCHEMA_VERSION) {
+            tracing::warn!(
+                found_version = ver,
+                "detected legacy incompatible voice_engine.json; falling back to default factory voice settings"
+            );
+            return Ok((VoiceEngineSettings::default(), true));
+        }
+        match serde_json::from_value::<VoiceEngineSettings>(parsed_val) {
+            Ok(mut settings) => {
+                if let Err(err) = settings.normalize_and_validate() {
+                    tracing::warn!(error = %err, "stored voice_engine.json failed validation; resetting to factory input");
+                    settings.input_mode = VoiceInputModeConfig::Factory;
+                }
+                Ok((settings, false))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "voice_engine.json schema mismatch; falling back to defaults");
+                Ok((VoiceEngineSettings::default(), true))
+            }
+        }
     }
 
     pub fn load_server_settings(&self) -> Result<ServerSettings> {

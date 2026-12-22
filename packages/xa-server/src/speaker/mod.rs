@@ -667,6 +667,7 @@ async fn execute_audio_item(
     device_id: &str,
     item: &QueuedItem,
     playback: Option<&Arc<PlaybackCoordinator>>,
+    voice_tts: Option<&(Arc<crate::voice_engine::VoiceEngineBridge>, crate::audio_proxy::AudioProxy)>,
 ) -> Result<()> {
     let is_proactive_foreground = item.source == TriggerSource::Proactive;
     let wait_for_eof = matches!(item.action, AudioAction::PlayUrl { .. });
@@ -717,19 +718,46 @@ async fn execute_audio_item(
             interrupt_first,
         } => {
             info!(event_name="tts.requested",%device_id,"请求文字播报");
-            let result = item
-                .backend
-                .speak(SpeakCmd {
-                    text: text.clone(),
-                    voice: voice.clone(),
-                    meta: RoutingMeta {
-                        dialog_id: dialog_id.clone(),
-                        playback_id: None,
-                        priority: item.priority,
-                    },
-                    interrupt_first: *interrupt_first,
-                })
-                .await;
+            let meta = RoutingMeta {
+                dialog_id: dialog_id.clone(),
+                playback_id: None,
+                priority: item.priority,
+            };
+            let result = if let Some((ve, proxy)) = voice_tts {
+                let tts_cfg = ve.raw_settings().tts;
+                if tts_cfg.provider != crate::store::TtsProviderConfig::Factory {
+                    crate::tts::speak_with_provider(
+                        ve.http_client(),
+                        proxy,
+                        item.backend.as_ref(),
+                        &tts_cfg,
+                        text,
+                        voice.clone(),
+                        meta,
+                        *interrupt_first,
+                    )
+                    .await
+                    .map_err(|e| xa_backend::BackendError::CommandFailed(format!("{e:#}")))
+                } else {
+                    item.backend
+                        .speak(SpeakCmd {
+                            text: text.clone(),
+                            voice: voice.clone(),
+                            meta,
+                            interrupt_first: *interrupt_first,
+                        })
+                        .await
+                }
+            } else {
+                item.backend
+                    .speak(SpeakCmd {
+                        text: text.clone(),
+                        voice: voice.clone(),
+                        meta,
+                        interrupt_first: *interrupt_first,
+                    })
+                    .await
+            };
             if result.is_ok() {
                 info!(event_name = "tts.ack", "音箱已确认播报命令");
             }
@@ -878,6 +906,7 @@ pub struct SpeakerRuntime {
     playback: Option<Arc<PlaybackCoordinator>>,
     audio_bus: Option<Arc<crate::audio_bus::AudioBus>>,
     audio_sessions: Option<Arc<crate::audio_session::AudioSessionRouter>>,
+    voice_tts: Option<(Arc<crate::voice_engine::VoiceEngineBridge>, crate::audio_proxy::AudioProxy)>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -912,8 +941,19 @@ impl SpeakerRuntime {
             playback,
             audio_bus: None,
             audio_sessions: None,
+            voice_tts: None,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Enables external TTS routing (Wyoming / OpenAI) for `AudioAction::Speak`.
+    pub fn with_voice_tts(
+        mut self,
+        voice_engine: Arc<crate::voice_engine::VoiceEngineBridge>,
+        audio_proxy: crate::audio_proxy::AudioProxy,
+    ) -> Self {
+        self.voice_tts = Some((voice_engine, audio_proxy));
+        self
     }
 
     /// Enables realtime audio sessions for this runtime. Session lifecycle is
@@ -1710,6 +1750,7 @@ impl SpeakerRuntime {
         };
         let policy = self.dnd.clone();
         let playback = self.speaker(&device_id).focus.clone();
+        let voice_tts = self.voice_tts.clone();
         self.speaker(&device_id)
             .request(Work {
                 source,
@@ -1732,7 +1773,7 @@ impl SpeakerRuntime {
                             skipped_reason: Some("dnd_active".into()),
                         })
                     } else {
-                        execute_audio_item(&device_id, &item, playback.as_ref())
+                        execute_audio_item(&device_id, &item, playback.as_ref(), voice_tts.as_ref())
                             .await
                             .map(|_| ArbiterOutcome {
                                 accepted: true,

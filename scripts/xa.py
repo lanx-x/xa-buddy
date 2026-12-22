@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import filecmp
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -1318,10 +1319,25 @@ def prepare_dev_app() -> bool:
     return True
 
 
+def _voice_runtime_fingerprint() -> str:
+    h = hashlib.sha256()
+    for fname in ("Dockerfile", "requirements.txt", "catalog.json"):
+        p = VOICE_DIR / fname
+        if p.is_file():
+            h.update(fname.encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
 def prepare_dev_voice(*, rebuild: bool = False) -> None:
     (VOICE_DIR / "models").mkdir(parents=True, exist_ok=True)
-    if rebuild or not docker_image_exists("xa-buddy-voice:dev-runtime"):
+    stamp = ROOT_DIR / "data" / ".voice-runtime.sha256"
+    fp = _voice_runtime_fingerprint()
+    stale = (not stamp.is_file()) or (stamp.read_text(encoding="utf-8").strip() != fp)
+    if rebuild or stale or not docker_image_exists("xa-buddy-voice:dev-runtime"):
         dev_compose("--profile", "all", "build", "xa-voice")
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(fp + "\n", encoding="utf-8")
 
 
 def http_ready(url: str) -> bool:

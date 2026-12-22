@@ -1,6 +1,16 @@
 export type OutputCapability = 'pcm_stream' | 'media_url' | 'native_tts'
 export type VoiceInputMode = 'local' | 'audio_stream'
 
+export type VoiceInteractionState =
+  | 'idle'
+  | 'monitoring'
+  | 'listening'
+  | 'processing'
+  | 'speaking'
+  | 'recording'
+  | 'muted'
+  | 'unavailable'
+
 export interface NativeTtsVoice {
   id: string
   label: string
@@ -52,6 +62,8 @@ export interface DeviceSummary {
   firmware_version?: string | null
   mic_muted?: boolean | null
   mic_recording?: boolean
+  voice_interaction_state?: VoiceInteractionState | null
+  voice_audio_uploading?: boolean | null
   sn?: string | null
   mac?: string | null
   vendor?: string
@@ -212,21 +224,117 @@ export interface RemoteSourceCatalog {
   skills: RemoteCatalogSkill[]
 }
 
-export interface VoiceEngineSettings {
-  enabled: boolean
+export type VoiceInputModeConfig = 'factory' | 'custom'
+export type VadProviderConfig = 'xa_voice' | 'asr_builtin'
+export type AsrProviderConfig = 'wyoming' | 'open_ai'
+export type TtsProviderConfig = 'factory' | 'wyoming' | 'open_ai'
+
+export interface KwsServiceConfig {
+  endpoint: string
+  enabled_wake_words: string[]
+  wake_word_skills: Record<string, string>
+}
+
+export interface VadServiceConfig {
+  provider: VadProviderConfig
+  endpoint: string
+  wait_speech_timeout_sec: number
+  max_record_sec: number
+}
+
+export interface AsrServiceConfig {
+  provider: AsrProviderConfig
+  endpoint: string
+  api_key?: string | null
+  model: string
+  language: string
+  requires_external_vad: boolean
+}
+
+export interface TtsServiceConfig {
+  provider: TtsProviderConfig
+  endpoint: string
+  api_key?: string | null
+  model: string
+  voice: string
+  speaker?: string | null
+  speed: number
+  fallback_to_factory: boolean
+  send_speed_extension: boolean
+}
+
+export interface XaVoiceAdminConfig {
   url: string
   token?: string | null
-  wake_mode: 'custom' | 'pretrained'
-  global_wake_words: string[]
-  oww_models: string[]
-  oww_threshold: number
-  asr_mode: 'local_hotwords' | 'local_sensevoice' | 'remote'
-  asr_extra_hotwords: string[]
-  asr_remote_url: string
-  asr_remote_api_key?: string | null
-  asr_remote_model: string
-  default_tts_voice: string
-  default_tts_speed: number
+}
+
+export interface VoiceInteractionConfig {
+  wake_sound: boolean
+  wake_reply: boolean
+  wake_reply_text: string
+  wake_led: boolean
+  continuous_dialog: boolean
+  allow_barge_in: boolean
+}
+
+export interface VoiceEngineSettings {
+  schema_version: number
+  input_mode: VoiceInputModeConfig
+  kws: KwsServiceConfig
+  vad: VadServiceConfig
+  asr: AsrServiceConfig
+  tts: TtsServiceConfig
+  xa_voice_admin: XaVoiceAdminConfig
+  interaction: VoiceInteractionConfig
+}
+
+export function defaultVoiceEngineSettings(): VoiceEngineSettings {
+  return {
+    schema_version: 2,
+    input_mode: 'factory',
+    kws: {
+      endpoint: 'tcp://xa-voice:10400',
+      enabled_wake_words: [],
+      wake_word_skills: {},
+    },
+    vad: {
+      provider: 'xa_voice',
+      endpoint: 'tcp://xa-voice:10700',
+      wait_speech_timeout_sec: 5,
+      max_record_sec: 30,
+    },
+    asr: {
+      provider: 'wyoming',
+      endpoint: 'tcp://xa-voice:10300',
+      api_key: null,
+      model: 'asr-sensevoice-small',
+      language: 'zh',
+      requires_external_vad: true,
+    },
+    tts: {
+      provider: 'factory',
+      endpoint: 'tcp://xa-voice:10200',
+      api_key: null,
+      model: 'tts-1',
+      voice: 'tts-vits-zh-aishell3',
+      speaker: '0',
+      speed: 1.0,
+      fallback_to_factory: true,
+      send_speed_extension: false,
+    },
+    xa_voice_admin: {
+      url: 'http://xa-voice:37900',
+      token: null,
+    },
+    interaction: {
+      wake_sound: true,
+      wake_reply: true,
+      wake_reply_text: '我在',
+      wake_led: true,
+      continuous_dialog: false,
+      allow_barge_in: true,
+    },
+  }
 }
 
 export interface ServerSettings { speaker_server_url: string }
@@ -241,10 +349,180 @@ export interface UplinkStreamInfo {
   frames_forwarded: number
 }
 
+export interface WakeConflict {
+  wake_word: string
+  skills: string[]
+}
+
+export interface ActiveWakeTestSnapshot {
+  device_id: string
+  wake_words: string[]
+  remaining_sec: number
+}
+
 export interface VoiceEngineSnapshot {
   settings: VoiceEngineSettings
   connected: boolean
   last_error?: string | null
+  legacy_config_reset?: boolean
   active_uplinks: UplinkStreamInfo[]
-  available_oww_models?: string[]
+  wake_conflicts?: WakeConflict[]
+  wake_test?: ActiveWakeTestSnapshot | null
+}
+
+export interface WyomingWakeModel {
+  name: string
+  description?: string | null
+  phrase?: string | null
+  installed: boolean
+  version?: string | null
+  languages: string[]
+}
+
+export interface WyomingWakeProgram {
+  name: string
+  description?: string | null
+  installed: boolean
+  version?: string | null
+  models: WyomingWakeModel[]
+}
+
+export interface WyomingAsrModel {
+  name: string
+  description?: string | null
+  installed: boolean
+  version?: string | null
+  languages: string[]
+}
+
+export interface WyomingAsrProgram {
+  name: string
+  description?: string | null
+  installed: boolean
+  version?: string | null
+  requires_external_vad: boolean
+  supports_transcript_streaming: boolean
+  models: WyomingAsrModel[]
+}
+
+export interface WyomingTtsVoice {
+  name: string
+  description?: string | null
+  installed: boolean
+  version?: string | null
+  languages: string[]
+  speakers?: { name: string }[] | null
+}
+
+export interface WyomingTtsProgram {
+  name: string
+  description?: string | null
+  installed: boolean
+  version?: string | null
+  supports_synthesize_streaming: boolean
+  voices: WyomingTtsVoice[]
+}
+
+export interface WyomingInfo {
+  wake: WyomingWakeProgram[]
+  asr: WyomingAsrProgram[]
+  tts: WyomingTtsProgram[]
+}
+
+export interface XaVoiceStatus {
+  version: string
+  build_flavor: string
+  status: string
+  cpu_threads: number
+  load_policy: 'on_demand' | 'manual' | 'resident'
+  rss_mb: number
+  loaded_models_count: number
+  loaded_models: string[]
+  active_models: Record<string, string>
+  wyoming_ports?: Record<string, number>
+  wake_words_count: number
+  custom_oww_count: number
+}
+
+export interface XaVoiceModelItem {
+  id: string
+  kind: 'kws' | 'vad' | 'asr' | 'tts'
+  name: string
+  description: string
+  catalog_version: string
+  languages: string[]
+  delivery: string
+  download_bytes: number
+  disk_bytes: number
+  license: string
+  commercial_use: string
+  notice: string
+  compatible: boolean
+  recommended?: boolean
+  disk_state: 'not_installed' | 'downloading' | 'installed' | 'update_available'
+  download_progress?: {
+    stage: 'downloading' | 'extracting' | 'verifying' | string
+    downloaded_bytes: number
+    total_bytes: number
+    percent: number | null
+  } | null
+  runtime_state: 'unloaded' | 'loading' | 'ready' | 'unloading' | 'failed'
+  error?: string | null
+  installed: boolean
+  active_version?: string | null
+  active_source?: string | null
+  previous_version?: string | null
+  has_builtin: boolean
+  latest_version: string
+  update_available: boolean
+  actual_disk_bytes: number
+  is_active_for_kind: boolean
+  ref_count: number
+  occupants: string[]
+}
+
+export interface XaVoiceWakeWord {
+  id: string
+  phrase: string
+  boosting_score: number
+  trigger_threshold: number
+  builtin?: boolean
+}
+
+export interface XaVoiceOwwModel {
+  id: string
+  name: string
+  filename: string
+  size_bytes: number
+  sha256: string
+  uploaded_at: number
+  available: boolean
+  source: string
+}
+
+export interface XaVoiceOnlineOwwModel {
+  id: string
+  slug: string
+  name: string
+  filename: string
+  download_url: string
+  size_bytes: number
+  license: string
+  installed: boolean
+}
+
+export interface XaVoiceHotwords {
+  user_hotwords: string[]
+  skill_hotwords: string[]
+  effective_hotwords: string[]
+  active_asr_model: string
+  supported_by_active_asr: boolean
+}
+
+export interface WakeTestHitEvent {
+  ts: string
+  device_id: string
+  wake_word: string
+  timestamp_ms?: number | null
+  score?: number | null
 }

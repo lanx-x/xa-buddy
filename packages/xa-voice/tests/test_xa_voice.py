@@ -183,6 +183,23 @@ class XaVoiceTests(unittest.TestCase):
         self.assertEqual(evts[1].text, "打开电脑")
         self.assertEqual(sess.state, "idle")
 
+    def test_find_first_locates_nested_zipformer_files(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from xa_voice.runtime import _find_first
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data" / "lang_char").mkdir(parents=True)
+            (root / "exp").mkdir(parents=True)
+            tokens = root / "data" / "lang_char" / "tokens.txt"
+            enc = root / "exp" / "encoder-epoch-12-avg-4.int8.onnx"
+            tokens.write_text("<blk> 0\n", encoding="utf-8")
+            enc.write_bytes(b"onnx")
+
+            self.assertEqual(_find_first(root, ("tokens.txt",)), tokens)
+            self.assertEqual(_find_first(root, ("encoder*int8*.onnx", "encoder*.onnx")), enc)
+
 
 if __name__ == "__main__":
     unittest.main()

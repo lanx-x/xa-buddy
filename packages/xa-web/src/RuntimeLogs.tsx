@@ -23,6 +23,12 @@ const levels = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR']
 const time = (e: Entry) => new Date(e.ts_ms).toLocaleTimeString('zh-CN', { hour12: false })
 const seconds = (ms: number) => (ms < 1000 ? ms + ' 毫秒' : (ms / 1000).toFixed(1) + ' 秒')
 
+function formatWakeWord(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (!s) return ''
+  return s.replace(/^(text|oww):/, '')
+}
+
 function groupBy(rows: Entry[], key: 'session_id' | 'dialog_id') {
   const groups = new Map<string, Entry[]>()
   for (const row of rows) {
@@ -100,6 +106,9 @@ function LogLine({ row }: { row: Entry }) {
           {row.event === 'session.ended' &&
             reasons[String(row.fields.reason)] &&
             ' · ' + reasons[String(row.fields.reason)]}
+          {['dialog.started', 'dialog.stopped'].includes(row.event) &&
+            !!row.fields.wake_word &&
+            ' · 唤醒词: ' + formatWakeWord(row.fields.wake_word)}
           {['dialog.started', 'dialog.stopped'].includes(row.event) && !!row.fields.text && ' · ' + String(row.fields.text)}
           {row.event === 'skill.responded' && !!row.fields.reply && ' · ' + String(row.fields.reply)}
         </span>
@@ -315,20 +324,41 @@ export function RuntimeLogs({ dialogs, devices, skills }: Props) {
                       {turns.length} 轮 · {seconds(last.ts_ms - first.ts_ms)} · {outcome(lastTurn)}
                     </span>
                     {turns.map(([dialog, lines]) => {
-                      const text = lines.find((e) => e.event === 'dialog.started' || e.event === 'dialog.stopped')?.fields.text
-                      return typeof text === 'string' && text && (
-                        <span key={dialog} className="block mt-1 whitespace-pre-wrap break-all">「{text}」</span>
+                      const entry = lines.find((e) => e.event === 'dialog.started' || e.event === 'dialog.stopped')
+                      const text = entry?.fields.text
+                      const wakeWord = formatWakeWord(
+                        entry?.fields.wake_word ?? lines.find((e) => e.fields.wake_word)?.fields.wake_word,
                       )
+                      return (typeof text === 'string' && text) || wakeWord ? (
+                        <span key={dialog} className="block mt-1 whitespace-pre-wrap break-all">
+                          {wakeWord && (
+                            <span className="inline-block mr-1.5 px-1.5 py-0.5 rounded text-[11px] font-medium bg-accent-50 text-accent-700 dark:bg-accent-950/60 dark:text-accent-300">
+                              {wakeWord}
+                            </span>
+                          )}
+                          {typeof text === 'string' && text ? `「${text}」` : ''}
+                        </span>
+                      ) : null
                     })}
                   </summary>
-                  {turns.map(([dialog, lines], i) => (
-                    <section key={dialog} className="mt-3 border-t border-slate-200 pt-3">
-                      <h4 className="font-semibold">第 {i + 1} 轮</h4>
-                      {lines.map((row) => (
-                        <LogLine key={row.id} row={row} />
-                      ))}
-                    </section>
-                  ))}
+                  {turns.map(([dialog, lines], i) => {
+                    const wakeWord = formatWakeWord(lines.find((e) => e.fields.wake_word)?.fields.wake_word)
+                    return (
+                      <section key={dialog} className="mt-3 border-t border-slate-200 pt-3">
+                        <h4 className="font-semibold">
+                          第 {i + 1} 轮
+                          {wakeWord && (
+                            <span className="ml-2 text-xs font-normal text-slate-500">
+                              唤醒词：{wakeWord}
+                            </span>
+                          )}
+                        </h4>
+                        {lines.map((row) => (
+                          <LogLine key={row.id} row={row} />
+                        ))}
+                      </section>
+                    )
+                  })}
                 </details>
               )
             })
