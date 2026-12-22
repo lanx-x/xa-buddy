@@ -49,14 +49,21 @@ def install_builtin_models(builtin_dir: Path, flavor: str) -> None:
         print(f"==> prebundling builtin {model.id}@{model.version} -> {final_dir}")
         with tempfile.TemporaryDirectory(prefix="xa_voice_builtin_") as tmp_str:
             tmp_dir = Path(tmp_str)
-            arc = tmp_dir / f"archive.{model.archive_type}"
             out_dir = tmp_dir / "payload"
-            _default_download_file(model.source_url, arc)
-            if model.sha256 and _sha256_file(arc).lower() != model.sha256.lower():
-                raise RuntimeError(f"SHA-256 mismatch for {model.id}")
-            _extract_archive_to_dir(
-                arc, out_dir, archive_type=model.archive_type, keep_files=model.keep_files
-            )
+            if model.archive_type == "single_file":
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target = out_dir / (model.target_filename or Path(model.source_url).name)
+                _default_download_file(model.source_url, target)
+                if model.sha256 and _sha256_file(target).lower() != model.sha256.lower():
+                    raise RuntimeError(f"SHA-256 mismatch for {model.id}")
+            else:
+                arc = tmp_dir / f"archive.{model.archive_type}"
+                _default_download_file(model.source_url, arc)
+                if model.sha256 and _sha256_file(arc).lower() != model.sha256.lower():
+                    raise RuntimeError(f"SHA-256 mismatch for {model.id}")
+                _extract_archive_to_dir(
+                    arc, out_dir, archive_type=model.archive_type, keep_files=model.keep_files
+                )
             _validate_model_dir_structure(model, out_dir)
             final_dir.parent.mkdir(parents=True, exist_ok=True)
             if final_dir.exists():

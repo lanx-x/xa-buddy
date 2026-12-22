@@ -47,9 +47,12 @@ class XaVoiceConfig:
     threads: int = 2
     token: str | None = None
     build_flavor: str = "oss"
+    preload_models: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> XaVoiceConfig:
+        raw_preload = os.getenv("XA_VOICE_PRELOAD_MODELS", "kws-wenetspeech-3.3m,vad-silero")
+        preload_models = tuple(m.strip() for m in raw_preload.split(",") if m.strip())
         return cls(
             host=os.getenv("XA_VOICE_HOST", "0.0.0.0"),
             http_port=int(os.getenv("XA_VOICE_HTTP_PORT", os.getenv("XA_VOICE_PORT", "37900"))),
@@ -62,6 +65,7 @@ class XaVoiceConfig:
             threads=max(1, int(os.getenv("XA_VOICE_THREADS", "2"))),
             token=(os.getenv("XA_VOICE_TOKEN") or "").strip() or None,
             build_flavor=os.getenv("XA_VOICE_BUILD_FLAVOR", "oss").strip() or "oss",
+            preload_models=preload_models,
         )
 
 
@@ -116,8 +120,20 @@ class XaVoiceApp:
             wyoming_ports=wyoming_ports,
         )
         await self.http.start()
+        for mid in self.config.preload_models:
+            if not self.manager.resolve_active_version(mid):
+                logger.info("skip preload %s (not installed)", mid)
+                continue
+            try:
+                await self.manager.load_model(mid)
+                logger.info("preloaded model: %s", mid)
+            except Exception as exc:
+                logger.warning("failed to preload model %s: %s", mid, exc)
+        loaded = self.manager.loaded_model_ids()
         logger.info(
-            "xa-voice ready (0 models loaded): http=%d kws=%d vad=%d asr=%d tts=%d",
+            "xa-voice ready (%d models loaded: %s): http=%d kws=%d vad=%d asr=%d tts=%d",
+            len(loaded),
+            ",".join(loaded) or "none",
             self.http.port,
             self.kws.port,
             self.vad.port,

@@ -68,6 +68,7 @@ class CatalogModel:
     redistribution: str = ""
     notice: str = ""
     min_runtime_version: str | None = None
+    recommended: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> CatalogModel:
@@ -108,6 +109,7 @@ class CatalogModel:
             redistribution=str(raw.get("redistribution", "")),
             notice=str(raw.get("notice", "")),
             min_runtime_version=raw.get("min_runtime_version"),
+            recommended=bool(raw.get("recommended", False)),
         )
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -128,6 +130,7 @@ class CatalogModel:
             "redistribution": self.redistribution,
             "notice": self.notice,
             "compatible": is_runtime_compatible(self.min_runtime_version),
+            "recommended": self.recommended,
         }
 
 
