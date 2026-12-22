@@ -24,7 +24,8 @@ services:
       - XA_LOG_FILTER
       - TZ=Asia/Shanghai
 
-  # Optional standalone voice engine (wake word + local ASR/VAD).
+  # Optional lightweight standalone voice engine (Wyoming KWS/VAD/ASR/TTS + HTTP admin).
+  # Starts with 0 loaded models; only Chinese KWS is prebundled (oss flavor).
   # Start with: docker compose --profile all up -d
   xa-voice:
     profiles: ["all"]
@@ -34,5 +35,13 @@ services:
     volumes:
       - ./voice-models:/models
     environment:
+      - XA_VOICE_HTTP_PORT=37900
+      - XA_VOICE_KWS_PORT=10400
+      - XA_VOICE_VAD_PORT=10700
+      - XA_VOICE_ASR_PORT=10300
+      - XA_VOICE_TTS_PORT=10200
       - XA_VOICE_MODELS_DIR=/models
+      - XA_VOICE_BUILTIN_DIR=/opt/xa-voice/builtin
+      - XA_VOICE_THREADS=${XA_VOICE_THREADS:-2}
+      - XA_VOICE_TOKEN
       - TZ=Asia/Shanghai

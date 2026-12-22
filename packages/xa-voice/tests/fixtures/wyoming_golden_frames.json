@@ -1,0 +1,427 @@
+{
+  "wyoming_version": "1.12.0",
+  "frames": {
+    "describe": {
+      "wire_header_line": "{\"type\": \"describe\", \"version\": \"1.12.0\"}",
+      "wire_data_json": "",
+      "payload_length": 0,
+      "logical_type": "describe",
+      "logical_data": {}
+    },
+    "select_program": {
+      "wire_header_line": "{\"type\": \"select-program\", \"version\": \"1.12.0\", \"data_length\": 24}",
+      "wire_data_json": "{\"name\": \"xa-voice-kws\"}",
+      "payload_length": 0,
+      "logical_type": "select-program",
+      "logical_data": {
+        "name": "xa-voice-kws"
+      }
+    },
+    "info_kws": {
+      "wire_header_line": "{\"type\": \"info\", \"version\": \"1.12.0\", \"data_length\": 735}",
+      "wire_data_json": "{\"asr\": [], \"tts\": [], \"handle\": [], \"intent\": [], \"wake\": [{\"name\": \"xa-voice-kws\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": \"Sherpa-ONNX Chinese KWS\", \"version\": \"1.0.0\", \"models\": [{\"name\": \"text:nihao_xiaozhi\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": \"你好小智\", \"version\": \"2024-01-01\", \"languages\": [\"zh\"], \"phrase\": \"你好小智\"}, {\"name\": \"text:fallback_only\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": null, \"version\": \"2024-01-01\", \"languages\": [\"zh\"], \"phrase\": null}]}], \"mic\": [], \"snd\": []}",
+      "payload_length": 0,
+      "logical_type": "info",
+      "logical_data": {
+        "asr": [],
+        "tts": [],
+        "handle": [],
+        "intent": [],
+        "wake": [
+          {
+            "name": "xa-voice-kws",
+            "attribution": {
+              "name": "xa-voice",
+              "url": "https://github.com/lanx-x/xa-buddy"
+            },
+            "installed": true,
+            "description": "Sherpa-ONNX Chinese KWS",
+            "version": "1.0.0",
+            "models": [
+              {
+                "name": "text:nihao_xiaozhi",
+                "attribution": {
+                  "name": "xa-voice",
+                  "url": "https://github.com/lanx-x/xa-buddy"
+                },
+                "installed": true,
+                "description": "你好小智",
+                "version": "2024-01-01",
+                "languages": [
+                  "zh"
+                ],
+                "phrase": "你好小智"
+              },
+              {
+                "name": "text:fallback_only",
+                "attribution": {
+                  "name": "xa-voice",
+                  "url": "https://github.com/lanx-x/xa-buddy"
+                },
+                "installed": true,
+                "description": null,
+                "version": "2024-01-01",
+                "languages": [
+                  "zh"
+                ],
+                "phrase": null
+              }
+            ]
+          }
+        ],
+        "mic": [],
+        "snd": []
+      }
+    },
+    "info_asr": {
+      "wire_header_line": "{\"type\": \"info\", \"version\": \"1.12.0\", \"data_length\": 865}",
+      "wire_data_json": "{\"asr\": [{\"name\": \"xa-voice-asr\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": \"Sherpa-ONNX ASR\", \"version\": \"1.0.0\", \"models\": [{\"name\": \"asr-sensevoice-small\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": \"SenseVoice Small INT8\", \"version\": \"2024-07-17\", \"languages\": [\"zh\", \"en\"]}, {\"name\": \"asr-zipformer-zh\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": false, \"description\": \"Zipformer-zh INT8\", \"version\": \"2023-06-15\", \"languages\": [\"zh\"]}], \"supports_transcript_streaming\": false, \"requires_external_vad\": true, \"prefers_auto_gain_enabled\": false, \"prefers_noise_reduction_enabled\": false}], \"tts\": [], \"handle\": [], \"intent\": [], \"wake\": [], \"mic\": [], \"snd\": []}",
+      "payload_length": 0,
+      "logical_type": "info",
+      "logical_data": {
+        "asr": [
+          {
+            "name": "xa-voice-asr",
+            "attribution": {
+              "name": "xa-voice",
+              "url": "https://github.com/lanx-x/xa-buddy"
+            },
+            "installed": true,
+            "description": "Sherpa-ONNX ASR",
+            "version": "1.0.0",
+            "models": [
+              {
+                "name": "asr-sensevoice-small",
+                "attribution": {
+                  "name": "xa-voice",
+                  "url": "https://github.com/lanx-x/xa-buddy"
+                },
+                "installed": true,
+                "description": "SenseVoice Small INT8",
+                "version": "2024-07-17",
+                "languages": [
+                  "zh",
+                  "en"
+                ]
+              },
+              {
+                "name": "asr-zipformer-zh",
+                "attribution": {
+                  "name": "xa-voice",
+                  "url": "https://github.com/lanx-x/xa-buddy"
+                },
+                "installed": false,
+                "description": "Zipformer-zh INT8",
+                "version": "2023-06-15",
+                "languages": [
+                  "zh"
+                ]
+              }
+            ],
+            "supports_transcript_streaming": false,
+            "requires_external_vad": true,
+            "prefers_auto_gain_enabled": false,
+            "prefers_noise_reduction_enabled": false
+          }
+        ],
+        "tts": [],
+        "handle": [],
+        "intent": [],
+        "wake": [],
+        "mic": [],
+        "snd": []
+      }
+    },
+    "info_tts": {
+      "wire_header_line": "{\"type\": \"info\", \"version\": \"1.12.0\", \"data_length\": 834}",
+      "wire_data_json": "{\"asr\": [], \"tts\": [{\"name\": \"xa-voice-tts\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": \"Sherpa-ONNX TTS\", \"version\": \"1.0.0\", \"voices\": [{\"name\": \"tts-vits-zh-aishell3\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": true, \"description\": \"VITS AISHELL-3\", \"version\": \"2024-04-08\", \"languages\": [\"zh\"], \"speakers\": [{\"name\": \"0\"}, {\"name\": \"1\"}]}, {\"name\": \"tts-matcha-zh-baker\", \"attribution\": {\"name\": \"xa-voice\", \"url\": \"https://github.com/lanx-x/xa-buddy\"}, \"installed\": false, \"description\": \"Matcha zh-baker (non-commercial)\", \"version\": \"2024-05-02\", \"languages\": [\"zh\"], \"speakers\": [{\"name\": \"0\"}]}], \"supports_synthesize_streaming\": false}], \"handle\": [], \"intent\": [], \"wake\": [], \"mic\": [], \"snd\": []}",
+      "payload_length": 0,
+      "logical_type": "info",
+      "logical_data": {
+        "asr": [],
+        "tts": [
+          {
+            "name": "xa-voice-tts",
+            "attribution": {
+              "name": "xa-voice",
+              "url": "https://github.com/lanx-x/xa-buddy"
+            },
+            "installed": true,
+            "description": "Sherpa-ONNX TTS",
+            "version": "1.0.0",
+            "voices": [
+              {
+                "name": "tts-vits-zh-aishell3",
+                "attribution": {
+                  "name": "xa-voice",
+                  "url": "https://github.com/lanx-x/xa-buddy"
+                },
+                "installed": true,
+                "description": "VITS AISHELL-3",
+                "version": "2024-04-08",
+                "languages": [
+                  "zh"
+                ],
+                "speakers": [
+                  {
+                    "name": "0"
+                  },
+                  {
+                    "name": "1"
+                  }
+                ]
+              },
+              {
+                "name": "tts-matcha-zh-baker",
+                "attribution": {
+                  "name": "xa-voice",
+                  "url": "https://github.com/lanx-x/xa-buddy"
+                },
+                "installed": false,
+                "description": "Matcha zh-baker (non-commercial)",
+                "version": "2024-05-02",
+                "languages": [
+                  "zh"
+                ],
+                "speakers": [
+                  {
+                    "name": "0"
+                  }
+                ]
+              }
+            ],
+            "supports_synthesize_streaming": false
+          }
+        ],
+        "handle": [],
+        "intent": [],
+        "wake": [],
+        "mic": [],
+        "snd": []
+      }
+    },
+    "detect": {
+      "wire_header_line": "{\"type\": \"detect\", \"version\": \"1.12.0\", \"data_length\": 33}",
+      "wire_data_json": "{\"names\": [\"text:nihao_xiaozhi\"]}",
+      "payload_length": 0,
+      "logical_type": "detect",
+      "logical_data": {
+        "names": [
+          "text:nihao_xiaozhi"
+        ]
+      }
+    },
+    "detect_any": {
+      "wire_header_line": "{\"type\": \"detect\", \"version\": \"1.12.0\", \"data_length\": 15}",
+      "wire_data_json": "{\"names\": null}",
+      "payload_length": 0,
+      "logical_type": "detect",
+      "logical_data": {
+        "names": null
+      }
+    },
+    "detection": {
+      "wire_header_line": "{\"type\": \"detection\", \"version\": \"1.12.0\", \"data_length\": 66}",
+      "wire_data_json": "{\"name\": \"text:nihao_xiaozhi\", \"timestamp\": 1200, \"speaker\": null}",
+      "payload_length": 0,
+      "logical_type": "detection",
+      "logical_data": {
+        "name": "text:nihao_xiaozhi",
+        "timestamp": 1200,
+        "speaker": null
+      }
+    },
+    "detection_nulls": {
+      "wire_header_line": "{\"type\": \"detection\", \"version\": \"1.12.0\", \"data_length\": 50}",
+      "wire_data_json": "{\"name\": null, \"timestamp\": null, \"speaker\": null}",
+      "payload_length": 0,
+      "logical_type": "detection",
+      "logical_data": {
+        "name": null,
+        "timestamp": null,
+        "speaker": null
+      }
+    },
+    "not_detected": {
+      "wire_header_line": "{\"type\": \"not-detected\", \"version\": \"1.12.0\"}",
+      "wire_data_json": "",
+      "payload_length": 0,
+      "logical_type": "not-detected",
+      "logical_data": {}
+    },
+    "not_detected_with_context": {
+      "wire_header_line": "{\"type\": \"not-detected\", \"version\": \"1.12.0\", \"data_length\": 32}",
+      "wire_data_json": "{\"context\": {\"stream_id\": \"s1\"}}",
+      "payload_length": 0,
+      "logical_type": "not-detected",
+      "logical_data": {
+        "context": {
+          "stream_id": "s1"
+        }
+      }
+    },
+    "audio_start": {
+      "wire_header_line": "{\"type\": \"audio-start\", \"version\": \"1.12.0\", \"data_length\": 61}",
+      "wire_data_json": "{\"rate\": 16000, \"width\": 2, \"channels\": 1, \"timestamp\": 1000}",
+      "payload_length": 0,
+      "logical_type": "audio-start",
+      "logical_data": {
+        "rate": 16000,
+        "width": 2,
+        "channels": 1,
+        "timestamp": 1000
+      }
+    },
+    "audio_start_null_ts": {
+      "wire_header_line": "{\"type\": \"audio-start\", \"version\": \"1.12.0\", \"data_length\": 61}",
+      "wire_data_json": "{\"rate\": 16000, \"width\": 2, \"channels\": 1, \"timestamp\": null}",
+      "payload_length": 0,
+      "logical_type": "audio-start",
+      "logical_data": {
+        "rate": 16000,
+        "width": 2,
+        "channels": 1,
+        "timestamp": null
+      }
+    },
+    "audio_chunk_32ms_1024b": {
+      "wire_header_line": "{\"type\": \"audio-chunk\", \"version\": \"1.12.0\", \"data_length\": 59, \"payload_length\": 1024}",
+      "wire_data_json": "{\"rate\": 16000, \"width\": 2, \"channels\": 1, \"timestamp\": 32}",
+      "payload_length": 1024,
+      "logical_type": "audio-chunk",
+      "logical_data": {
+        "rate": 16000,
+        "width": 2,
+        "channels": 1,
+        "timestamp": 32
+      }
+    },
+    "audio_chunk_null_ts": {
+      "wire_header_line": "{\"type\": \"audio-chunk\", \"version\": \"1.12.0\", \"data_length\": 61, \"payload_length\": 1024}",
+      "wire_data_json": "{\"rate\": 16000, \"width\": 2, \"channels\": 1, \"timestamp\": null}",
+      "payload_length": 1024,
+      "logical_type": "audio-chunk",
+      "logical_data": {
+        "rate": 16000,
+        "width": 2,
+        "channels": 1,
+        "timestamp": null
+      }
+    },
+    "audio_stop": {
+      "wire_header_line": "{\"type\": \"audio-stop\", \"version\": \"1.12.0\", \"data_length\": 19}",
+      "wire_data_json": "{\"timestamp\": 1600}",
+      "payload_length": 0,
+      "logical_type": "audio-stop",
+      "logical_data": {
+        "timestamp": 1600
+      }
+    },
+    "audio_stop_null_ts": {
+      "wire_header_line": "{\"type\": \"audio-stop\", \"version\": \"1.12.0\", \"data_length\": 19}",
+      "wire_data_json": "{\"timestamp\": null}",
+      "payload_length": 0,
+      "logical_type": "audio-stop",
+      "logical_data": {
+        "timestamp": null
+      }
+    },
+    "voice_started": {
+      "wire_header_line": "{\"type\": \"voice-started\", \"version\": \"1.12.0\", \"data_length\": 19}",
+      "wire_data_json": "{\"timestamp\": 1500}",
+      "payload_length": 0,
+      "logical_type": "voice-started",
+      "logical_data": {
+        "timestamp": 1500
+      }
+    },
+    "voice_stopped": {
+      "wire_header_line": "{\"type\": \"voice-stopped\", \"version\": \"1.12.0\", \"data_length\": 19}",
+      "wire_data_json": "{\"timestamp\": 2200}",
+      "payload_length": 0,
+      "logical_type": "voice-stopped",
+      "logical_data": {
+        "timestamp": 2200
+      }
+    },
+    "transcribe_full": {
+      "wire_header_line": "{\"type\": \"transcribe\", \"version\": \"1.12.0\", \"data_length\": 147}",
+      "wire_data_json": "{\"name\": \"asr-sensevoice-small\", \"language\": \"zh\", \"vad_sensitivity\": \"default\", \"transcript_names\": [\"米家\"], \"transcript_terms\": [\"客厅灯\"]}",
+      "payload_length": 0,
+      "logical_type": "transcribe",
+      "logical_data": {
+        "name": "asr-sensevoice-small",
+        "language": "zh",
+        "vad_sensitivity": "default",
+        "transcript_names": [
+          "米家"
+        ],
+        "transcript_terms": [
+          "客厅灯"
+        ]
+      }
+    },
+    "transcript_start": {
+      "wire_header_line": "{\"type\": \"transcript-start\", \"version\": \"1.12.0\", \"data_length\": 18}",
+      "wire_data_json": "{\"language\": \"zh\"}",
+      "payload_length": 0,
+      "logical_type": "transcript-start",
+      "logical_data": {
+        "language": "zh"
+      }
+    },
+    "transcript_chunk": {
+      "wire_header_line": "{\"type\": \"transcript-chunk\", \"version\": \"1.12.0\", \"data_length\": 18}",
+      "wire_data_json": "{\"text\": \"打开\"}",
+      "payload_length": 0,
+      "logical_type": "transcript-chunk",
+      "logical_data": {
+        "text": "打开"
+      }
+    },
+    "transcript_stop": {
+      "wire_header_line": "{\"type\": \"transcript-stop\", \"version\": \"1.12.0\"}",
+      "wire_data_json": "",
+      "payload_length": 0,
+      "logical_type": "transcript-stop",
+      "logical_data": {}
+    },
+    "transcript": {
+      "wire_header_line": "{\"type\": \"transcript\", \"version\": \"1.12.0\", \"data_length\": 45}",
+      "wire_data_json": "{\"text\": \"打开客厅灯\", \"language\": \"zh\"}",
+      "payload_length": 0,
+      "logical_type": "transcript",
+      "logical_data": {
+        "text": "打开客厅灯",
+        "language": "zh"
+      }
+    },
+    "synthesize_with_speed": {
+      "wire_header_line": "{\"type\": \"synthesize\", \"version\": \"1.12.0\", \"data_length\": 147}",
+      "wire_data_json": "{\"text\": \"好的，已打开客厅灯。\", \"voice\": {\"name\": \"tts-vits-zh-aishell3\", \"language\": \"zh\", \"speaker\": \"0\"}, \"context\": {\"speed\": 1.15}}",
+      "payload_length": 0,
+      "logical_type": "synthesize",
+      "logical_data": {
+        "text": "好的，已打开客厅灯。",
+        "voice": {
+          "name": "tts-vits-zh-aishell3",
+          "language": "zh",
+          "speaker": "0"
+        },
+        "context": {
+          "speed": 1.15
+        }
+      }
+    },
+    "error": {
+      "wire_header_line": "{\"type\": \"error\", \"version\": \"1.12.0\", \"data_length\": 62}",
+      "wire_data_json": "{\"text\": \"model not installed\", \"code\": \"model_not_installed\"}",
+      "payload_length": 0,
+      "logical_type": "error",
+      "logical_data": {
+        "text": "model not installed",
+        "code": "model_not_installed"
+      }
+    }
+  }
+}

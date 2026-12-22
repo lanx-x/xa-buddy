@@ -3,22 +3,28 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        XA_VOICE_BUILD_FLAVOR: "${XA_VOICE_BUILD_FLAVOR:-oss}"
     image: xa-voice:latest
     container_name: xa-voice
     restart: unless-stopped
+    # Bind to localhost or trusted LAN only; Wyoming ports have no built-in TLS/auth.
     ports:
-      - "${XA_VOICE_PORT:-37900}:37900"
+      - "127.0.0.1:${XA_VOICE_HTTP_PORT:-37900}:37900"
+      - "127.0.0.1:${XA_VOICE_KWS_PORT:-10400}:10400"
+      - "127.0.0.1:${XA_VOICE_VAD_PORT:-10700}:10700"
+      - "127.0.0.1:${XA_VOICE_ASR_PORT:-10300}:10300"
+      - "127.0.0.1:${XA_VOICE_TTS_PORT:-10200}:10200"
     environment:
       XA_VOICE_HOST: "0.0.0.0"
-      XA_VOICE_PORT: "37900"
+      XA_VOICE_HTTP_PORT: "37900"
+      XA_VOICE_KWS_PORT: "10400"
+      XA_VOICE_VAD_PORT: "10700"
+      XA_VOICE_ASR_PORT: "10300"
+      XA_VOICE_TTS_PORT: "10200"
       XA_VOICE_MODELS_DIR: "/models"
+      XA_VOICE_BUILTIN_DIR: "/opt/xa-voice/builtin"
       XA_VOICE_THREADS: "${XA_VOICE_THREADS:-2}"
-      XA_VOICE_GAIN_DB: "${XA_VOICE_GAIN_DB:-24.0}"
-      XA_VOICE_KWS_SCORE: "${XA_VOICE_KWS_SCORE:-3.2}"
-      XA_VOICE_KWS_THRESHOLD: "${XA_VOICE_KWS_THRESHOLD:-0.12}"
-      XA_VOICE_OWW_MODELS: "${XA_VOICE_OWW_MODELS:-all}"
-      XA_VOICE_OWW_THRESHOLD: "${XA_VOICE_OWW_THRESHOLD:-0.50}"
-      XA_VOICE_ASR_LANGUAGE: "${XA_VOICE_ASR_LANGUAGE:-zh}"
       XA_VOICE_TOKEN: "${XA_VOICE_TOKEN:-}"
       XA_VOICE_LOG_LEVEL: "${XA_VOICE_LOG_LEVEL:-INFO}"
     volumes:

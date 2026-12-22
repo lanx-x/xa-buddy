@@ -166,6 +166,15 @@ pub fn build_router(state: AppState) -> Router {
             get(api_get_voice_engine).put(api_put_voice_engine),
         )
         .route(
+            "/api/v1/voice/config",
+            get(api_get_voice_engine).put(api_put_voice_engine),
+        )
+        .route("/api/v1/voice/probe", post(api_voice_probe))
+        .route("/api/v1/voice/tts/preview", post(api_voice_tts_preview))
+        .route("/api/v1/voice/wake-test/start", post(api_voice_wake_test_start))
+        .route("/api/v1/voice/wake-test/stop", post(api_voice_wake_test_stop))
+        .route("/api/v1/voice/admin/{*path}", any(api_voice_admin_proxy))
+        .route(
             "/api/v1/system/server",
             get(api_get_server_settings).put(api_put_server_settings),
         )
@@ -1209,7 +1218,251 @@ async fn api_put_voice_engine(
             });
             Json(snap).into_response()
         }
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct VoiceProbeRequest {
+    /// "wyoming" | "openai"
+    provider: String,
+    endpoint: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn api_voice_probe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceProbeRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    let provider = req.provider.trim().to_ascii_lowercase();
+    let timeout = std::time::Duration::from_secs(6);
+    match provider.as_str() {
+        "wyoming" => match crate::wyoming::describe(&req.endpoint, timeout).await {
+            Ok(info) => Json(serde_json::json!({
+                "ok": true,
+                "provider": "wyoming",
+                "info": info,
+            }))
+            .into_response(),
+            Err(err) => json_error(StatusCode::BAD_GATEWAY, format!("{err:#}")),
+        },
+        "openai" => {
+            // If user sent masked secret, substitute stored ASR/TTS key
+            let raw_cfg = state.voice_engine.raw_settings();
+            let key = match req.api_key.as_deref() {
+                Some(crate::store::SECRET_MASK) => raw_cfg
+                    .asr
+                    .api_key
+                    .as_deref()
+                    .or(raw_cfg.tts.api_key.as_deref()),
+                other => other,
+            };
+            match crate::tts::probe_openai_models(
+                state.voice_engine.http_client(),
+                &req.endpoint,
+                key,
+                timeout,
+            )
+            .await
+            {
+                Ok(models) => Json(serde_json::json!({
+                    "ok": true,
+                    "provider": "openai",
+                    "models": models,
+                }))
+                .into_response(),
+                Err(err) => json_error(StatusCode::BAD_GATEWAY, format!("{err:#}")),
+            }
+        }
+        _ => json_error(StatusCode::BAD_REQUEST, "unsupported probe provider"),
+    }
+}
+
+#[derive(Deserialize)]
+struct VoiceTtsPreviewRequest {
+    device_id: String,
+    text: String,
+    #[serde(default)]
+    tts: Option<crate::store::TtsServiceConfig>,
+}
+
+async fn api_voice_tts_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VoiceTtsPreviewRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    let text = req.text.trim();
+    if text.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "试听文本不能为空");
+    }
+    let Some(backend) = state.devices.get_backend(&req.device_id) else {
+        return json_error(StatusCode::NOT_FOUND, "未找到目标音箱");
+    };
+    if !backend.is_online() {
+        return json_error(StatusCode::BAD_REQUEST, "目标音箱当前离线");
+    }
+    let saved = state.voice_engine.raw_settings();
+    let mut tts_cfg = req.tts.unwrap_or_else(|| saved.tts.clone());
+    if tts_cfg.api_key.as_deref() == Some(crate::store::SECRET_MASK) {
+        tts_cfg.api_key = saved.tts.api_key.clone();
+    }
+    let meta = xa_agent_protocol::RoutingMeta {
+        dialog_id: None,
+        playback_id: None,
+        priority: xa_skill_protocol::priority::VOICE,
+    };
+    match crate::tts::speak_with_provider(
+        state.voice_engine.http_client(),
+        &state.audio_proxy,
+        backend.as_ref(),
+        &tts_cfg,
+        text,
+        None,
+        meta,
+        true,
+    )
+    .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct WakeTestStartRequest {
+    device_id: String,
+    wake_words: Vec<String>,
+    #[serde(default = "default_wake_test_sec")]
+    duration_sec: u64,
+}
+
+fn default_wake_test_sec() -> u64 {
+    30
+}
+
+async fn api_voice_wake_test_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WakeTestStartRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    let Some(backend) = state.devices.get_backend(&req.device_id) else {
+        return json_error(StatusCode::NOT_FOUND, "未找到测试音箱");
+    };
+    if !backend.is_online() || !backend.backend_capabilities().input_mode_control {
+        return json_error(StatusCode::BAD_REQUEST, "该音箱不支持自定义语音采集测试");
+    }
+    match state
+        .voice_engine
+        .start_wake_test(req.device_id.clone(), req.wake_words, req.duration_sec)
+    {
+        Ok(active) => {
+            let ve = state.voice_engine.clone();
+            tokio::spawn(async move {
+                ve.apply_input_mode(backend.as_ref(), false).await;
+            });
+            Json(serde_json::json!({ "ok": true, "wake_test": active })).into_response()
+        }
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn api_voice_wake_test_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    state.voice_engine.stop_wake_test();
+    let ve = state.voice_engine.clone();
+    tokio::spawn(async move {
+        ve.sync_input_modes().await;
+    });
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+/// Auth-gated reverse proxy to the optional `xa-voice` HTTP management server (`37900`),
+/// injecting `XA_VOICE_TOKEN` server-side so credentials never reach the browser.
+async fn api_voice_admin_proxy(
+    State(state): State<AppState>,
+    Path(subpath): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state.config, &headers) {
+        return resp;
+    }
+    let admin = state.voice_engine.raw_settings().xa_voice_admin;
+    let base = admin.url.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return json_error(StatusCode::BAD_REQUEST, "未配置有效的 xa-voice 管理地址");
+    }
+    let clean_sub = subpath.trim_start_matches('/');
+    if clean_sub.contains("..") {
+        return json_error(StatusCode::BAD_REQUEST, "invalid proxy path");
+    }
+    let query_suffix = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let target_url = format!("{base}/api/{clean_sub}{query_suffix}");
+
+    const MAX_PROXY_BODY: usize = 64 * 1024 * 1024; // 64 MiB
+    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY).await {
+        Ok(b) => b,
+        Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "上传内容超过 64 MiB 限制"),
+    };
+
+    let mut out_req = state
+        .voice_engine
+        .http_client()
+        .request(method, &target_url)
+        .timeout(std::time::Duration::from_secs(120))
+        .body(body_bytes);
+
+    for hdr in ["content-type", "x-filename", "x-display-name", "x-version", "x-sha256"] {
+        if let Some(val) = headers.get(hdr) {
+            out_req = out_req.header(hdr, val);
+        }
+    }
+    if let Some(tok) = admin.token.as_deref().filter(|s| !s.is_empty()) {
+        out_req = out_req.bearer_auth(tok);
+    }
+
+    match out_req.send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, ct)
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(err) => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("无法连接到 xa-voice 管理服务 ({base}): {err}"),
+        ),
     }
 }
 

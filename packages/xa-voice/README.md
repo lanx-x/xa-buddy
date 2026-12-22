@@ -1,60 +1,41 @@
-# `xa-voice` — 独立多唤醒词 + 本地 ASR 语音引擎
+# xa-voice
 
-`xa-voice` 是 `xa-buddy` 的独立语音引擎 Sidecar（纯 CPU 运行，零云端 API 依赖，支持 Docker 与 Mac/Linux 原生运行）：
-- **多唤醒词 KWS**：`sherpa-onnx` Zipformer WenetSpeech，支持在 `xa-buddy` Web UI 动态修改全局唤醒词与各 Skill 专属唤醒词，通过 `pypinyin` 实时热重载；
-- **端点检测 VAD**：Silero VAD 自动判停；
-- **本地离线 ASR**：SenseVoice-Small (int8)，普通 CPU 上 100–300ms 识别中/英/粤/日/韩语音。
+`xa-voice` 是面向 `xa-buddy`（及标准 Wyoming 客户端）的轻量级本地语音引擎，默认 **0 模型加载启动**，所有模型均通过 HTTP 管理接口按需下载、按需加载、手动或切换模型时释放内存。
 
-## 与 xa-server 本地联调
+> **破坏性变更说明**：本版本不再兼容旧版 `ws://xa-voice:37900/ws` WebSocket 协议及旧版平铺 `/models/{kws,vad,asr,oww}` 目录。旧版 `voice_engine.json` 在 `xa-server` 启动时会自动安全回落到原厂模式并提示重新配置。
 
-在仓库根目录运行 `make dev-all`，两个服务共用开发网络。只开发语音引擎时，运行 `make dev-voice` 即可单独启动或重新加载本地源码。首次启动下载的模型保存在 `packages/xa-voice/models/`，后续启动复用。
+## 端口布局
 
-修改 `requirements.txt` 或语音服务的 `Dockerfile` 后，在根目录依次运行以下命令。
+| 端口 | 环境变量 | 协议 | 用途 |
+| ---: | --- | --- | --- |
+| `10400` | `XA_VOICE_KWS_PORT` | Wyoming TCP | 唤醒词检测（Sherpa-ONNX KWS / openWakeWord） |
+| `10700` | `XA_VOICE_VAD_PORT` | Wyoming TCP | 专用 Silero VAD 端点检测（`xa-voice` 扩展端口） |
+| `10300` | `XA_VOICE_ASR_PORT` | Wyoming TCP | 离线语音识别（SenseVoice Small / Zipformer-zh 热词） |
+| `10200` | `XA_VOICE_TTS_PORT` | Wyoming TCP | 离线分句流式语音合成（VITS AISHELL-3 / Matcha） |
+| `37900` | `XA_VOICE_HTTP_PORT` | HTTP/1.1 | 专属资源与模型管理 API（可选 `XA_VOICE_TOKEN` Bearer 鉴权） |
 
-```bash
-make dev-voice-runtime  # 用 uv 安装依赖并重建开发镜像，保留当前容器
-make dev-voice          # 使用新镜像启动或替换 xa-voice，保留模型目录
+> 安全提示：四个 Wyoming TCP 端口默认无加密、无认证，仅推荐部署在 Docker 内网或受信任局域网内。
+
+## 轻量化与目录规范
+
+- **唯一预置模型**：`XA_VOICE_BUILD_FLAVOR=oss`（默认）仅预置精简 INT8 中文唤醒模型（`kws-wenetspeech-3.3m`）至只读目录 `/opt/xa-voice/builtin/`；`commercial` 风味不预置任何模型。
+- **持久化挂载卷 `/models`**：由 `xa-voice` 内部 HTTP 管理接口托管（下载、更新、回退、删除与离线包/专词上传），结构如下：
+
+```text
+/opt/xa-voice/builtin/                  # 镜像只读预置目录
+└── kws/<model_id>/<version>/
+
+/models/                                # Docker 持久卷
+├── manifest.json                       # 模型索引、source 来源与当前/上一版本指针
+├── config.json                         # 自定义文本唤醒词、ASR 热词、加载策略
+├── managed/<kind>/<model_id>/<version>/
+├── custom/oww/<slug>.onnx
+└── .staging/
 ```
 
-只修改 Python 源码时，运行第二条命令即可。两个命令都不会重启 xa-server 或更改控制台中的语音引擎开关。
-
-使用 `make log` 跟踪日志，使用 `make dev-stop` 停止开发服务。联调参数放在仓库根目录的 `.env`。详细步骤见[联调独立语音引擎](../../README.md#联调独立语音引擎)。
-
-## 独立运行
-
-以下两种方式都从仓库根目录开始。与开发容器共用默认端口和模型目录，请先停止已有实例。
-
-### 方式一：本机直接运行（Mac / Linux）
-
-```bash
-cd packages/xa-voice
-python3 -m venv .venv && source .venv/bin/activate
-uv pip install -r requirements.txt
-python3 download_models.py
-python3 -m xa_voice.server
-```
-
-优先使用 `uv` 安装依赖；未安装 `uv` 时可改用 `pip install -r requirements.txt`（`make build-voice` 也会在检测到 `uv` 时自动使用它）。
-
-### 方式二：Docker Compose 一键部署（推荐）
+## 运行测试
 
 ```bash
 cd packages/xa-voice
-docker compose up -d --build
-docker compose logs -f
+uv run --python 3.11 --with pytest --with websockets --with numpy --with "wyoming==1.12.0" python3 -m pytest -v
 ```
-
-镜像基于 `ghcr.io/astral-sh/uv:python3.11-bookworm-slim`（Debian slim / glibc），使用 `uv pip install` 安装依赖。未切换到 Alpine 是因为 `onnxruntime` 与 `sherpa-onnx` 目前只提供 manylinux（glibc）wheel，没有 musllinux 构建。
-
-首次启动会自动将 Sherpa-ONNX 模型（KWS + Silero VAD + SenseVoice-Small int8）下载并持久化到 `./models`，后续重启无需重复下载。如需鉴权或调整 CPU 线程数，可在同目录放 `.env`：
-
-```env
-XA_VOICE_PORT=37900
-XA_VOICE_THREADS=2
-XA_VOICE_TOKEN=your-secret-token
-```
-
-## 在 `xa-buddy` Web UI 中启用
-1. 打开 **「设置」** → 开启 **独立语音引擎（`xa-voice`）**，填写 `ws://xa-voice:37900/ws`（两项服务在同一 Compose 网络时使用。服务端运行在宿主机上时填 `ws://127.0.0.1:37900/ws`。分开部署时填写服务端可访问的语音引擎地址）与全局唤醒词（如 `贾维斯`）并保存；
-2. 在任意 Skill 的配置弹窗中可填写 **专属唤醒词**（例如给大模型 Skill 绑定 `豆包同学`）；
-3. 在音箱设备卡片上将语音输入方案切换为 **「独立语音引擎 (PCM 上行)」** 即可生效。

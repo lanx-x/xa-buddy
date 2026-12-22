@@ -79,6 +79,17 @@ pub enum SseEvent {
         name: String,
         detail: String,
     },
+    WakeTestHit {
+        device_id: String,
+        wake_word: String,
+        timestamp_ms: Option<i64>,
+        score: Option<f32>,
+    },
+    VoiceStatus {
+        input_mode: String,
+        kws_connected: bool,
+        last_error: Option<String>,
+    },
 }
 
 impl SseEvent {
@@ -95,6 +106,8 @@ impl SseEvent {
             SseEvent::UpdateFailed { .. } => "update_failed",
             SseEvent::SkillStatus { .. } => "skill_status",
             SseEvent::PreemptEvent { .. } => "preempt_event",
+            SseEvent::WakeTestHit { .. } => "wake_test_hit",
+            SseEvent::VoiceStatus { .. } => "voice_status",
         }
     }
 }
