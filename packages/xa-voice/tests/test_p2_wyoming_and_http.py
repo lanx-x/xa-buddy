@@ -260,6 +260,17 @@ class P2WyomingAndHttpTests(unittest.IsolatedAsyncioTestCase):
         c_401, _ = await asyncio.to_thread(_http_call, self.ports["http"], "GET", "/api/status")
         self.assertEqual(c_401, 401)
 
+        # Default builtin wake words are seeded and cannot be added twice
+        c_dup, _ = await asyncio.to_thread(
+            _http_call,
+            self.ports["http"],
+            "POST",
+            "/api/wake-words",
+            token="secret-admin-token",
+            json_body={"phrase": "你好小智"},
+        )
+        self.assertEqual(c_dup, 409)
+
         # Add text wake word via HTTP -> immediately appears in Wyoming KWS Info
         c_add, word = await asyncio.to_thread(
             _http_call,
@@ -267,7 +278,7 @@ class P2WyomingAndHttpTests(unittest.IsolatedAsyncioTestCase):
             "POST",
             "/api/wake-words",
             token="secret-admin-token",
-            json_body={"phrase": "你好小智"},
+            json_body={"phrase": "你好小伴"},
         )
         self.assertEqual(c_add, 201)
         wid = word["id"]
@@ -277,8 +288,12 @@ class P2WyomingAndHttpTests(unittest.IsolatedAsyncioTestCase):
             ev = await _read_t(c)
             assert ev is not None
             info = Info.from_event(ev)
-            self.assertEqual([m.name for m in info.wake[0].models], [wid])
-            self.assertEqual(info.wake[0].models[0].phrase, "你好小智")
+            models = {m.name: m for m in info.wake[0].models}
+            self.assertEqual(
+                sorted(m.phrase for m in info.wake[0].models),
+                sorted(["小爱搭子", "你好小智", "你好小伴"]),
+            )
+            self.assertEqual(models[wid].phrase, "你好小伴")
 
         # Streaming KWS detection loads ONLY kws-wenetspeech-3.3m (NOT vad/asr/tts)
         speech_pcm = struct.pack("<1600h", *([8000] * 1600))
