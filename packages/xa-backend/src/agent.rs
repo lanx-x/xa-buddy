@@ -1006,6 +1006,9 @@ fn handle_agent_text(shared: &AgentShared, sess: &ActiveSession, raw_text: &str)
                     .device_info
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+                if let Some(vol) = info.volume {
+                    *shared.volume.write().unwrap_or_else(|e| e.into_inner()) = Some(vol);
+                }
                 if shared.online.swap(true, Ordering::AcqRel) {
                     let _ = sess.cancel_tx.send(true);
                     return;

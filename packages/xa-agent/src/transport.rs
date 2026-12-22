@@ -822,6 +822,13 @@ where
                 if current != last_mic_muted {
                     last_mic_muted = current;
                     if let Some(muted) = current {
+                        if muted {
+                            // Physical mic mute has highest priority: clear interaction LED immediately.
+                            let _ = runtime
+                                .platform
+                                .set_indicator(xa_agent_protocol::IndicatorState::Idle)
+                                .await;
+                        }
                         if let Some(msg) = encode_agent_msg(AgentMessage::MicState { muted }) {
                             if out_tx.try_send(msg).is_err() {
                                 break Err(anyhow::anyhow!(
@@ -860,6 +867,10 @@ where
             bin = uplink_rx.recv() => {
                 match bin {
                     Ok(bytes) => {
+                        // Never upload microphone audio while hardware mic is muted.
+                        if last_mic_muted == Some(true) {
+                            continue;
+                        }
                         // Best-effort drop on backpressure so audio never blocks control frames
                         let _ = bin_tx.try_send(bytes);
                     }
@@ -1774,6 +1785,7 @@ mod tests {
                 sn: None,
                 firmware_version: None,
                 mic_muted: None,
+                volume: None,
                 echo_probe: None,
             },
             platform: platform.clone(),

@@ -1526,6 +1526,7 @@ mod tests {
                 sn: None,
                 firmware_version: None,
                 mic_muted: None,
+                volume: None,
                 echo_probe: None,
             })
         }
