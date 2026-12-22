@@ -12,7 +12,7 @@ import SkillFrame from './SkillFrame'
 import SchemaForm, { type JsonSchemaProperty } from './SchemaForm'
 import SpeakerArt, { getSpeakerProductName } from './SpeakerArt'
 import VoiceServicesCard from './VoiceServicesCard'
-import XaVoiceAdminModal from './XaVoiceAdminModal'
+import VoiceAdmin from './VoiceAdmin'
 import { defaultVoiceEngineSettings } from './types'
 import type {
   ActivityEntry,
@@ -34,7 +34,14 @@ import type {
   XiaomiCloudStatus,
 } from './types'
 
-type NavTab = 'devices' | 'skills' | 'system' | 'activity' | `panel:${string}`
+const voiceViews = [
+  ['voice', '语音配置'],
+  ['voice/models', '模型管理'],
+  ['voice/wake', '唤醒词'],
+  ['voice/hotwords', '识别热词'],
+] as const
+type VoiceRoute = typeof voiceViews[number][0]
+type NavTab = 'devices' | 'skills' | 'system' | 'activity' | VoiceRoute | `panel:${string}`
 type ThemeMode = 'light' | 'dark' | 'system'
 
 const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true'
@@ -47,6 +54,7 @@ function parseRoute(pathname: string): NavTab {
   }
   clean = clean.replace(/\/+$/, '') || '/'
   if (clean === '/skills') return 'skills'
+  for (const [route] of voiceViews) if (clean === `/${route}`) return route
   if (clean === '/system') return 'system'
   if (clean === '/activity') return 'activity'
   if (clean.startsWith('/panel/')) {
@@ -231,6 +239,11 @@ function RuntimeHint({ message }: { message?: string | null }) {
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>(() => readCurrentRoute())
+  const activeTab = tab.startsWith('voice/') ? 'voice' : tab
+  const workspaceMain = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (activeTab === 'voice') workspaceMain.current?.scrollTo(0, 0)
+  }, [tab, activeTab])
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('xa-theme')
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
@@ -394,10 +407,11 @@ export default function App() {
   const [triggerWakeWordsText, setTriggerWakeWordsText] = useState('')
   const [triggerEvents, setTriggerEvents] = useState<string[]>([])
 
-  // Global Voice Services settings & xa-voice admin modal state
+  // Keep the draft across view changes, separate from the last applied snapshot.
   const [voiceEngineSnap, setVoiceEngineSnap] = useState<VoiceEngineSnapshot | null>(null)
   const [voiceEngineForm, setVoiceEngineForm] = useState<VoiceEngineSettings>(defaultVoiceEngineSettings)
-  const [showVoiceAdminModal, setShowVoiceAdminModal] = useState(false)
+  const [voiceLoadError, setVoiceLoadError] = useState(false)
+  const voiceSavePending = useRef(false)
   const [voiceAdminRefreshKey, setVoiceAdminRefreshKey] = useState(0)
   const [wakeTestHits, setWakeTestHits] = useState<WakeTestHitEvent[]>([])
   const [serverSettings, setServerSettings] = useState<ServerSettings>({ speaker_server_url: '' })
@@ -428,13 +442,13 @@ export default function App() {
 
   // Media ownership may change without a hardware playback-status transition.
   useEffect(() => {
-    if (tab !== 'devices' && tab !== 'system') return
+    if (activeTab !== 'devices' && activeTab !== 'system' && activeTab !== 'voice') return
     const refresh = () => { void loadDevices().catch(() => { }) }
     refresh()
-    if (tab !== 'devices') return
+    if (activeTab === 'system') return
     const timer = window.setInterval(refresh, 2000)
     return () => window.clearInterval(timer)
-  }, [tab, loadDevices])
+  }, [activeTab, loadDevices])
 
   const loadSkills = useCallback(async () => {
     const res = await fetch('/api/v1/skills')
@@ -442,10 +456,9 @@ export default function App() {
   }, [])
 
   const loadSystem = useCallback(async () => {
-    const [dRes, qRes, vRes, hRes, sRes] = await Promise.all([
+    const [dRes, qRes, hRes, sRes] = await Promise.all([
       fetch('/api/v1/system/dnd'),
       fetch('/api/v1/system/queue'),
-      fetch('/api/v1/system/voice-engine'),
       fetch('/api/v1/system/http-api'),
       fetch('/api/v1/system/server'),
     ])
@@ -456,10 +469,18 @@ export default function App() {
       const data = (await sRes.json()) as Partial<ServerSettings>
       setServerSettings({ speaker_server_url: typeof data.speaker_server_url === 'string' ? data.speaker_server_url : '' })
     }
-    if (vRes.ok) {
-      const snap: VoiceEngineSnapshot = await vRes.json()
+  }, [])
+
+  const loadVoice = useCallback(async () => {
+    setVoiceLoadError(false)
+    try {
+      const res = await fetch('/api/v1/voice/config')
+      if (!res.ok) throw new Error(String(res.status))
+      const snap: VoiceEngineSnapshot = await res.json()
       setVoiceEngineSnap(snap)
       setVoiceEngineForm(snap.settings)
+    } catch {
+      setVoiceLoadError(true)
     }
   }, [])
 
@@ -536,9 +557,10 @@ export default function App() {
     loadDevices()
     loadSkills()
     loadSystem()
+    void loadVoice()
     reloadUpdates()
     loadXiaomiCloud()
-  }, [loadDevices, loadSkills, loadSystem, reloadUpdates, loadXiaomiCloud])
+  }, [loadDevices, loadSkills, loadSystem, loadVoice, reloadUpdates, loadXiaomiCloud])
 
   useEffect(() => {
     return () => {
@@ -1352,33 +1374,38 @@ export default function App() {
     }
   }
 
-  const saveVoiceEngine = async (overrideSettings?: VoiceEngineSettings): Promise<boolean> => {
-    const payload = overrideSettings ?? voiceEngineForm
-    const res = await fetch('/api/v1/voice/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    if (res.ok) {
-      const snap: VoiceEngineSnapshot = await res.json()
-      setVoiceEngineSnap(snap)
-      setVoiceEngineForm(snap.settings)
-      showToast('success', '语音服务配置已保存并应用')
-      return true
-    } else {
-      const err = await res.json().catch(() => ({}))
-      showToast('error', `保存失败: ${err.error ?? res.status}`)
+  const saveVoiceEngine = async (admin?: XaVoiceAdminConfig): Promise<boolean> => {
+    if (!voiceEngineSnap || voiceSavePending.current) {
+      showToast('info', '正在同步语音配置，请稍后重试')
       return false
     }
-  }
-
-  const saveVoiceAdminConfig = async (nextAdmin: XaVoiceAdminConfig): Promise<boolean> => {
-    const nextSettings: VoiceEngineSettings = {
-      ...voiceEngineForm,
-      xa_voice_admin: nextAdmin,
+    // The API replaces all settings. Never send unrelated draft edits with a connection change.
+    const payload = admin ? { ...voiceEngineSnap.settings, xa_voice_admin: admin } : voiceEngineForm
+    voiceSavePending.current = true
+    try {
+      const res = await fetch('/api/v1/voice/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        showToast('error', `保存失败：${err.error ?? res.status}`)
+        return false
+      }
+      const snap: VoiceEngineSnapshot = await res.json()
+      setVoiceEngineSnap(snap)
+      setVoiceEngineForm(current => admin
+        ? { ...current, xa_voice_admin: snap.settings.xa_voice_admin }
+        : current === payload ? snap.settings : current)
+      showToast('success', admin ? '连接设置已保存' : '语音服务配置已保存并应用')
+      return true
+    } catch {
+      showToast('error', '无法保存语音配置，请检查网络后重试')
+      return false
+    } finally {
+      voiceSavePending.current = false
     }
-    setVoiceEngineForm(nextSettings)
-    return saveVoiceEngine(nextSettings)
   }
 
   const saveServerSettings = async () => {
@@ -1393,7 +1420,7 @@ export default function App() {
   const runningSkillsCount = skills.filter((s) => s.status === 'running').length
   const panelSkills = skills.filter(s => s.ui_mount)
   const activePanelSkillId = tab.startsWith('panel:') ? tab.slice('panel:'.length) : null
-  const mobileTab = drawerSkill || activePanelSkillId ? 'skills' : tab
+  const mobileTab = drawerSkill || activePanelSkillId ? 'skills' : activeTab
   const activePanelSkill = activePanelSkillId
     ? panelSkills.find((s) => s.id === activePanelSkillId) ?? null
     : null
@@ -1467,10 +1494,11 @@ export default function App() {
           {[
             { key: 'devices' as const, label: '音箱管理', badge: `${onlineCount}/${devices.length}` },
             { key: 'skills' as const, label: '技能中心', badge: `${runningSkillsCount}` },
+            { key: 'voice' as const, label: '语音服务' },
             { key: 'system' as const, label: '设置', badge: dnd.enabled ? '勿扰已启用' : undefined },
             { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
-            const active = tab === item.key
+            const active = activeTab === item.key
             return (
               <button
                 key={item.key}
@@ -1567,6 +1595,7 @@ export default function App() {
         <div ref={workspaceRef} className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
           {/* Main Content */}
           <main
+            ref={workspaceMain}
             className={`xa-workspace flex-1 min-w-0 min-h-0 flex flex-col transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${drawerSkill
               ? '-translate-x-1/3 opacity-75 md:translate-x-0 md:opacity-100'
               : 'translate-x-0 opacity-100'
@@ -1592,8 +1621,8 @@ export default function App() {
             {!activePanelSkillId && (
               <div className="xa-toolbar">
                 <h2 className="xa-toolbar-title">
-                  <NavIcon name={tab} />
-                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : tab === 'system' ? '设置' : '运行日志'}</span>
+                  <NavIcon name={activeTab} />
+                  <span>{tab === 'devices' ? '音箱管理' : tab === 'skills' ? '技能中心' : activeTab === 'voice' ? '语音服务' : tab === 'system' ? '设置' : '运行日志'}</span>
                 </h2>
                 <span className="xa-toolbar-status">在线音箱 {onlineCount} / {devices.length}</span>
               </div>
@@ -2578,12 +2607,62 @@ export default function App() {
                   </div>
                 )}
 
+                {activeTab === 'voice' && (
+                  <section className="xa-voice space-y-4 min-w-0" aria-label="语音服务">
+                    <nav aria-label="语音服务视图" className="flex border-b border-slate-200">
+                      {voiceViews.map(([route, label]) => (
+                        <button key={route} type="button" aria-current={tab === route ? 'page' : undefined}
+                          onClick={() => navigate(route)}
+                          className={`flex-1 sm:flex-none sm:px-5 py-2.5 -mb-px border-b-2 text-xs sm:text-sm cursor-pointer ${
+                            tab === route ? 'border-accent-600 text-accent-700 font-semibold'
+                              : 'border-transparent text-slate-600 hover:text-accent-700'
+                          }`}>
+                          {label}
+                        </button>
+                      ))}
+                    </nav>
+                    {!voiceEngineSnap ? (
+                      <div className="flex items-center gap-3 text-sm text-slate-600" role="status">
+                        {voiceLoadError ? <>语音配置加载失败<button className="xa-action secondary" onClick={loadVoice}>重试</button></> : '正在读取语音配置…'}
+                      </div>
+                    ) : tab === 'voice' ? (
+                      <VoiceServicesCard
+                        snap={voiceEngineSnap}
+                        form={voiceEngineForm}
+                        onChange={setVoiceEngineForm}
+                        onSave={async () => { await saveVoiceEngine() }}
+                        onReset={() => setVoiceEngineForm(voiceEngineSnap.settings)}
+                        onOpenAdmin={() => navigate('voice/models')}
+                        devices={devices}
+                        devicesLoaded={devicesLoaded}
+                        applicableCount={voiceEngineDevices.applicable}
+                        onNavigateDevices={() => navigate('devices')}
+                        speakerServerUrl={speakerServerUrl}
+                        toast={showToast}
+                        adminRefreshKey={voiceAdminRefreshKey}
+                      />
+                    ) : (
+                      <VoiceAdmin
+                        tab={tab === 'voice/wake' ? 'wake' : tab === 'voice/hotwords' ? 'hotwords' : 'models'}
+                        adminConfig={voiceEngineSnap.settings.xa_voice_admin}
+                        onAdminConfigChange={saveVoiceEngine}
+                        devices={devices}
+                        wakeTestHits={wakeTestHits}
+                        onClearWakeTestHits={() => setWakeTestHits([])}
+                        onMutated={() => setVoiceAdminRefreshKey(k => k + 1)}
+                        onHostChange={setDialogHost}
+                        toast={showToast}
+                      />
+                    )}
+                  </section>
+                )}
+
                 {/* System Policy Tab */}
                 {tab === 'system' && (
                   <div className="xa-policy space-y-4 min-w-0 overflow-x-hidden">
                     <div>
                       <p className="text-sm text-slate-500 mt-1">
-                        配置独立语音引擎（xa-voice）、入站 HTTP 接口、勿扰模式并监控实时播报队列
+                        管理系统更新、服务器地址、入站 HTTP 接口和勿扰模式，查看实时播报队列
                       </p>
                     </div>
 
@@ -2598,27 +2677,6 @@ export default function App() {
                         <button type="button" className="xa-action primary" onClick={saveServerSettings}>保存地址</button>
                       </div>
                     </section>
-                    {/* Global Voice Services Card */}
-                    <VoiceServicesCard
-                      snap={voiceEngineSnap}
-                      form={voiceEngineForm}
-                      onChange={setVoiceEngineForm}
-                      onSave={async () => {
-                        await saveVoiceEngine()
-                      }}
-                      onReset={() => {
-                        if (voiceEngineSnap) setVoiceEngineForm(voiceEngineSnap.settings)
-                      }}
-                      onOpenAdmin={() => setShowVoiceAdminModal(true)}
-                      devices={devices}
-                      devicesLoaded={devicesLoaded}
-                      applicableCount={voiceEngineDevices.applicable}
-                      onNavigateDevices={() => navigate('devices')}
-                      speakerServerUrl={speakerServerUrl}
-                      toast={showToast}
-                      adminRefreshKey={voiceAdminRefreshKey}
-                    />
-
                     <div className="xa-card border bg-white space-y-4">
                       <label className="flex items-center gap-3 text-sm font-semibold text-slate-800 cursor-pointer">
                         <input
@@ -3094,10 +3152,11 @@ export default function App() {
         </div>
 
         {/* Mobile Bottom Navigation Bar */}
-        <nav className="xa-sidebar md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-4 gap-1">
+        <nav className="xa-sidebar md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200/90 bg-white/95 backdrop-blur-md px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-5 gap-1">
           {[
             { key: 'devices' as const, label: '设备' },
             { key: 'skills' as const, label: '技能' },
+            { key: 'voice' as const, label: '语音' },
             { key: 'system' as const, label: '设置' },
             { key: 'activity' as const, label: '运行日志' },
           ].map((item) => {
@@ -3123,19 +3182,6 @@ export default function App() {
         </nav>
 
         {updates.prompt && <UpdateDialog model={updates} voice={voiceEngineSnap?.settings?.input_mode === 'custom'} host={setDialogHost} copy={copyCommand} serverUrl={agentServerUrl} toast={showToast} />}
-        {showVoiceAdminModal && (
-          <XaVoiceAdminModal
-            adminConfig={voiceEngineForm.xa_voice_admin}
-            onAdminConfigChange={saveVoiceAdminConfig}
-            devices={devices}
-            wakeTestHits={wakeTestHits}
-            onClearWakeTestHits={() => setWakeTestHits([])}
-            onMutated={() => setVoiceAdminRefreshKey((k) => k + 1)}
-            onDismiss={() => setShowVoiceAdminModal(false)}
-            onHostChange={setDialogHost}
-            toast={showToast}
-          />
-        )}
         {/* Add Speaker Modal (Cloud Accounts & Agent Setup) */}
         {showAddModal && (() => {
           const scriptUrl = buildInstallScriptUrl()

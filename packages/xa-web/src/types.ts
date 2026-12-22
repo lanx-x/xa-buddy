@@ -316,7 +316,7 @@ export function defaultVoiceEngineSettings(): VoiceEngineSettings {
     },
     interaction: {
       wake_sound: true,
-      wake_reply: false,
+      wake_reply: true,
       wake_reply_text: '我在',
       wake_led: true,
       continuous_dialog: false,
@@ -446,6 +446,7 @@ export interface XaVoiceModelItem {
   commercial_use: string
   notice: string
   compatible: boolean
+  recommended?: boolean
   disk_state: 'not_installed' | 'downloading' | 'installed' | 'update_available'
   download_progress?: {
     stage: 'downloading' | 'extracting' | 'verifying' | string

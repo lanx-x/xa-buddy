@@ -216,6 +216,14 @@ export function installDemoMock() {
     default_device_id: 'lx06-demo001',
   }
   let serverSettings: ServerSettings = { speaker_server_url: 'http://192.168.1.10:37890' }
+  let wakeTestEndsAt = 0
+  let wakeHitTimer: number | undefined
+  const demoSpeakerCounts: Record<string, number> = {
+    'tts-vits-zh-aishell3': 174,
+    'tts-kokoro-multi-lang-v1_1': 103,
+    'tts-vits-zh-hf-fanchen-c': 187,
+    'tts-vits-zh-ll': 5,
+  }
   let voiceEngineSnap: VoiceEngineSnapshot = {
     settings: {
       schema_version: 2,
@@ -256,7 +264,7 @@ export function installDemoMock() {
       },
       interaction: {
         wake_sound: true,
-        wake_reply: false,
+        wake_reply: true,
         wake_reply_text: '我在',
         wake_led: true,
         continuous_dialog: false,
@@ -402,6 +410,7 @@ export function installDemoMock() {
       commercial_use: 'gated',
       notice: '支持热词增强',
       compatible: true,
+      recommended: true,
       disk_state: 'not_installed',
       runtime_state: 'unloaded',
       error: null as string | null,
@@ -547,6 +556,7 @@ export function installDemoMock() {
       commercial_use: 'allowed',
       notice: '5 个精选中文说话人（sid 0..4）。',
       compatible: true,
+      recommended: true,
       disk_state: 'not_installed',
       runtime_state: 'unloaded',
       error: null as string | null,
@@ -793,6 +803,11 @@ export function installDemoMock() {
       return jsonResp(snap)
     }
     if (path === '/api/v1/system/voice-engine' || path === '/api/v1/voice/config') {
+      if (voiceEngineSnap.wake_test) {
+        const seconds = Math.ceil((wakeTestEndsAt - Date.now()) / 1000)
+        if (seconds > 0) voiceEngineSnap.wake_test.remaining_sec = seconds
+        else voiceEngineSnap.wake_test = null
+      }
       if (method === 'PUT') {
         const body = (await readJsonBody(init)) as Partial<VoiceEngineSnapshot['settings']>
         voiceEngineSnap = {
@@ -873,7 +888,7 @@ export function installDemoMock() {
                   installed: m.installed,
                   version: m.active_version ?? m.catalog_version,
                   languages: m.languages,
-                  speakers: [{ name: '0' }, { name: '1' }],
+                  speakers: Array.from({ length: demoSpeakerCounts[m.id] ?? 0 }, (_, id) => ({ name: String(id) })),
                 })),
             },
           ],
@@ -885,16 +900,32 @@ export function installDemoMock() {
     }
     if (path === '/api/v1/voice/wake-test/start' && method === 'POST') {
       const body = await readJsonBody(init)
-      return jsonResp({
-        ok: true,
-        wake_test: {
-          device_id: String(body.device_id ?? 'lx06-demo001'),
-          wake_words: Array.isArray(body.wake_words) ? body.wake_words : [],
-          remaining_sec: 30,
-        },
-      })
+      const test = {
+        device_id: String(body.device_id ?? 'lx06-demo001'),
+        wake_words: Array.isArray(body.wake_words) ? body.wake_words.map(String) : [],
+        remaining_sec: 30,
+      }
+      if (!test.wake_words.length) return jsonResp({ error: '请选择至少一个测试唤醒词' }, 400)
+      voiceEngineSnap.wake_test = test
+      wakeTestEndsAt = Date.now() + test.remaining_sec * 1000
+      window.clearTimeout(wakeHitTimer)
+      wakeHitTimer = window.setTimeout(() => {
+        if (Date.now() >= wakeTestEndsAt) return
+        const id = test.wake_words[0]
+        const phrase = demoWakeWords.find(w => w.id === id)?.phrase ?? demoOwwModels.find(m => m.id === id)?.name
+        if (!phrase) return
+        const data = JSON.stringify({ device_id: test.device_id, wake_word: phrase, score: 0.95, timestamp_ms: 1500 })
+        for (const stream of streams) {
+          if (stream instanceof DemoEventSource && stream.url === '/api/v1/events') {
+            stream.dispatchEvent(new MessageEvent('wake_test_hit', { data }))
+          }
+        }
+      }, 1500)
+      return jsonResp({ ok: true, wake_test: test })
     }
     if (path === '/api/v1/voice/wake-test/stop' && method === 'POST') {
+      window.clearTimeout(wakeHitTimer)
+      voiceEngineSnap.wake_test = null
       return jsonResp({ ok: true })
     }
     if (path.startsWith('/api/v1/voice/admin/')) {
@@ -1041,11 +1072,14 @@ export function installDemoMock() {
       if (sub === 'wake-models') {
         if (method === 'GET') return jsonResp({ wake_models: demoOwwModels })
         if (method === 'POST') {
+          const filename = parsed.searchParams.get('filename') || 'custom.onnx'
+          const name = filename.replace(/\.onnx$/i, '')
+          if (demoOwwModels.some(o => o.id === `oww:${name}`)) return jsonResp({ error: '专词模型已存在' }, 409)
           const item = {
-            id: `oww:custom_${demoOwwModels.length + 1}`,
-            name: `custom_${demoOwwModels.length + 1}`,
-            filename: `custom_${demoOwwModels.length + 1}.onnx`,
-            size_bytes: 1200000,
+            id: `oww:${name}`,
+            name,
+            filename,
+            size_bytes: init?.body instanceof Blob ? init.body.size : 0,
             sha256: '0000demo',
             uploaded_at: Math.floor(Date.now() / 1000),
             available: true,
