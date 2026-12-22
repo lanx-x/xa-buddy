@@ -197,6 +197,7 @@ pub struct VoiceEngineBridge {
     skill_hotwords: RwLock<Vec<String>>,
     uplinks: RwLock<HashMap<String, UplinkStreamInfo>>,
     device_tasks: RwLock<HashMap<String, DeviceTaskEntry>>,
+    device_states: RwLock<HashMap<String, xa_skill_protocol::VoiceInteractionState>>,
     wake_test: RwLock<Option<ActiveWakeTest>>,
     connected: AtomicBool,
     last_error: RwLock<Option<String>>,
@@ -231,6 +232,7 @@ impl VoiceEngineBridge {
             skill_hotwords: RwLock::new(Vec::new()),
             uplinks: RwLock::new(HashMap::new()),
             device_tasks: RwLock::new(HashMap::new()),
+            device_states: RwLock::new(HashMap::new()),
             wake_test: RwLock::new(None),
             connected: AtomicBool::new(false),
             last_error: RwLock::new(None),
@@ -244,6 +246,66 @@ impl VoiceEngineBridge {
 
     pub fn http_client(&self) -> &Client {
         &self.http
+    }
+
+    pub fn device_interaction_state(
+        &self,
+        device_id: &str,
+    ) -> Option<xa_skill_protocol::VoiceInteractionState> {
+        self.device_states
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .copied()
+    }
+
+    fn set_device_state(
+        &self,
+        device_id: &str,
+        state: Option<xa_skill_protocol::VoiceInteractionState>,
+    ) {
+        let mut guard = self
+            .device_states
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match state {
+            Some(s) => {
+                guard.insert(device_id.to_string(), s);
+            }
+            None => {
+                guard.remove(device_id);
+            }
+        }
+    }
+
+    fn send_wake_led(&self, device_id: &str, indicator: xa_agent_protocol::IndicatorState) {
+        if indicator != xa_agent_protocol::IndicatorState::Idle
+            && !self.raw_settings().interaction.wake_led
+        {
+            return;
+        }
+        let Some(backend) = self.devices.get_backend(device_id) else {
+            return;
+        };
+        let dev_id = device_id.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = backend.set_indicator(indicator).await {
+                debug!(device_id = %dev_id, ?indicator, error = %err, "failed to update wake LED indicator");
+            }
+        });
+    }
+
+    fn clear_all_wake_leds(&self) {
+        let device_ids: Vec<String> = self
+            .device_states
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for did in device_ids {
+            self.send_wake_led(&did, xa_agent_protocol::IndicatorState::Idle);
+        }
     }
 
     /// Returns unmasked internal settings (for backend TTS / admin proxy / orchestrator).
@@ -549,6 +611,11 @@ impl VoiceEngineBridge {
     }
 
     fn stop_all_device_tasks(&self) {
+        self.clear_all_wake_leds();
+        self.device_states
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut tasks = self.device_tasks.write().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in tasks.drain() {
             let _ = entry.tx.try_send(DeviceMsg::Stop);
@@ -597,7 +664,11 @@ impl VoiceEngineBridge {
         let bridge = Arc::clone(self);
         let did = device_id.to_string();
         tokio::spawn(async move {
-            bridge.run_device_voice_loop(did, rx).await;
+            Arc::clone(&bridge)
+                .run_device_voice_loop(did.clone(), rx)
+                .await;
+            bridge.set_device_state(&did, None);
+            bridge.send_wake_led(&did, xa_agent_protocol::IndicatorState::Idle);
         });
     }
 
@@ -631,6 +702,15 @@ impl VoiceEngineBridge {
     }
 
     pub fn on_uplink_frame(&self, device_id: &str, stream: AudioStreamKey, pcm: &[u8]) {
+        if self
+            .devices
+            .get_backend(device_id)
+            .and_then(|b| b.device_info())
+            .and_then(|i| i.mic_muted)
+            == Some(true)
+        {
+            return;
+        }
         if let Some(info) = self
             .uplinks
             .write()
@@ -754,11 +834,21 @@ impl VoiceEngineBridge {
                 Ok(c) => {
                     backoff_sec = 1;
                     self.set_kws_status(true, None);
+                    self.set_device_state(
+                        &device_id,
+                        Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                    );
+                    self.send_wake_led(&device_id, xa_agent_protocol::IndicatorState::Idle);
                     c
                 }
                 Err(err) => {
                     warn!(%device_id, error = %err, backoff_sec, "连接 Wyoming KWS 失败，限速重试");
                     self.set_kws_status(false, Some(err.to_string()));
+                    self.set_device_state(
+                        &device_id,
+                        Some(xa_skill_protocol::VoiceInteractionState::Unavailable),
+                    );
+                    self.send_wake_led(&device_id, xa_agent_protocol::IndicatorState::Idle);
                     tokio::select! {
                         msg = pcm_rx.recv() => {
                             if matches!(msg, None | Some(DeviceMsg::Stop)) {
@@ -1000,6 +1090,11 @@ impl VoiceEngineBridge {
         let dialog_id = format!("wy-{}", Uuid::new_v4().simple());
 
         info!(%device_id, %wake_word, %wake_label, ?target_skill, %dialog_id, "custom wake detected -> listening");
+        self.set_device_state(
+            device_id,
+            Some(xa_skill_protocol::VoiceInteractionState::Listening),
+        );
+        self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Listening);
         let _ = self.sse_tx.send(SseEvent::MicOpened {
             session_id: dialog_id.clone(),
             device_id: device_id.to_string(),
@@ -1032,6 +1127,11 @@ impl VoiceEngineBridge {
                     Ok(pair) => pair,
                     Err(err) => {
                         warn!(%device_id, error = %err, "xa-voice VAD 会话失败，结束本次监听");
+                        self.set_device_state(
+                            device_id,
+                            Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                        );
+                        self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
                         return true;
                     }
                 }
@@ -1040,6 +1140,11 @@ impl VoiceEngineBridge {
                 // Only allowed when Wyoming ASR advertises `requires_external_vad == false`
                 if cfg.asr.provider != AsrProviderConfig::Wyoming || cfg.asr.requires_external_vad {
                     warn!(%device_id, "refusing file-based ASR without xa-voice VAD");
+                    self.set_device_state(
+                        device_id,
+                        Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                    );
+                    self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
                     return true;
                 }
                 match self
@@ -1056,6 +1161,14 @@ impl VoiceEngineBridge {
                 {
                     Ok((text, stopped)) => {
                         if !text.is_empty() {
+                            self.set_device_state(
+                                device_id,
+                                Some(xa_skill_protocol::VoiceInteractionState::Processing),
+                            );
+                            self.send_wake_led(
+                                device_id,
+                                xa_agent_protocol::IndicatorState::Thinking,
+                            );
                             self.dispatch_transcript_once(
                                 device_id,
                                 &dialog_id,
@@ -1063,11 +1176,22 @@ impl VoiceEngineBridge {
                                 wake_label,
                                 target_skill,
                             );
+                        } else {
+                            self.set_device_state(
+                                device_id,
+                                Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                            );
+                            self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
                         }
                         return !stopped;
                     }
                     Err(err) => {
                         warn!(%device_id, error = %err, "自断句 Wyoming ASR 会话失败");
+                        self.set_device_state(
+                            device_id,
+                            Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                        );
+                        self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
                         return true;
                     }
                 }
@@ -1076,8 +1200,19 @@ impl VoiceEngineBridge {
 
         if utterance_pcm.is_empty() {
             debug!(%device_id, "listening ended without speech");
+            self.set_device_state(
+                device_id,
+                Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+            );
+            self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
             return !stopped;
         }
+
+        self.set_device_state(
+            device_id,
+            Some(xa_skill_protocol::VoiceInteractionState::Processing),
+        );
+        self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Thinking);
 
         // Run configured ASR (strictly NO fallback to another service on error)
         let text_res = match cfg.asr.provider {
@@ -1117,9 +1252,19 @@ impl VoiceEngineBridge {
             }
             Ok(_) => {
                 debug!(%device_id, "ASR returned empty transcript");
+                self.set_device_state(
+                    device_id,
+                    Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                );
+                self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
             }
             Err(err) => {
                 warn!(%device_id, error = %err, "ASR 识别失败，本次对话已终止（不自动转发其他服务）");
+                self.set_device_state(
+                    device_id,
+                    Some(xa_skill_protocol::VoiceInteractionState::Monitoring),
+                );
+                self.send_wake_led(device_id, xa_agent_protocol::IndicatorState::Idle);
             }
         }
 

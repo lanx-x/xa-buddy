@@ -498,6 +498,19 @@ pub struct EventInvokeResponse {
 // Skill -> Core Internal API Payloads
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceInteractionState {
+    Idle,
+    Monitoring,
+    Listening,
+    Processing,
+    Speaking,
+    Recording,
+    Muted,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoreDeviceSummary {
     #[serde(default)]
@@ -524,6 +537,10 @@ pub struct CoreDeviceSummary {
     pub mic_muted: Option<bool>,
     #[serde(default)]
     pub mic_recording: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_interaction_state: Option<VoiceInteractionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_audio_uploading: Option<bool>,
     #[serde(default)]
     pub sn: Option<String>,
     #[serde(default)]

@@ -302,6 +302,41 @@ fn speaker_snapshots(state: &AppState) -> Vec<xa_skill_protocol::CoreDeviceSumma
         } else {
             None
         };
+
+        // Compute user-facing voice interaction state & audio upload status.
+        // Priority: Muted > active Recording > independent recognition phases > Idle.
+        // Cloud mode leaves these as None (do not fabricate mic/interaction state).
+        if dev.online && dev.mode == xa_skill_protocol::BackendKind::Agent {
+            use xa_skill_protocol::{VoiceInputMode, VoiceInteractionState};
+            let is_custom = dev.voice_input_mode == Some(VoiceInputMode::AudioStream);
+            let uploading = dev.mic_recording && dev.mic_muted != Some(true);
+            dev.voice_audio_uploading = Some(uploading);
+            dev.voice_interaction_state = Some(if dev.mic_muted == Some(true) {
+                VoiceInteractionState::Muted
+            } else if dev.mic_recording && !is_custom {
+                VoiceInteractionState::Recording
+            } else if is_custom {
+                let ve_state = state.voice_engine.device_interaction_state(&dev.device_id);
+                if ve_state == Some(VoiceInteractionState::Listening) {
+                    VoiceInteractionState::Listening
+                } else if ve_state == Some(VoiceInteractionState::Processing) || snapshot.processing
+                {
+                    VoiceInteractionState::Processing
+                } else if snapshot.active {
+                    VoiceInteractionState::Speaking
+                } else if ve_state == Some(VoiceInteractionState::Unavailable) {
+                    VoiceInteractionState::Unavailable
+                } else if uploading {
+                    VoiceInteractionState::Monitoring
+                } else {
+                    VoiceInteractionState::Unavailable
+                }
+            } else if dev.mic_muted == Some(false) {
+                VoiceInteractionState::Idle
+            } else {
+                VoiceInteractionState::Unavailable
+            });
+        }
     }
     list
 }
